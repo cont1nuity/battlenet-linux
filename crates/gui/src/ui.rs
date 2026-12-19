@@ -386,7 +386,9 @@ fn status_text(s: Status) -> &'static str {
 /// Today's messages show the time alone, older ones the date too.
 /// How to draw a program code from a friend's presence: the icon of that game when it is installed here, else letters.
 fn game_look(app: &App, program: Option<&str>, activity: &str) -> (Option<slint::Image>, String, Color) {
-    let Some(code) = program else { return (None, String::new(), Color::default()) };
+    // Away, Busy and In App are not a game, even when a game account is still signed in.
+    let idle = ["away", "busy", "in app"].iter().any(|s| activity.trim().eq_ignore_ascii_case(s));
+    let Some(code) = program.filter(|_| !idle) else { return (None, String::new(), Color::default()) };
     let entry = bnet_core::catalog::CATALOG.iter().find(|e| e.program.eq_ignore_ascii_case(code));
     // Every WoW reports the same program; the activity tells which one it is, and the icon is that game's own.
     let product = entry.map(|e| if bnet_core::catalog::family_id(e.product) == "wow" { bnet_core::catalog::wow_product_of(activity) } else { e.product });

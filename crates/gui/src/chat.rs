@@ -460,7 +460,14 @@ fn ago(now_us: u64, then_us: u64) -> Option<String> {
 
 /// Same, but nothing for a time that cannot be right (zero or far in the past).
 fn offline_for(now_us: u64, then_us: u64) -> Option<String> {
-    (then_us > 946_684_800_000_000).then(|| ago(now_us, then_us)).flatten()
+    if then_us <= 946_684_800_000_000 {
+        return None;
+    }
+    // Under a minute says so instead of rounding up to "1 minute".
+    if now_us.checked_sub(then_us)? < 60_000_000 {
+        return Some("<1 minute".into());
+    }
+    ago(now_us, then_us)
 }
 
 /// Message times may come in seconds, milliseconds or microseconds; the conversation uses microseconds.
@@ -571,6 +578,8 @@ mod tests {
         assert_eq!(c.rows("", NOW).into_iter().find(|r| r.id == 10).unwrap().sub, "Offline for 9 days");
         c.apply(Event::Presence { account: 10, status: Status::Offline, activity: None, avatar: None, last_online: Some(NOW - 60_000_000), game: None });
         assert_eq!(c.rows("", NOW).into_iter().find(|r| r.id == 10).unwrap().sub, "Offline for 1 minute");
+        c.apply(Event::Presence { account: 10, status: Status::Offline, activity: None, avatar: None, last_online: Some(NOW - 59_000_000), game: None });
+        assert_eq!(c.rows("", NOW).into_iter().find(|r| r.id == 10).unwrap().sub, "Offline for <1 minute");
         c.apply(Event::Presence { account: 10, status: Status::Offline, activity: None, avatar: None, last_online: Some(0), game: None });
         assert_eq!(c.rows("", NOW).into_iter().find(|r| r.id == 10).unwrap().sub, "Offline", "a time that cannot be right is not shown");
     }
