@@ -39,7 +39,7 @@ launcher does.
 - **Friends and chat.** Online status, what your friends play, favorites, whispers, unread counts, desktop notifications
   and a separate "Chats and Groups" window.
 - **Shop, gifts and news** inside the launcher, signed in with your account.
-- **Tray icon**, favorite games, per-game settings, download limits: the options the official launcher has.
+- **Tray icon**, favorite games (drag them into the order you like), per-game settings, download limits: the options the official launcher has.
 - **Updates for the launcher itself.** Settings, About, Check for updates looks for a new GitHub release. An AppImage
   can replace itself; other installs get a link to the release. After an update a What's new window shows the changes
   (it can be switched off), and Settings, About has the whole changelog.

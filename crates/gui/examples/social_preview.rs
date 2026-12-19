@@ -26,6 +26,14 @@ fn main() -> Result<(), slint::PlatformError> {
         "wow".into(),
         Game { product: "wow".into(), root: real.as_ref().map_or_else(|| dir.clone(), |g| g.root.clone()), region: "eu".into(), prefix: real.and_then(|g| g.prefix), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None },
     );
+    // `BNET_CLIENT_PREVIEW_FAVORITES=1` adds a few more games, all of them favorites, to try dragging them around.
+    if std::env::var_os("BNET_CLIENT_PREVIEW_FAVORITES").is_some() {
+        let base = c.games["wow"].clone();
+        for (name, product) in [("d3", "d3"), ("hearthstone", "hsb"), ("warcraft3", "w3")] {
+            c.games.insert(name.into(), Game { product: product.into(), ..base.clone() });
+        }
+        c.settings.favorites = ["hearthstone", "wow", "d3", "warcraft3"].map(String::from).to_vec();
+    }
     // `BNET_CLIENT_PREVIEW_SINCE=0.0.1` pretends the launcher was just updated from that version.
     if let Ok(v) = std::env::var("BNET_CLIENT_PREVIEW_SINCE") {
         c.settings.last_seen_version = v;

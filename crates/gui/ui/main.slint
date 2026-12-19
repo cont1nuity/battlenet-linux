@@ -84,6 +84,66 @@ component Field inherits HorizontalLayout {
     @children
 }
 
+/// The favorite games, which can be dragged into another order.
+component FavoritesList inherits Rectangle {
+    in property <[GameRow]> rows;
+    callback select(string);
+    callback move(int, int);
+    property <int> from: -1;
+    property <bool> dragging;
+    // The press turned into a drag at some point, so releasing it is not a click.
+    property <bool> moved-far;
+    property <length> dy;
+    // Where the dragged row would land.
+    property <int> to: !root.dragging ? -1 : Math.clamp(Math.round((root.from * 58px + root.dy) / 58px), 0, root.rows.length - 1);
+    height: root.rows.length * 58px;
+    for f[i] in root.rows: Rectangle {
+        // The rows between the old and the new place make room.
+        y: root.dragging && root.from >= 0 && i != root.from
+            ? ((root.from < root.to && i > root.from && i <= root.to) ? (i - 1) * 58px : (root.from > root.to && i >= root.to && i < root.from) ? (i + 1) * 58px : i * 58px)
+            : i * 58px;
+        height: 58px; width: parent.width;
+        z: root.dragging && i == root.from ? 10 : 0;
+        animate y { duration: Motion.quick; easing: ease-out; }
+        inner := Rectangle {
+            y: root.dragging && i == root.from ? Math.max(-i * 58px, Math.min(root.dy, (root.rows.length - 1 - i) * 58px)) : 0px;
+            background: root.dragging && i == root.from ? #2a3040 : f.selected ? P.row-selected : ta.has-hover ? P.row-hover : transparent;
+            if f.selected: Rectangle { x: 0; width: 3px; background: P.accent; }
+            Tile { x: 14px; y: 9px; width: 40px; height: 40px; icon: f.icon; has-icon: f.has-icon; tint: f.tint; initials: f.initials; }
+            Text { x: 64px; y: 11px; text: "★ " + f.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 600; width: parent.width - 74px; overflow: elide; }
+            Text { x: 64px; y: 31px; text: f.status; color: f.status-color; font-size: 12px * Fonts.scale; width: parent.width - 74px; overflow: elide; }
+        }
+        ta := TouchArea {
+            mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                    root.from = i;
+                    root.dragging = false;
+                    root.moved-far = false;
+                    root.dy = 0px;
+                    FocusCtl.tick += 1;
+                }
+                if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.from == i {
+                    if root.dragging && root.to != i { root.move(i, root.to); }
+                    root.dragging = false;
+                    root.from = -1;
+                    root.dy = 0px;
+                }
+                if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                    Menu.show(ta.absolute-position.x + ta.mouse-x, ta.absolute-position.y + ta.mouse-y, 210px, "game", f.name, "", true, false, -1);
+                }
+            }
+            moved => {
+                if root.from == i && self.pressed {
+                    root.dy = self.mouse-y - self.pressed-y;
+                    if Math.abs(root.dy) > 6px { root.dragging = true; root.moved-far = true; }
+                }
+            }
+            clicked => { if !root.moved-far { root.select(f.name); } }
+        }
+    }
+}
+
 component Dialog inherits Rectangle {
     in property <string> heading;
     in property <length> dialog-width: 560px;
@@ -244,6 +304,8 @@ export component MainWindow inherits Window {
     in property <int> gift-count;
 
     in property <[GameRow]> games;
+    in property <[GameRow]> favorites;
+    callback move-favorite(int, int);
     in property <int> selected: -1;
     callback select-game(string);
     callback toggle-group(string);
@@ -483,6 +545,9 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     alignment: start;
                     padding-top: 14px;
+                    if root.favorites.length > 0: Rectangle { height: 24px; Text { text: "FAVORITES"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; x: 14px; } }
+                    if root.favorites.length > 0: FavoritesList { rows: root.favorites; select(n) => { root.select-game(n); } move(a, b) => { root.move-favorite(a, b); } }
+                    if root.favorites.length > 0: Rectangle { height: 12px; }
                     Rectangle { height: 24px; Text { text: "ALL GAMES"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; x: 14px; } }
                     for g in root.games: Rectangle {
                         height: g.kind == 0 ? 36px : 58px;

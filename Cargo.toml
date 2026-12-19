@@ -25,11 +25,14 @@ serde_json = "1"
 tempfile = "3"
 
 # Slint and WebKit-fed pixel loops are unusably slow unoptimized; the launcher is run straight from target/debug.
+# Full debug info made every build of the launcher crate ~300 MB and a target folder of tens of GB; lines are enough for backtraces.
 [profile.dev]
 opt-level = 2
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 [profile.release]
 lto = "thin"

@@ -974,6 +974,19 @@ impl App {
         self.save();
     }
 
+    /// Moves a favorite to another place in the list shown (the favorites of games that are no longer there are kept at the end).
+    pub(crate) fn move_favorite(&mut self, from: usize, to: usize) {
+        let (mut shown, gone): (Vec<String>, Vec<String>) = self.cfg.settings.favorites.iter().cloned().partition(|n| self.cfg.games.contains_key(n));
+        if from >= shown.len() || to >= shown.len() || from == to {
+            return;
+        }
+        let name = shown.remove(from);
+        shown.insert(to, name);
+        shown.extend(gone);
+        self.cfg.settings.favorites = shown;
+        self.save();
+    }
+
     /// Who is logged in for this game; one login covers every game.
     pub(crate) fn account(&self, name: &str) -> Option<login::Saved> {
         self.cfg.games.get(name).and_then(|g| login::account_login(g, name))

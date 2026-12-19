@@ -21,6 +21,7 @@ const BAD: Color = Color::from_rgb_u8(0xf0, 0x5a, 0x5a);
 /// Models handed to Slint once; later updates change them in place so open lists and scroll positions survive.
 struct Models {
     games: Rc<VecModel<GameRow>>,
+    favorites: Rc<VecModel<GameRow>>,
     licenses: Rc<VecModel<SharedString>>,
     runtimes: Rc<VecModel<SharedString>>,
     families: Rc<VecModel<FamilyRow>>,
@@ -187,6 +188,36 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     // Sidebar: games grouped by game; a group header only where a game has several versions.
     let mut rows = Vec::new();
     let mut selected = -1;
+    let game_row = |n: &String, indent: bool| {
+        let g = &app.cfg.games[n];
+        let title = game_title(app, n, &g.product);
+        let (status, color) = match app.states.get(n) {
+            Some(s) if s.running => ("Playing".to_string(), GOOD),
+            Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) => ("Installing".to_string(), ACCENT),
+            Some(s) if s.updating.is_some() => ("Updating".to_string(), ACCENT),
+            Some(GameState { check: Check::NotInstalled, .. }) => ("Not installed".to_string(), WEAK),
+            Some(GameState { check: Check::Done(c), .. }) if !c.up_to_date => ("Update available".to_string(), WARN),
+            Some(GameState { check: Check::Done(c), .. }) => (c.local_version.clone(), WEAK),
+            Some(GameState { check: Check::Failed(_), .. }) => ("Check failed".to_string(), BAD),
+            _ => (String::new(), WEAK),
+        };
+        let icon = app.icons.get(&format!("game:{n}"));
+        GameRow {
+            kind: 1,
+            name: ss(n.as_str()),
+            indent,
+            selected: app.selected.as_deref() == Some(n.as_str()),
+            favorite: app.cfg.settings.favorites.contains(n),
+            title: ss(title.as_str()),
+            status: ss(status),
+            status_color: color,
+            icon: icon.cloned().unwrap_or_default(),
+            has_icon: icon.is_some(),
+            tint: tint(&title),
+            initials: ss(initials(&title)),
+            ..Default::default()
+        }
+    };
     let ordered = app.ordered_games();
     let mut i = 0;
     while i < ordered.len() {
@@ -206,42 +237,17 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             });
         }
         for n in members.iter().filter(|_| !grouped || expanded) {
-            let g = &app.cfg.games[n];
-            let title = game_title(app, n, &g.product);
-            let (status, color) = match app.states.get(n) {
-                Some(s) if s.running => ("Playing".to_string(), GOOD),
-                Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) => ("Installing".to_string(), ACCENT),
-                Some(s) if s.updating.is_some() => ("Updating".to_string(), ACCENT),
-                Some(GameState { check: Check::NotInstalled, .. }) => ("Not installed".to_string(), WEAK),
-                Some(GameState { check: Check::Done(c), .. }) if !c.up_to_date => ("Update available".to_string(), WARN),
-                Some(GameState { check: Check::Done(c), .. }) => (c.local_version.clone(), WEAK),
-                Some(GameState { check: Check::Failed(_), .. }) => ("Check failed".to_string(), BAD),
-                _ => (String::new(), WEAK),
-            };
-            let icon = app.icons.get(&format!("game:{n}"));
-            let is_selected = app.selected.as_deref() == Some(n.as_str());
-            if is_selected {
+            let row = game_row(n, grouped);
+            if row.selected {
                 selected = rows.len() as i32;
             }
-            rows.push(GameRow {
-                kind: 1,
-                name: ss(n.as_str()),
-                indent: grouped,
-                selected: is_selected,
-                favorite: app.cfg.settings.favorites.contains(n),
-                title: ss(title.as_str()),
-                status: ss(status),
-                status_color: color,
-                icon: icon.cloned().unwrap_or_default(),
-                has_icon: icon.is_some(),
-                tint: tint(&title),
-                initials: ss(initials(&title)),
-                ..Default::default()
-            });
+            rows.push(row);
         }
         i = end;
     }
     set_vec(&m.games, rows);
+    // The favorites, in the order the user dragged them to.
+    set_vec(&m.favorites, app.cfg.settings.favorites.iter().filter(|n| app.cfg.games.contains_key(*n)).map(|n| game_row(n, false)).collect());
     // A game inside a folded group stays selected, so its page stays up.
     w.set_selected(if app.selected.as_ref().is_some_and(|n| app.cfg.games.contains_key(n)) { selected.max(0) } else { -1 });
 
@@ -873,6 +879,7 @@ fn release_pointer<C: ComponentHandle + 'static>(win: &C, x: f32, y: f32) {
 pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     let m = Rc::new(Models {
         games: Rc::new(VecModel::default()),
+        favorites: Rc::new(VecModel::default()),
         licenses: Rc::new(VecModel::default()),
         runtimes: Rc::new(VecModel::default()),
         families: Rc::new(VecModel::default()),
@@ -903,6 +910,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         soc.set_chat_msgs(ModelRc::from(m.chat.clone()));
     }
     w.set_games(ModelRc::from(m.games.clone()));
+    w.set_favorites(ModelRc::from(m.favorites.clone()));
     w.set_licenses(ModelRc::from(m.licenses.clone()));
     w.set_gs_runtimes(ModelRc::from(m.runtimes.clone()));
     w.set_add_detected(ModelRc::from(m.detected.clone()));
@@ -939,6 +947,9 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     });
     on!(on_toggle_favorite, |a, win, name| {
         a.toggle_favorite(&name);
+    });
+    on!(on_move_favorite, |a, win, from, to| {
+        a.move_favorite(from as usize, to as usize);
     });
     on!(on_primary_clicked, |a, win| {
         if let Some(n) = a.selected.clone() {
