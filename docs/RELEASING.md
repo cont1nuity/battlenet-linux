@@ -46,22 +46,30 @@ Windows helper that writes the game login.
 
 ## A release
 
-1. Add a section for the new version to `CHANGELOG.md` and push it to `main`. The version number itself is not edited
-   anywhere: the workflow takes it from the tag.
-2. Publish the release from the tag (this is what starts the workflow). With the GitHub CLI:
+Nothing is edited by hand: not the version, not the changelog. Push your changes to `main` and publish a release from a
+tag:
 
-   ```sh
-   gh release create v0.1.2 --target main --title "v0.1.2" --generate-notes
-   ```
+```sh
+gh release create v0.1.3 --target main --title "v0.1.3" --notes "- What changed
+- In a few lines"
+```
 
-   or use *Releases → Draft a new release* in the browser. The notes you give are replaced by the changelog section.
-3. The workflow sets the crate version, the binaries, the file names, the About page and the AUR `pkgver` from the tag
-   (it has to look like `v1.2.3`), builds on Ubuntu 22.04 (so the binaries run on any distribution with glibc 2.35 or
-   newer), copies the `CHANGELOG.md` section of that version into the release notes (and fails when there is none) and
-   uploads the files. Check the *Actions* tab.
+or use *Releases → Draft a new release* in the browser. What you write in the notes is the changelog entry. Without
+notes, the commit messages since the last release are used (an entry already in `CHANGELOG.md` for that version wins
+over both).
 
-The version in `Cargo.toml` in the repository is only what local builds report. It does not have to be kept in step with
-the releases, but updating it now and then keeps the About page of a development build honest.
+The workflow then:
+
+1. takes the version from the tag (it has to look like `v1.2.3`) and sets it for the crates, the binaries, the file
+   names, the About page and the AUR `pkgver`,
+2. writes the changelog entry into `CHANGELOG.md` for the build (so the "What's new" window shows it) and puts the
+   same text on the release page,
+3. builds on Ubuntu 22.04 (so the binaries run on any distribution with glibc 2.35 or newer) and uploads the tarball,
+   the AppImage and `SHA256SUMS`,
+4. commits the new changelog entry to `main` (only a warning if the branch is protected).
+
+Check the *Actions* tab. The version in `Cargo.toml` in the repository is only what local builds report; it does not
+have to follow the releases.
 
 ## The AUR package without the workflow
 

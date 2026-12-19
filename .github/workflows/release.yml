@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
 
       # The version comes from the tag: the crates, the binaries, the file names and the About page all follow it, so
       # nothing has to be edited by hand before a release.
@@ -36,6 +37,28 @@ jobs:
           # Only the project's own crates change in the lock file.
           cargo update --workspace
           echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # The changelog is written here, not by hand: the entry of CHANGELOG.md for this version, else the notes of the
+      # release, else the commit messages since the last release. It goes into the build (the "What's new" window) and
+      # onto the release page.
+      - name: Changelog entry
+        env:
+          RELEASE_BODY: ${{ github.event.release.body }}
+        run: |
+          section() { awk -v v="$VERSION" '/^## /{p = ($2 == v); next} p' CHANGELOG.md | sed '1{/^$/d}'; }
+          section > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            printf '%s\n' "$RELEASE_BODY" | sed -E '/^#+ /d; /Full Changelog/d; s/^\* /- /; s/ by @[A-Za-z0-9_-]+ in https?:[^ ]+$//' > notes.md
+          fi
+          if ! grep -q '[^[:space:]]' notes.md; then
+            prev=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
+            git log --no-merges --pretty='- %s' "${prev:+$prev..}$TAG" > notes.md
+          fi
+          grep -q '[^[:space:]]' notes.md || echo "Maintenance release." > notes.md
+          # no blank lines at either end
+          sed -i -e '/./,$!d' notes.md
+          sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' notes.md
+          packaging/changelog-entry.sh "$VERSION" notes.md
 
       - name: Install build dependencies
         run: |
@@ -62,14 +85,27 @@ jobs:
         working-directory: dist
         run: sha256sum *.tar.gz *.AppImage > SHA256SUMS
 
-      - name: Release notes from the changelog
-        run: |
-          awk -v v="$VERSION" '/^## /{p = ($2 == v); next} p' CHANGELOG.md | sed '1{/^$/d}' > notes.md
-          test -s notes.md || { echo "no changelog entry for $VERSION" >&2; exit 1; }
-          gh release edit "$TAG" --notes-file notes.md
-
       - name: Upload to the release
         run: gh release upload "$TAG" dist/*.tar.gz dist/*.AppImage dist/SHA256SUMS --clobber
+
+      # The notes were made before the build; they go on the release page too.
+      - name: Release notes
+        run: gh release edit "$TAG" --notes-file notes.md
+
+      # Keeps the changelog in the repository current. Not essential: a protected branch only gives a warning.
+      - name: Commit the changelog
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp notes.md "$RUNNER_TEMP/notes.md"
+          git checkout -- .
+          git fetch origin main
+          git checkout -B changelog origin/main
+          packaging/changelog-entry.sh "$VERSION" "$RUNNER_TEMP/notes.md"
+          git diff --quiet CHANGELOG.md && exit 0
+          git commit -m "Changelog for $VERSION" CHANGELOG.md
+          git push origin HEAD:main
 
   aur:
     # Set the repository variable AUR_PUBLISH to "true" and add the secret AUR_SSH_PRIVATE_KEY to turn this on.
