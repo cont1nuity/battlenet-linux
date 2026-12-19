@@ -1029,6 +1029,9 @@ struct PresenceState {
     last_online: Option<u64>,
     /// Program of each online game account (`App` for the launcher itself), by game account.
     programs: std::collections::BTreeMap<u64, String>,
+    /// Programs of the online game accounts as the account itself lists them. Per game account fields are not always
+    /// sent for every friend, this list is.
+    online_programs: Vec<String>,
 }
 
 /// Program codes of the games (as opposed to the launcher itself or other Battle.net clients, which also appear as
@@ -1043,8 +1046,26 @@ pub fn is_game_program(code: &str) -> bool {
 impl PresenceState {
     /// The game being played, if any game account is in a game rather than only the launcher.
     fn game(&self) -> Option<String> {
-        self.programs.values().find(|p| is_game_program(p)).cloned()
+        self.programs.values().chain(&self.online_programs).find(|p| is_game_program(p)).cloned()
     }
+}
+
+/// The program code behind a title id: its letters, as in 0x576F57 for "WoW".
+fn title_code(title: u64) -> Option<String> {
+    let bytes = (title as u32).to_be_bytes();
+    let code = bytes.iter().skip_while(|b| **b == 0).copied().collect::<Vec<_>>();
+    (!code.is_empty() && code.iter().all(u8::is_ascii_alphanumeric)).then(|| String::from_utf8_lossy(&code).into_owned())
+}
+
+/// The programs in an "online game accounts" value: a list of game accounts, each with a handle of id, program and region.
+fn online_programs(blob: &[u8]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for account in Msg::parse(blob)?.messages(1)? {
+        if let Some(code) = account.opt_message(1)?.and_then(|h| h.opt_uint(2).ok().flatten()).and_then(title_code) {
+            out.push(code);
+        }
+    }
+    Ok(out)
 }
 
 const ACCOUNT_AVATAR: u32 = 13;
@@ -1084,6 +1105,12 @@ fn apply_presence(cur: &mut PresenceState, fields: &[Field]) {
                 cur.status = Status::Offline;
                 cur.activity = None;
                 cur.programs.clear();
+                cur.online_programs.clear();
+            }
+            (ACCOUNT_ONLINE_GAMES, Value::Blob(b)) => {
+                if let Ok(list) = online_programs(b) {
+                    cur.online_programs = list;
+                }
             }
             (ACCOUNT_ACTIVITY, Value::Text(t)) if !f.deleted => cur.activity = Some(t.clone()).filter(|t| !t.is_empty() && t.len() <= 200),
             (ACCOUNT_ACTIVITY, _) => cur.activity = None,
@@ -1560,6 +1587,26 @@ mod tests {
         assert_eq!(g.game(), None);
         apply_presence(&mut g, &[prog(2, "WoW", false), f(ACCOUNT_ONLINE_GAMES, Value::Blob(vec![]), false)]);
         assert!(g.programs.is_empty(), "offline clears them");
+        // The account's own list of online game accounts names the game too, with or without per game account fields.
+        let account = |title: u64| {
+            let mut handle = Writer::default();
+            handle.varint(1, 7);
+            handle.varint(2, title);
+            handle.varint(3, 2);
+            let mut online = Writer::default();
+            online.bytes(1, &handle.0);
+            let mut w = Writer::default();
+            w.bytes(1, &online.0);
+            w.0
+        };
+        let mut g = PresenceState::default();
+        apply_presence(&mut g, &[f(ACCOUNT_ONLINE_GAMES, Value::Blob([account(0x417070), account(0x576F57)].concat()), false)]);
+        assert_eq!(g.online_programs, ["App", "WoW"]);
+        assert_eq!(g.game().as_deref(), Some("WoW"));
+        apply_presence(&mut g, &[f(ACCOUNT_ONLINE_GAMES, Value::Blob(account(0x417070)), false)]);
+        assert_eq!(g.game(), None, "only the launcher is left");
+        apply_presence(&mut g, &[f(ACCOUNT_ONLINE_GAMES, Value::Blob(vec![]), false)]);
+        assert!(g.online_programs.is_empty());
         // Other titles' fields are not the account's presence.
         let other = Field { title: 5_730_135, group: 1, field: ACCOUNT_STATE, unique: 0, value: Value::Uint(1), deleted: false };
         apply_presence(&mut cur, &[other]);
