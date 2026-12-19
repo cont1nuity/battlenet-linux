@@ -13,4 +13,4 @@ First public release.
 - Check for updates in Settings, About: finds a newer GitHub release; an AppImage can update itself.
 - A window with what changed after an update (can be switched off), and a Changelog button in Settings, About.
 - `bnet-client` command line tool.
-- Packages: tarball, x86_64 AppImage, AUR (`battlenet-linux`).
+- Packages: tarball and x86_64 AppImage. An AUR package (`battlenet-linux`) is planned.

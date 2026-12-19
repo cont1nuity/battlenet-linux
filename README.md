@@ -9,7 +9,6 @@ Install, update and start Blizzard games through Proton, with friends, chat, sho
 
 [![CI](https://github.com/muleyo/battlenet-linux/actions/workflows/ci.yml/badge.svg)](https://github.com/muleyo/battlenet-linux/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/muleyo/battlenet-linux?color=148eff)](https://github.com/muleyo/battlenet-linux/releases/latest)
-[![AUR](https://img.shields.io/aur/version/battlenet-linux?color=1793d1&logo=archlinux&logoColor=white)](https://aur.archlinux.org/packages/battlenet-linux)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-informational)](#license)
 [![Website](https://img.shields.io/badge/website-muleyo.github.io-148eff)](https://muleyo.github.io/battlenet-linux/)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa)](https://github.com/sponsors/muleyo)
@@ -59,12 +58,6 @@ launcher does.
 
 ## Install
 
-### Arch Linux (AUR)
-
-```sh
-yay -S battlenet-linux        # or paru, or any other AUR helper
-```
-
 ### AppImage
 
 Download `battlenet-linux-<version>-x86_64.AppImage` from the
@@ -75,6 +68,11 @@ chmod +x battlenet-linux-*-x86_64.AppImage
 ./battlenet-linux-*-x86_64.AppImage          # the launcher
 ./battlenet-linux-*-x86_64.AppImage cli list # the command line tool
 ```
+
+### Arch Linux (AUR)
+
+Coming soon. New AUR registrations are closed at the moment, so there is no date yet. Until then, use the AppImage, or
+build from source below.
 
 ### Tarball
 

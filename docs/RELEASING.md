@@ -18,6 +18,9 @@ x86_64 AppImage and `SHA256SUMS`, and can update the AUR package.
 
 ### AUR
 
+Not published yet: the AUR is closed for new registrations. Everything below is ready for when it opens, and the release
+workflow skips the AUR step until `AUR_PUBLISH` is set.
+
 1. Make an account on <https://aur.archlinux.org> and add your SSH public key to it (*My Account*).
 2. Reserve the package name by pushing the first version by hand (the AUR creates the package on the first push):
 
