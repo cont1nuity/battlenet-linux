@@ -1,0 +1,15 @@
+[package]
+name = "bnr-proton"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "bnr_proton"
+
+[dependencies]
+
+[dev-dependencies]
+tempfile.workspace = true
