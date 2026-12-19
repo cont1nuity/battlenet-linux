@@ -103,6 +103,7 @@ pub(crate) enum Tab {
     General,
     Downloads,
     GameSettings,
+    Interface,
     About,
 }
 

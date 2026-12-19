@@ -293,6 +293,14 @@ export component MainWindow inherits Window {
     in-out property <bool> notify-messages: true;
     in-out property <bool> message-sound: true;
     in-out property <bool> close-to-tray;
+    // Parts of the window that can be switched off in the settings.
+    in-out property <bool> show-shop: true;
+    in-out property <bool> show-news: true;
+    in-out property <bool> show-gifts: true;
+    in-out property <bool> show-friends: true;
+    changed show-shop => { if !root.show-shop && root.nav-page == 1 { root.nav-page = 0; } }
+    changed show-news => { if !root.show-news && root.nav-page == 2 { root.nav-page = 0; } }
+    changed show-gifts => { if !root.show-gifts && root.nav-page == 3 { root.nav-page = root.prev-page; } }
     in property <bool> tray-available;
     in-out property <string> gs-prefix;
     in property <[string]> gs-runtimes;
@@ -367,15 +375,15 @@ export component MainWindow inherits Window {
                 Text { text: root.has-app-icon ? "BATTLE.NET" : "BNR"; color: root.has-app-icon ? P.text : P.accent; font-size: root.has-app-icon ? 15px : 20px; font-weight: 700; vertical-alignment: center; }
                 Rectangle { width: 16px; }
                 NavTab { text: "Games"; active: root.nav-page == 0; clicked => { root.nav-page = 0; } }
-                NavTab { text: "Shop"; active: root.nav-page == 1; clicked => { if root.nav-page == 1 { News.shop-home(); } root.nav-page = 1; } }
-                NavTab { text: "News"; active: root.nav-page == 2; clicked => { if root.nav-page == 2 { News.news-home(); } root.nav-page = 2; } }
+                if root.show-shop: NavTab { text: "Shop"; active: root.nav-page == 1; clicked => { if root.nav-page == 1 { News.shop-home(); } root.nav-page = 1; } }
+                if root.show-news: NavTab { text: "News"; active: root.nav-page == 2; clicked => { if root.nav-page == 2 { News.news-home(); } root.nav-page = 2; } }
                 Rectangle { horizontal-stretch: 1; }
                 if root.account-text == "Log in": Btn {
                     text: "Log in"; primary: true; font-size: 14px; width: 96px; height: 32px;
                     y: (parent.height - self.height) / 2;
                     clicked => { root.start-login(); }
                 }
-                Rectangle {
+                if root.show-friends: Rectangle {
                     width: 44px;
                     FriendsButton { y: (parent.height - self.height) / 2; active: Social.open; clicked => { Social.open = !Social.open; } }
                     if Social.unread-total > 0: Rectangle {
@@ -383,7 +391,7 @@ export component MainWindow inherits Window {
                         Text { text: Social.unread-total > 99 ? "99+" : Social.unread-total; color: white; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
-                Rectangle {
+                if root.show-gifts: Rectangle {
                     width: 44px;
                     GiftButton { y: (parent.height - self.height) / 2; active: root.nav-page == 3; clicked => { if root.nav-page == 3 { root.nav-page = root.prev-page; } else { root.prev-page = root.nav-page; root.nav-page = 3; } } }
                     if root.gift-count > 0: Rectangle {
@@ -513,7 +521,7 @@ export component MainWindow inherits Window {
             if root.nav-page == 1: ShopPage { }
             if root.nav-page == 2: NewsPage { }
             if root.nav-page == 3: GiftsPage { close => { root.nav-page = root.prev-page; } }
-            if Social.open: FriendsPanel { }
+            if Social.open && root.show-friends: FriendsPanel { }
         }
 
         if root.error-text != "": Rectangle {
@@ -559,7 +567,7 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             VerticalLayout {
                 width: 190px; padding: 12px; spacing: 4px; alignment: start;
-                for t[i] in ["General", "Downloads", "Game Settings", "About"]: Rectangle {
+                for t[i] in ["General", "Downloads", "Game Settings", "Interface", "About"]: Rectangle {
                     height: 36px; border-radius: 3px;
                     background: i == root.settings-tab ? P.row-selected : tab-ta.has-hover ? P.row-hover : transparent;
                     Text { text: t; color: i == root.settings-tab ? white : P.weak; font-size: 14px; font-weight: 600; x: 14px; vertical-alignment: center; }
@@ -639,6 +647,15 @@ export component MainWindow inherits Window {
                     }
                 }
                 if root.settings-tab == 3: VerticalLayout {
+                    spacing: 10px;
+                    Text { text: "Show in the launcher"; color: P.text; font-size: 15px; font-weight: 700; }
+                    CheckBox { text: "Shop tab"; checked <=> root.show-shop; toggled => { root.settings-changed(); } }
+                    CheckBox { text: "News tab"; checked <=> root.show-news; toggled => { root.settings-changed(); } }
+                    CheckBox { text: "Gift inventory icon"; checked <=> root.show-gifts; toggled => { root.settings-changed(); } }
+                    CheckBox { text: "Friends list"; checked <=> root.show-friends; toggled => { root.settings-changed(); } }
+                    Text { text: "Messages and notifications keep working while the friends list is hidden."; color: P.weak; font-size: 12px; wrap: word-wrap; }
+                }
+                if root.settings-tab == 4: VerticalLayout {
                     spacing: 10px;
                     Text { text: "bnr"; color: P.accent; font-size: 24px; font-weight: 700; }
                     Text { text: "Version " + root.about-version; color: P.text; font-size: 14px; }

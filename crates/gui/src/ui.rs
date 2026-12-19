@@ -642,7 +642,17 @@ fn help_items(list: &[crate::help::Entry]) -> ModelRc<HelpItem> {
 }
 
 /// Loads the settings forms from the config; done when the dialog opens, not on every refresh, so typing is never overwritten.
+/// Which parts of the window show, from the settings.
+fn apply_interface(app: &App, w: &MainWindow) {
+    let s = &app.cfg.settings;
+    w.set_show_shop(s.show_shop);
+    w.set_show_news(s.show_news);
+    w.set_show_gifts(s.show_gifts);
+    w.set_show_friends(s.show_friends);
+}
+
 fn load_settings(app: &App, w: &MainWindow, m: &Models) {
+    apply_interface(app, w);
     let s = &app.cfg.settings;
     w.set_after_launch(match s.after_launch {
         AfterLaunch::Keep => 0,
@@ -701,6 +711,10 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     s.notify_messages = w.get_notify_messages();
     s.message_sound = w.get_message_sound();
     s.close_to_tray = w.get_close_to_tray();
+    s.show_shop = w.get_show_shop();
+    s.show_news = w.get_show_news();
+    s.show_gifts = w.get_show_gifts();
+    s.show_friends = w.get_show_friends();
     if let Some(family) = app.gs_open.clone() {
         let runtimes: Vec<String> = app.runtimes.iter().map(|r| r.name.clone()).collect();
         let mut g = app.cfg.settings_of(&family);
@@ -773,6 +787,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         inst_packages: Rc::new(VecModel::default()),
     });
     w.set_regions(ModelRc::new(VecModel::from(bnr_core::catalog::REGIONS.iter().map(|r| ss(r.1)).collect::<Vec<_>>())));
+    apply_interface(&app.borrow(), w);
     w.set_gs_families(ModelRc::from(m.families.clone()));
     w.set_avatar_choices(ModelRc::from(m.choices.clone()));
     w.set_avatar_groups(ModelRc::from(m.groups.clone()));
@@ -880,7 +895,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             app.borrow_mut().settings = Some(match tab {
                 1 => Tab::Downloads,
                 2 => Tab::GameSettings,
-                3 => Tab::About,
+                3 => Tab::Interface,
+                4 => Tab::About,
                 _ => Tab::General,
             });
             load_settings(&app.borrow(), &win, &m);

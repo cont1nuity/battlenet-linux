@@ -92,6 +92,15 @@ pub struct Settings {
     /// Closing the window leaves the launcher running in the tray.
     #[serde(default)]
     pub close_to_tray: bool,
+    /// Parts of the window the user can switch off.
+    #[serde(default = "yes")]
+    pub show_shop: bool,
+    #[serde(default = "yes")]
+    pub show_news: bool,
+    #[serde(default = "yes")]
+    pub show_gifts: bool,
+    #[serde(default = "yes")]
+    pub show_friends: bool,
 }
 
 fn yes() -> bool {
@@ -119,6 +128,10 @@ impl Default for Settings {
             notify_messages: true,
             message_sound: true,
             close_to_tray: false,
+            show_shop: true,
+            show_news: true,
+            show_gifts: true,
+            show_friends: true,
         }
     }
 }
@@ -328,6 +341,14 @@ mod tests {
         let back = Config::load(&p).unwrap();
         assert_eq!(back.games["classic"].runtime.as_deref(), Some("GE-Proton"));
         assert_eq!(back.settings_of("fenris").prefix.as_deref(), Some(Path::new("/p")), "a game not added yet starts with the shared prefix");
+    }
+
+    #[test]
+    fn interface_parts_show_unless_switched_off() {
+        let old: Config = toml::from_str("[settings]\nauto_update = true\n").unwrap();
+        assert!(old.settings.show_shop && old.settings.show_news && old.settings.show_gifts && old.settings.show_friends, "a config from before the option shows everything");
+        let off: Config = toml::from_str("[settings]\nshow_news = false\n").unwrap();
+        assert!(off.settings.show_shop && !off.settings.show_news);
     }
 
     #[test]
