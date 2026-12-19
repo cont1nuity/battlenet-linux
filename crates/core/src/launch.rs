@@ -64,7 +64,7 @@ fn without_dir(list: &std::ffi::OsStr, dir: &Path) -> Option<std::ffi::OsString>
 
 /// Inside an AppImage the launcher's own settings (the bundled GTK, its libraries and data directories) are in the
 /// environment. They are for the launcher only: Proton and its container runtime must see the system's.
-fn leave_appimage(cmd: &mut std::process::Command) {
+pub fn leave_appimage(cmd: &mut std::process::Command) {
     let Some(dir) = std::env::var_os("APPDIR").map(PathBuf::from) else { return };
     for k in ["APPDIR", "APPIMAGE", "ARGV0", "OWD", "GDK_BACKEND", "GTK_THEME", "GTK_PATH", "GTK_EXE_PREFIX", "GTK_DATA_PREFIX", "GTK_IM_MODULE_FILE", "GDK_PIXBUF_MODULE_FILE", "GSETTINGS_SCHEMA_DIR", "GI_TYPELIB_PATH", "GIO_EXTRA_MODULES"] {
         cmd.env_remove(k);

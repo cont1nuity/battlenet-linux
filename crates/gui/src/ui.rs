@@ -1315,6 +1315,12 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     on!(on_login_save, |a, win| {
         a.login_save(win.get_login_paste().to_string());
     });
+    on!(on_login_pasted, |a, win| {
+        let text = win.get_login_paste().to_string();
+        if text.contains("ST=") && a.login.as_ref().is_some_and(|f| !f.busy) {
+            a.login_save(text);
+        }
+    });
     on!(on_login_cancel, |a, win| {
         win.set_login_paste(ss(""));
         a.login = None;

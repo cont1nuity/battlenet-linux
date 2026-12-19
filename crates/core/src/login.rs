@@ -135,6 +135,26 @@ pub(crate) fn locale_of(game: &Game) -> String {
     from_tags.unwrap_or_else(|| "enUS".into())
 }
 
+/// Where the log files go, apart from the saved logins and tokens: this folder is safe to share when reporting a problem.
+pub fn logs_dir() -> PathBuf {
+    let dir = state_dir().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Earlier versions kept the logs next to the saved logins; moves them to `logs_dir`.
+pub fn migrate_logs() {
+    let Ok(entries) = std::fs::read_dir(state_dir()) else { return };
+    for p in entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "log")) {
+        if let Some(name) = p.file_name() {
+            let to = logs_dir().join(name);
+            if !to.exists() {
+                let _ = std::fs::rename(&p, to);
+            }
+        }
+    }
+}
+
 /// The last lines Proton printed, for an error message ("" when there is nothing); the whole log stays in `helper.log`.
 fn helper_log_tail(log: &Path) -> String {
     let text = std::fs::read_to_string(log).unwrap_or_default();
@@ -171,7 +191,7 @@ fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String>
         cmd.env("BNET_CLIENT_TOKEN", t);
     }
     // What Proton says goes to a file: when it fails, that is the only place that tells why.
-    let log = state_dir().join("helper.log");
+    let log = logs_dir().join("helper.log");
     match std::fs::File::create(&log).and_then(|f| f.try_clone().map(|c| (f, c))) {
         Ok((f, f2)) => cmd.stdout(f).stderr(f2),
         Err(_) => cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()),
@@ -347,10 +367,10 @@ fn device_id() -> Result<String> {
     Ok(id)
 }
 
-/// One line in the chat log (`chat.log` in the state directory), for finding out why a session ended.
+/// One line in the chat log (`chat.log` in the logs folder), for finding out why a session ended.
 pub fn note_chat(line: &str) {
     use std::io::Write;
-    let path = state_dir().join("chat.log");
+    let path = logs_dir().join("chat.log");
     // Start over when it gets long.
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
         let _ = std::fs::remove_file(&path);
@@ -532,7 +552,27 @@ fn webview_profile_dir() -> Result<PathBuf> {
 
 /// Where the login window helper writes its diagnostic trail.
 pub fn webview_log_path() -> PathBuf {
-    state_dir().join("login-webview.log")
+    logs_dir().join("login-webview.log")
+}
+
+/// Blanks login tokens in a log text, so a log can be shared: `ST=...` values and bare `EU-<32 hex>-<digits>` tokens.
+fn redact_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("ST=") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        out.push_str("<token>");
+        let end = tail.find(|c: char| c == '&' || c == '#' || c == '"' || c == '\'' || c.is_whitespace()).unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out.split_inclusive(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=' || c == '&')
+        .map(|w| {
+            let body = w.trim_end_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '=' || c == '&');
+            if parse_token(body).is_ok() && !body.contains("://") { w.replacen(body, "<token>", 1) } else { w.to_string() }
+        })
+        .collect()
 }
 
 /// Shows Blizzard's login page in a window and returns the token once the page redirects to `localhost:0`.
@@ -553,14 +593,22 @@ fn run_login_window(url: &str, silent: bool) -> Result<String> {
     if silent {
         cmd.arg("--silent");
     }
+    // Whatever the toolkit complains about goes into the same log as the helper's own notes: when the window
+    // stays blank on someone's machine, that is the only trace.
+    let log = webview_log_path();
+    let _ = std::fs::write(&log, "");
+    let stderr = std::fs::OpenOptions::new().append(true).open(&log).map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null());
     let out = cmd
         .arg(url)
-        .env("BNET_CLIENT_LOGIN_LOG", webview_log_path())
+        .env("BNET_CLIENT_LOGIN_LOG", &log)
         .env("BNET_CLIENT_LOGIN_DATA", webview_profile_dir()?)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(stderr)
         .output()
         .context("starting the login window")?;
+    if let Ok(text) = std::fs::read_to_string(&log) {
+        let _ = std::fs::write(&log, redact_tokens(&text));
+    }
     // A captured token counts even if the helper then exited badly.
     if let Ok(t) = parse_token(String::from_utf8_lossy(&out.stdout).trim()) {
         return Ok(t);
@@ -586,7 +634,10 @@ pub fn open_web_window(url: &str, title: &str) -> Result<()> {
 /// Opens the login page in the default browser (any browser works); `BNET_CLIENT_BROWSER` overrides the command.
 pub fn open_browser(url: &str) {
     let bin = std::env::var("BNET_CLIENT_BROWSER").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "xdg-open".into());
-    let _ = std::process::Command::new(bin).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    launch::leave_appimage(&mut cmd);
+    let _ = cmd.spawn();
 }
 
 #[cfg(test)]
@@ -594,6 +645,14 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "EU-0123456789abcdef0123456789abcdef-123456789";
+
+    #[test]
+    fn logs_never_keep_a_login_token() {
+        let text = format!("load http://localhost:0/?ST={TOKEN}&x=1 failed\nGTK said {TOKEN} once\nexit 0: token captured\n");
+        let clean = redact_tokens(&text);
+        assert!(!clean.contains("0123456789abcdef"), "{clean}");
+        assert!(clean.contains("x=1 failed") && clean.contains("exit 0: token captured"), "{clean}");
+    }
 
     #[test]
     fn parses_token_from_redirect_or_bare() {

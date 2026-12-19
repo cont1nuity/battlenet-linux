@@ -488,6 +488,8 @@ export component MainWindow inherits Window {
     callback login-use-browser();
     callback login-open-browser();
     callback login-save();
+    // the address field changed: a whole address (a paste) is saved without another click
+    callback login-pasted();
     callback login-cancel();
 
     VerticalLayout {
@@ -946,6 +948,7 @@ export component MainWindow inherits Window {
             padding: 22px; spacing: 12px; alignment: start;
             if root.login-window-mode: Text { text: "A login window is open. Log in there, 2FA included; it closes by itself when done."; color: P.text; font-size: 14px * Fonts.scale; wrap: word-wrap; }
             if root.login-window-mode: Text { text: "Waiting for login..."; color: P.weak; font-size: 13px * Fonts.scale; }
+            if root.login-window-mode: Text { text: "Is the window blank, missing or stuck? Log in with your own browser instead."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
             if root.login-window-mode: Btn { text: "Use my browser instead"; width: 210px * Fonts.scale; clicked => { root.login-use-browser(); } }
             if !root.login-window-mode: Text { text: "1. Log in on Blizzard's page (it opened in your browser, 2FA included):"; color: P.text; font-size: 14px * Fonts.scale; }
             if !root.login-window-mode: HorizontalLayout {
@@ -953,8 +956,12 @@ export component MainWindow inherits Window {
                 LineEdit { text: root.login-url; read-only: true; }
                 Btn { text: "Open again"; width: 110px * Fonts.scale; clicked => { root.login-open-browser(); } }
             }
-            if !root.login-window-mode: Text { text: "2. When the login is done, the page keeps loading or shows an error. That is normal: it was sent to http://localhost:0/?ST=..., which nothing answers. Copy that whole address from the browser's address bar (click it, Ctrl+A, Ctrl+C) and paste it here:"; color: P.text; font-size: 14px * Fonts.scale; wrap: word-wrap; }
-            if !root.login-window-mode: LineEdit { text <=> root.login-paste; input-type: password; placeholder-text: "http://localhost:0/?ST=..."; }
+            if !root.login-window-mode: Text { text: "2. When the login is done, the browser keeps loading or shows an error. That is normal: Blizzard sent it to http://localhost:0/?ST=..., which nothing answers. Copy that whole address from the browser's address bar (click it, Ctrl+A, Ctrl+C), then press Paste:"; color: P.text; font-size: 14px * Fonts.scale; wrap: word-wrap; }
+            if !root.login-window-mode: HorizontalLayout {
+                spacing: 8px;
+                paste-field := LineEdit { text <=> root.login-paste; input-type: password; placeholder-text: "http://localhost:0/?ST=..."; edited(t) => { root.login-pasted(); } }
+                Btn { text: "Paste"; width: 90px * Fonts.scale; enabled: !root.login-busy; clicked => { paste-field.focus(); paste-field.paste(); } }
+            }
             if root.login-error != "": Text { text: root.login-error; color: P.bad; font-size: 13px * Fonts.scale; wrap: word-wrap; }
             if !root.login-window-mode: HorizontalLayout {
                 spacing: 10px; alignment: end;

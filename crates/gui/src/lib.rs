@@ -40,6 +40,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         instance::Claim::Mine(l) => l,
     };
     bnet_core::config::migrate_legacy_dirs();
+    bnet_core::login::migrate_logs();
     log_panics();
     let _ = slint::set_xdg_app_id("bnet-client");
     let wayland = prefer_x11();
@@ -108,8 +109,7 @@ fn log_panics() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         use std::io::Write;
-        let dir = controller::state_dir();
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = bnet_core::login::logs_dir();
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
             let _ = writeln!(f, "{info}\n{}\n", std::backtrace::Backtrace::force_capture());
         }

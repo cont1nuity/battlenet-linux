@@ -213,6 +213,13 @@ fn main() {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
     }
+    // The launcher's own window is an X11 one (Xwayland on a Wayland desktop), and that is the path every setup has
+    // been seen to draw correctly; WebKit's native Wayland path is where NVIDIA setups show a blank page.
+    // `BNET_CLIENT_LOGIN_WAYLAND=1` keeps the native one.
+    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("BNET_CLIENT_LOGIN_WAYLAND").is_none() {
+        // SAFETY: nothing else runs yet.
+        unsafe { std::env::set_var("GDK_BACKEND", "x11") };
+    }
     // The AppImage's WebKit looks for its helper processes relative to the working directory (see packaging/appimage).
     if let Some(dir) = std::env::var_os("APPDIR") {
         let _ = std::env::set_current_dir(std::path::Path::new(&dir).join("usr"));
@@ -243,10 +250,22 @@ fn main() {
         std::process::exit(2);
     };
     if let Some(p) = std::env::var_os("BNET_CLIENT_LOGIN_LOG").map(std::path::PathBuf::from) {
-        let _ = std::fs::write(&p, "");
         let _ = LOG.set(p);
     }
     log(&format!("start {}", safe(&url)));
+    // The facts a report needs: which session, which backend, which WebKit.
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| "-".into());
+    // SAFETY: plain version getters.
+    let (major, minor, micro) = unsafe { (webkit2gtk_sys::webkit_get_major_version(), webkit2gtk_sys::webkit_get_minor_version(), webkit2gtk_sys::webkit_get_micro_version()) };
+    log(&format!(
+        "webkit {major}.{minor}.{micro}, session {}, wayland {}, display {}, gdk backend {}, appimage {}, gpu paths {}",
+        var("XDG_SESSION_TYPE"),
+        var("WAYLAND_DISPLAY"),
+        var("DISPLAY"),
+        var("GDK_BACKEND"),
+        std::env::var_os("APPDIR").is_some(),
+        if std::env::var_os("BNET_CLIENT_LOGIN_GPU").is_some() { "on" } else { "off" },
+    ));
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()

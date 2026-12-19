@@ -296,7 +296,7 @@ fn chat_log(e: &social::Event) {
 
 /// Runs background work, turning a panic into an error the window can show instead of a silently dead job.
 fn guarded(f: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow::anyhow!("internal error, details are in {}", state_dir().join("crash.log").display())))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow::anyhow!("internal error, details are in {}", login::logs_dir().join("crash.log").display())))
 }
 
 /// Fraction done and the status line of a download; tolerant of a byte count past the total.
@@ -487,9 +487,7 @@ impl App {
     /// Starts the game, with a login token the chat connection just made or, without one, a new sign-in for it.
     fn launch(&mut self, name: &str, minted: Option<social::Secret>) {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
-        let log_dir = state_dir();
-        let log_path = log_dir.join(format!("{name}.log"));
-        let _ = std::fs::create_dir_all(&log_dir);
+        let log_path = login::logs_dir().join(format!("{name}.log"));
         let send = Arc::new(self.sender());
         let name = name.to_string();
         std::thread::spawn(move || {

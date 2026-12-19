@@ -13,9 +13,14 @@ fn main() -> Result<(), slint::PlatformError> {
     std::fs::create_dir_all(cfg.join("bnet-client")).unwrap();
     std::fs::create_dir_all(state.join("bnet-client")).unwrap();
     // A saved chat login makes the panel show the list instead of the login prompt.
-    std::fs::write(state.join("bnet-client/chat-eu.token"), "EU-0123456789abcdef0123456789abcdef-1").unwrap();
+    if std::env::var_os("BNET_CLIENT_PREVIEW_NO_LOGIN").is_none() {
+        std::fs::write(state.join("bnet-client/chat-eu.token"), "EU-0123456789abcdef0123456789abcdef-1").unwrap();
+    }
     // A saved game login with a license, so the license list is filled and nothing is looked up.
-    std::fs::write(state.join("bnet-client/login-wow.json"), r#"{"saved_at":0,"account_id":"1","region":"EU","licenses":[{"id":1,"name":"World of Warcraft"}],"key":"WoW"}"#).unwrap();
+    // (`BNET_CLIENT_PREVIEW_NO_LOGIN=1` leaves both logins out, so the Log in button and its dialog can be tried.)
+    if std::env::var_os("BNET_CLIENT_PREVIEW_NO_LOGIN").is_none() {
+        std::fs::write(state.join("bnet-client/login-wow.json"), r#"{"saved_at":0,"account_id":"1","region":"EU","licenses":[{"id":1,"name":"World of Warcraft"}],"key":"WoW"}"#).unwrap();
+    }
     // SAFETY: nothing else is running yet.
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", &cfg);
