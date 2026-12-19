@@ -56,6 +56,30 @@ pub fn pick_runtime(name: Option<&str>) -> Result<Runtime> {
     }
 }
 
+/// A list like `PATH` without the entries under `dir`; none when nothing is left.
+fn without_dir(list: &std::ffi::OsStr, dir: &Path) -> Option<std::ffi::OsString> {
+    let kept: Vec<PathBuf> = std::env::split_paths(list).filter(|p| !p.starts_with(dir)).collect();
+    if kept.is_empty() { None } else { std::env::join_paths(kept).ok() }
+}
+
+/// Inside an AppImage the launcher's own settings (the bundled GTK, its libraries and data directories) are in the
+/// environment. They are for the launcher only: Proton and its container runtime must see the system's.
+fn leave_appimage(cmd: &mut std::process::Command) {
+    let Some(dir) = std::env::var_os("APPDIR").map(PathBuf::from) else { return };
+    for k in ["APPDIR", "APPIMAGE", "ARGV0", "OWD", "GDK_BACKEND", "GTK_THEME", "GTK_PATH", "GTK_EXE_PREFIX", "GTK_DATA_PREFIX", "GTK_IM_MODULE_FILE", "GDK_PIXBUF_MODULE_FILE", "GSETTINGS_SCHEMA_DIR", "GI_TYPELIB_PATH", "GIO_EXTRA_MODULES"] {
+        cmd.env_remove(k);
+    }
+    for k in ["PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS", "PYTHONPATH", "PERL5LIB", "QT_PLUGIN_PATH"] {
+        match std::env::var_os(k) {
+            Some(v) => match without_dir(&v, &dir) {
+                Some(rest) => cmd.env(k, rest),
+                None => cmd.env_remove(k),
+            },
+            None => continue,
+        };
+    }
+}
+
 pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: Vec<String>) -> Result<std::process::Command> {
     let prefix = game.prefix.clone().context("no prefix configured for this game (bnet-client add --prefix ...)")?;
     let runtime = pick_runtime(game.runtime.as_deref())?;
@@ -64,8 +88,8 @@ pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: V
     s.cwd = cwd;
     s.args = args.into_iter().map(Into::into).collect();
     s.env = game.env.iter().map(|(k, v)| (k.into(), v.into())).collect();
-    match game.launcher {
-        Launcher::Proton => Ok(s.command()),
+    let mut cmd = match game.launcher {
+        Launcher::Proton => s.command(),
         Launcher::Umu => {
             let mut c = std::process::Command::new("umu-run");
             c.arg(&s.exe).args(&s.args);
@@ -78,9 +102,11 @@ pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: V
             if let Some(d) = &s.cwd {
                 c.current_dir(d);
             }
-            Ok(c)
+            c
         }
-    }
+    };
+    leave_appimage(&mut cmd);
+    Ok(cmd)
 }
 
 /// Command line for the game; with `launcher_login` it carries the arguments the official client passes.
@@ -148,6 +174,18 @@ pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<s
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn appimage_entries_are_dropped_from_path_lists() {
+        let dir = Path::new("/tmp/.mount_abc");
+        let list = std::env::join_paths(["/tmp/.mount_abc/usr/bin", "/usr/bin", "/tmp/.mount_abc/usr/lib/x", "/bin"]).unwrap();
+        assert_eq!(without_dir(&list, dir).unwrap(), std::ffi::OsString::from("/usr/bin:/bin"));
+        // a sibling directory with the same beginning is not under it
+        let near = std::env::join_paths(["/tmp/.mount_abcd/usr/bin"]).unwrap();
+        assert_eq!(without_dir(&near, dir).unwrap(), near);
+        let only = std::env::join_paths(["/tmp/.mount_abc/usr/lib"]).unwrap();
+        assert_eq!(without_dir(&only, dir), None);
+    }
 
     #[test]
     fn windows_path_follows_symlinked_root() {

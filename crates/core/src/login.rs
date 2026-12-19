@@ -9,7 +9,7 @@ use crate::install::Install;
 use crate::launch;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Windows-side helper (DPAPI + registry); empty when the build had no mingw.
@@ -135,6 +135,22 @@ pub(crate) fn locale_of(game: &Game) -> String {
     from_tags.unwrap_or_else(|| "enUS".into())
 }
 
+/// The last lines Proton printed, for an error message ("" when there is nothing); the whole log stays in `helper.log`.
+fn helper_log_tail(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = &lines[lines.len().saturating_sub(6)..];
+    if tail.is_empty() {
+        return String::new();
+    }
+    let mut s = format!(": {}", tail.join(" | "));
+    if s.len() > 600 {
+        s.truncate(s.floor_char_boundary(600));
+        s.push_str("...");
+    }
+    format!("{s} (full output: {})", log.display())
+}
+
 /// Runs the helper inside the game's prefix and returns what it reported.
 fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String> {
     if HELPER.is_empty() {
@@ -154,19 +170,24 @@ fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String>
     if let Some(t) = token {
         cmd.env("BNET_CLIENT_TOKEN", t);
     }
-    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // What Proton says goes to a file: when it fails, that is the only place that tells why.
+    let log = state_dir().join("helper.log");
+    match std::fs::File::create(&log).and_then(|f| f.try_clone().map(|c| (f, c))) {
+        Ok((f, f2)) => cmd.stdout(f).stderr(f2),
+        Err(_) => cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()),
+    };
     let mut child = cmd.spawn().context("starting the token helper through Proton")?;
     let deadline = std::time::Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(st) = child.try_wait()? {
             if !st.success() {
-                bail!("token helper failed ({st})");
+                bail!("token helper failed ({st}){}", helper_log_tail(&log));
             }
             break;
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
-            bail!("token helper timed out");
+            bail!("token helper timed out{}", helper_log_tail(&log));
         }
         std::thread::sleep(Duration::from_millis(200));
     }

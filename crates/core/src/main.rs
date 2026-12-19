@@ -231,7 +231,7 @@ async fn main() -> Result<()> {
             let input = match from_window {
                 Some(t) => t,
                 None => {
-                    println!("Log in on this page (it ends on an error page, that is expected):\n\n  {url}\n");
+                    println!("Log in on this page. When it is done it keeps loading or shows an error: that is expected, the login is finished:\n\n  {url}\n");
                     login::open_browser(&url);
                     println!("Then copy the whole address starting with http://localhost:0/?ST=... from the address bar and paste it here:");
                     let mut line = String::new();

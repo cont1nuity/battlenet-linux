@@ -903,7 +903,7 @@ export component MainWindow inherits Window {
     // ===== login dialog =====
     if root.login-live: Dialog {
         open: root.login-open; faded-out => { root.login-live = false; }
-        heading: "Log in to Battle.net"; dialog-width: 600px; dialog-height: 330px;
+        heading: "Log in to Battle.net"; dialog-width: 600px; dialog-height: 360px;
         closed => { root.login-cancel(); }
         VerticalLayout {
             padding: 22px; spacing: 12px; alignment: start;
@@ -916,7 +916,7 @@ export component MainWindow inherits Window {
                 LineEdit { text: root.login-url; read-only: true; }
                 Btn { text: "Open again"; width: 110px * Fonts.scale; clicked => { root.login-open-browser(); } }
             }
-            if !root.login-window-mode: Text { text: "2. The page ends on an error for an address starting with http://localhost:0/?ST=...\n    Copy the whole address from the address bar and paste it here:"; color: P.text; font-size: 14px * Fonts.scale; wrap: word-wrap; }
+            if !root.login-window-mode: Text { text: "2. When the login is done, the page keeps loading or shows an error. That is normal: it was sent to http://localhost:0/?ST=..., which nothing answers. Copy that whole address from the browser's address bar (click it, Ctrl+A, Ctrl+C) and paste it here:"; color: P.text; font-size: 14px * Fonts.scale; wrap: word-wrap; }
             if !root.login-window-mode: LineEdit { text <=> root.login-paste; input-type: password; placeholder-text: "http://localhost:0/?ST=..."; }
             if root.login-error != "": Text { text: root.login-error; color: P.bad; font-size: 13px * Fonts.scale; wrap: word-wrap; }
             if !root.login-window-mode: HorizontalLayout {
