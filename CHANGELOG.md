@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4
+
+- Suggest Faugus's Battle.net folder as the install location
+- Use the Battle.net logo as the app icon, name WoW products plainly, drop the dry run checkbox
+- Changelog for 0.1.3
+
 ## 0.1.3
 
 - Fix the login window showing no login form on some graphics setups
