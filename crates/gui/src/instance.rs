@@ -8,16 +8,19 @@ fn socket_path() -> PathBuf {
 }
 
 pub(crate) enum Claim {
-    /// Another launcher is running and has been told to show itself.
+    /// Another launcher is running (and has been told to show itself, unless the start was a quiet one).
     Running,
     /// This one is the launcher; the listener (when it could be made) takes the next start's request.
     Mine(Option<UnixListener>),
 }
 
-pub(crate) fn claim() -> Claim {
+pub(crate) fn claim(show: bool) -> Claim {
     let path = socket_path();
     if let Ok(mut other) = UnixStream::connect(&path) {
-        let _ = other.write_all(b"show\n");
+        // The login start-up must not pop up the window of a launcher that is already there.
+        if show {
+            let _ = other.write_all(b"show\n");
+        }
         return Claim::Running;
     }
     // Nobody answers: the file is left over from a launcher that did not clean up.
@@ -33,8 +36,10 @@ pub(crate) fn serve(listener: UnixListener, on_show: impl Fn() + Send + 'static)
     std::thread::spawn(move || {
         for mut conn in listener.incoming().flatten() {
             let mut buf = [0u8; 16];
-            let _ = conn.read(&mut buf);
-            on_show();
+            // A quiet start connects and says nothing.
+            if conn.read(&mut buf).is_ok_and(|n| n > 0) {
+                on_show();
+            }
         }
     });
 }
@@ -53,17 +58,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // SAFETY: this is the only test touching the environment.
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
-        let Claim::Mine(Some(listener)) = claim() else { panic!("the first start owns the launcher") };
+        let Claim::Mine(Some(listener)) = claim(true) else { panic!("the first start owns the launcher") };
         let (tx, rx) = std::sync::mpsc::channel();
         serve(listener, move || {
             let _ = tx.send(());
         });
-        assert!(matches!(claim(), Claim::Running));
+        assert!(matches!(claim(false), Claim::Running));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "a quiet start leaves the window alone");
+        assert!(matches!(claim(true), Claim::Running));
         rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the running launcher was asked to show itself");
         // A leftover socket file with nobody behind it does not block a start.
         release();
         std::fs::write(socket_path(), b"").unwrap();
-        assert!(matches!(claim(), Claim::Mine(Some(_))));
+        assert!(matches!(claim(true), Claim::Mine(Some(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

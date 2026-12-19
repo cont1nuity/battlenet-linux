@@ -636,15 +636,23 @@ impl App {
             w.window().set_minimized(false);
             w.window().with_winit_window(|ww| ww.focus_window());
         }
+        // A window that started hidden had no icon to take yet.
+        self.window_icon();
+    }
+
+    fn window_icon(&self) {
+        use slint::winit_030::{WinitWindowAccessor, winit};
+        if let (Some(w), Some(icon)) = (self.win.upgrade(), &self.app_icon)
+            && let Ok(i) = winit::window::Icon::from_rgba(icon.rgba.clone(), icon.w, icon.h)
+        {
+            w.window().with_winit_window(|ww| ww.set_window_icon(Some(i)));
+        }
     }
 
     /// Sets the launcher's icon on the window and the desktop entry (the tray has it from the start).
     fn app_icon_ready(&mut self, icon: crate::icons::RawIcon) {
-        use slint::winit_030::{WinitWindowAccessor, winit};
-        if let (Some(w), Ok(i)) = (self.win.upgrade(), winit::window::Icon::from_rgba(icon.rgba.clone(), icon.w, icon.h)) {
-            w.window().with_winit_window(|ww| ww.set_window_icon(Some(i)));
-        }
         self.app_icon = Some(icon.clone());
+        self.window_icon();
         std::thread::spawn(move || crate::desktop::install(&icon));
     }
 

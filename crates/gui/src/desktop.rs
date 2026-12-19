@@ -57,7 +57,7 @@ fn install_in(base: &Path, exe: &Path, icon: &RawIcon) {
             }
         }
     }
-    let entry = format!("[Desktop Entry]\nType=Application\nName=Battle.net\nComment=Unofficial Battle.net launcher\nExec={}\nIcon={name}\nCategories=Game;\nStartupWMClass=bnet-client\nTerminal=false\n", exe.display());
+    let entry = format!("[Desktop Entry]\nType=Application\nName=Battle.net\nComment=Unofficial Battle.net launcher\nExec={}\nIcon={name}\nCategories=Game;\nStartupWMClass=bnet-client\nTerminal=false\n", exec_path(exe));
     let path = base.join("applications/bnet-client.desktop");
     if std::fs::read_to_string(&path).ok().as_deref() != Some(entry.as_str()) {
         if let Some(dir) = path.parent() {
@@ -67,9 +67,84 @@ fn install_in(base: &Path, exe: &Path, icon: &RawIcon) {
     }
 }
 
+/// A program path as the `Exec` key wants it: quoted when it has spaces.
+fn exec_path(exe: &Path) -> String {
+    let p = exe.display().to_string();
+    if p.contains(char::is_whitespace) { format!("\"{p}\"") } else { p }
+}
+
+fn autostart_file(config: &Path) -> PathBuf {
+    config.join("autostart/bnet-client.desktop")
+}
+
+fn config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
+/// The program to start at login: inside an AppImage the image file, else this executable.
+fn own_exe() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok())
+}
+
+/// The name of the installed icon, when it has been written (the entry works without it).
+fn installed_icon_name() -> String {
+    icon_path().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_else(|| "bnet-client".into())
+}
+
+fn autostart_entry(exe: &Path, icon: &str) -> String {
+    // `--minimized`: sit in the tray at login instead of opening a window.
+    format!("[Desktop Entry]\nType=Application\nName=Battle.net\nComment=Unofficial Battle.net launcher\nExec={} --minimized\nIcon={icon}\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-KDE-autostart-after=panel\n", exec_path(exe))
+}
+
+/// Whether the launcher starts when the user logs in.
+pub fn autostart_enabled() -> bool {
+    config_home().is_some_and(|c| autostart_file(&c).is_file())
+}
+
+fn set_autostart_in(config: &Path, exe: &Path, icon: &str, on: bool) {
+    let path = autostart_file(config);
+    if !on {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let entry = autostart_entry(exe, icon);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(entry.as_str()) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, entry);
+    }
+}
+
+pub fn set_autostart(on: bool) {
+    if let (Some(config), Some(exe)) = (config_home(), own_exe()) {
+        set_autostart_in(&config, &exe, &installed_icon_name(), on);
+    }
+}
+
+/// An entry written by an earlier run may point at a program that has moved (an AppImage in another folder).
+pub fn refresh_autostart() {
+    if autostart_enabled() {
+        set_autostart(true);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autostart_starts_minimized_and_follows_the_program() {
+        let d = std::env::temp_dir().join(format!("bnet-client-autostart-test-{}", std::process::id()));
+        set_autostart_in(&d, Path::new("/opt/My Apps/bnet-client.AppImage"), "icon", true);
+        let text = std::fs::read_to_string(autostart_file(&d)).unwrap();
+        assert!(text.contains("Exec=\"/opt/My Apps/bnet-client.AppImage\" --minimized\n"), "{text}");
+        set_autostart_in(&d, Path::new("/new/place"), "icon", true);
+        assert!(std::fs::read_to_string(autostart_file(&d)).unwrap().contains("Exec=/new/place --minimized\n"));
+        set_autostart_in(&d, Path::new("/new/place"), "icon", false);
+        assert!(!autostart_file(&d).exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn a_changed_icon_gets_a_new_name_and_the_old_file_goes() {

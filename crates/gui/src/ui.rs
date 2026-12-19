@@ -792,6 +792,7 @@ fn load_settings(app: &App, w: &MainWindow, m: &Models) {
     w.set_notify_messages(s.notify_messages);
     w.set_message_sound(s.message_sound);
     w.set_close_to_tray(s.close_to_tray);
+    w.set_autostart(crate::desktop::autostart_enabled());
     w.set_show_whats_new(s.show_whats_new);
     w.set_about_version(ss(crate::selfupdate::VERSION));
     w.set_repo_url(ss(crate::selfupdate::REPOSITORY));
@@ -838,6 +839,10 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     s.notify_messages = w.get_notify_messages();
     s.message_sound = w.get_message_sound();
     s.close_to_tray = w.get_close_to_tray();
+    // The entry itself is the setting: it is what the desktop reads at login.
+    if w.get_autostart() != crate::desktop::autostart_enabled() {
+        crate::desktop::set_autostart(w.get_autostart());
+    }
     s.show_whats_new = w.get_show_whats_new();
     s.show_shop = w.get_show_shop();
     s.show_news = w.get_show_news();

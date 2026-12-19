@@ -36,12 +36,14 @@ fn prefer_x11() -> Option<Option<std::ffi::OsString>> {
 }
 
 pub fn run() -> Result<(), slint::PlatformError> {
-    let listener = match instance::claim() {
+    let minimized = std::env::args().any(|a| a == "--minimized");
+    let listener = match instance::claim(!minimized) {
         instance::Claim::Running => return Ok(()),
         instance::Claim::Mine(l) => l,
     };
     bnet_core::config::migrate_legacy_dirs();
     bnet_core::login::migrate_logs();
+    desktop::refresh_autostart();
     log_panics();
     let _ = slint::set_xdg_app_id("bnet-client");
     let wayland = prefer_x11();
@@ -54,7 +56,11 @@ pub fn run() -> Result<(), slint::PlatformError> {
     }
     let _timer = ui::wire(&win, &app);
     win.global::<Social>().set_open(true);
-    win.show()?;
+    // Started at login: stay in the tray, if there is one to come back from.
+    let hidden = minimized && app.borrow().tray.is_some();
+    if !hidden {
+        win.show()?;
+    }
     // Games and helpers started from here still get the desktop they expect.
     if let Some(saved) = wayland {
         if let Some(w) = saved {

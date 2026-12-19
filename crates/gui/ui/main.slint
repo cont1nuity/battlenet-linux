@@ -386,6 +386,7 @@ export component MainWindow inherits Window {
     in-out property <bool> notify-messages: true;
     in-out property <bool> message-sound: true;
     in-out property <bool> close-to-tray;
+    in-out property <bool> autostart;
     // Parts of the window that can be switched off in the settings.
     in-out property <bool> show-shop: true;
     in-out property <bool> show-news: true;
@@ -742,6 +743,9 @@ export component MainWindow inherits Window {
                     Text { text: "System tray"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     CheckBox { text: "Closing the window keeps the launcher running in the tray"; checked <=> root.close-to-tray; enabled: root.tray-available; toggled => { root.settings-changed(); } }
                     if !root.tray-available: Text { text: "No system tray was found on this desktop."; color: P.weak; font-size: 12px * Fonts.scale; }
+                    Text { text: "Start-up"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                    CheckBox { text: "Start the launcher when I log in"; checked <=> root.autostart; toggled => { root.settings-changed(); } }
+                    Text { text: "It starts in the system tray when there is one, else it opens its window."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
                 }
                 if root.settings-tab == 1: VerticalLayout {
                     spacing: 12px;
