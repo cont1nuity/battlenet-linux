@@ -435,10 +435,17 @@ component FriendList inherits VerticalLayout {
 export component FriendsPanel inherits Rectangle {
     width: 320px;
     background: P.sidebar;
-    // Fades in when the panel opens.
+    // Fades in when the panel opens and out when it closes.
+    in property <bool> open: true;
+    callback faded-out;
     property <bool> shown;
     init => { appear.running = true; }
     appear := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.shown = true; } }
+    changed open => {
+        root.shown = root.open;
+        leave.running = !root.open;
+    }
+    leave := Timer { interval: Motion.on ? 180ms : 1ms; running: false; triggered => { self.running = false; root.faded-out(); } }
     opacity: !Motion.on || root.shown ? 1 : 0;
     animate opacity { duration: Motion.medium; easing: ease-out; }
     Rectangle { x: 0; width: 1px; background: P.line; }

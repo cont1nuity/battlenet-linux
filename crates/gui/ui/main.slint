@@ -84,10 +84,17 @@ component Dialog inherits Rectangle {
     in property <length> dialog-height: 400px;
     callback closed;
     background: #000000b8;
-    // Fades in, and the box rises a little.
+    // Fades in, and the box rises a little; on closing it goes the other way, then says it is gone.
+    in property <bool> open: true;
+    callback faded-out;
     property <bool> shown;
     init => { appear.running = true; }
     appear := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.shown = true; } }
+    changed open => {
+        root.shown = root.open;
+        leave.running = !root.open;
+    }
+    leave := Timer { interval: Motion.on ? 230ms : 1ms; running: false; triggered => { self.running = false; root.faded-out(); } }
     opacity: !Motion.on || root.shown ? 1 : 0;
     animate opacity { duration: Motion.medium; easing: ease-out; }
     TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } }
@@ -308,6 +315,9 @@ export component MainWindow inherits Window {
     in-out property <bool> show-gifts: true;
     in-out property <bool> show-friends: true;
     in-out property <bool> animations: true;
+    property <bool> friends-wanted: Social.open && root.show-friends;
+    property <bool> friends-live;
+    changed friends-wanted => { if root.friends-wanted { root.friends-live = true; } }
     // 0 small, 1 default, 2 large, 3 extra large
     in-out property <int> ui-font-index: 1;
     in-out property <int> chat-font-index: 1;
@@ -360,7 +370,16 @@ export component MainWindow inherits Window {
     // ---- login dialog
     in-out property <bool> login-open;
     // Something is drawn over the page area, which the page's own window would cover.
-    out property <bool> overlay-open: root.settings-open || root.avatar-open || root.add-open || root.login-open;
+    // A dialog stays on screen while it fades out.
+    property <bool> avatar-live;
+    property <bool> settings-live;
+    property <bool> add-live;
+    property <bool> login-live;
+    changed avatar-open => { if root.avatar-open { root.avatar-live = true; } }
+    changed settings-open => { if root.settings-open { root.settings-live = true; } }
+    changed add-open => { if root.add-open { root.add-live = true; } }
+    changed login-open => { if root.login-open { root.login-live = true; } }
+    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live;
     in property <bool> login-window-mode;
     in property <string> login-url;
     in-out property <string> login-paste;
@@ -539,7 +558,7 @@ export component MainWindow inherits Window {
             if root.nav-page == 1: ShopPage { }
             if root.nav-page == 2: NewsPage { }
             if root.nav-page == 3: GiftsPage { close => { root.nav-page = root.prev-page; } }
-            if Social.open && root.show-friends: FriendsPanel { }
+            if root.friends-live: FriendsPanel { open: root.friends-wanted; faded-out => { root.friends-live = false; } }
         }
 
         if root.error-text != "": Rectangle {
@@ -553,7 +572,8 @@ export component MainWindow inherits Window {
     }
 
     // ===== avatar picker =====
-    if root.avatar-open: Dialog {
+    if root.avatar-live: Dialog {
+        open: root.avatar-open; faded-out => { root.avatar-live = false; }
         heading: "Choose your avatar"; dialog-width: 700px; dialog-height: 580px;
         closed => { root.avatar-closed(); }
         VerticalLayout {
@@ -579,7 +599,8 @@ export component MainWindow inherits Window {
     }
 
     // ===== settings dialog =====
-    if root.settings-open: Dialog {
+    if root.settings-live: Dialog {
+        open: root.settings-open; faded-out => { root.settings-live = false; }
         heading: "Settings"; dialog-width: 820px; dialog-height: 600px;
         closed => { root.close-settings(); }
         HorizontalLayout {
@@ -699,7 +720,8 @@ export component MainWindow inherits Window {
     }
 
     // ===== add-game dialog =====
-    if root.add-open: Dialog {
+    if root.add-live: Dialog {
+        open: root.add-open; faded-out => { root.add-live = false; }
         heading: root.add-mode == 0 ? "Install a game" : "Add an existing install"; dialog-width: 640px; dialog-height: 500px;
         closed => { root.add-cancel(); }
         VerticalLayout {
@@ -747,7 +769,8 @@ export component MainWindow inherits Window {
     }
 
     // ===== login dialog =====
-    if root.login-open: Dialog {
+    if root.login-live: Dialog {
+        open: root.login-open; faded-out => { root.login-live = false; }
         heading: "Log in to Battle.net"; dialog-width: 600px; dialog-height: 330px;
         closed => { root.login-cancel(); }
         VerticalLayout {
