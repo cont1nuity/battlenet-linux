@@ -45,6 +45,13 @@ mkdir -p "$APPDIR/usr/$webrel"
 cp -a "$webdir"/. "$APPDIR/usr/$webrel/"
 rm -rf "$APPDIR/usr/$webrel/MiniBrowser" "$APPDIR/usr/$webrel/jsc"
 
+# glib-networking's TLS module: without it WebKit cannot open any https page ("TLS support is not available"). The
+# GTK plugin only copies it on some distributions, so it is bundled here and found through GIO_EXTRA_MODULES.
+giotls=$({ find /usr/lib /usr/lib64 -type f -name libgiognutls.so 2>/dev/null || true; } | head -n1)
+[ -n "$giotls" ] || { echo "libgiognutls.so (glib-networking) not found" >&2; exit 1; }
+mkdir -p "$APPDIR/usr/lib/gio/modules"
+cp "$giotls" "$APPDIR/usr/lib/gio/modules/"
+
 # Bundle the libraries the programs need. The WebKit helpers go through the same step as executables and are moved
 # afterwards.
 # SKIP_GTK_PLUGIN=1 is for trying the script on a distribution whose gdk-pixbuf has no loader directory (Arch).
@@ -53,11 +60,14 @@ plugin=(--plugin gtk)
 args=(--appdir "$APPDIR" "${plugin[@]}"
       --executable "$APPDIR/usr/bin/bnr-gui" --executable "$APPDIR/usr/bin/bnr"
       --executable "$APPDIR/usr/bin/bnr-web" --executable "$APPDIR/usr/bin/bnr-login"
+      --library "$APPDIR/usr/lib/gio/modules/libgiognutls.so"
       --desktop-file packaging/linux/bnr.desktop --icon-file packaging/linux/bnr.svg)
 for helper in "$APPDIR/usr/$webrel"/WebKit*Process; do
     [ -x "$helper" ] && args+=(--executable "$helper")
 done
 linuxdeploy "${args[@]}"
+# The module loads gnutls and friends from the image, not from the host.
+patchelf --set-rpath "\$ORIGIN/../.." "$APPDIR/usr/lib/gio/modules/libgiognutls.so"
 
 # The web helpers keep to themselves in libexec; the wrappers in usr/bin start them with GTK set up (see helper-wrapper.sh).
 for name in bnr-web bnr-login; do
