@@ -1,0 +1,1505 @@
+//! Maps the controller's state onto the Slint window and routes the window's callbacks back to it.
+use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, progress_line, PRODUCTS};
+use crate::chat::{Link, RowKind};
+use crate::{Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, NewsItem, News, AvatarChoice, PackageRow, Social};
+use bnr_core::config::{AfterLaunch, Launcher};
+use bnr_core::install::Install;
+use bnr_core::login;
+use bnr_core::social::{Command, Status};
+use slint::winit_030::{WinitWindowAccessor, winit};
+use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+const WEAK: Color = Color::from_rgb_u8(0x8a, 0x93, 0xa3);
+const GOOD: Color = Color::from_rgb_u8(0x3d, 0xcf, 0x74);
+const ACCENT: Color = Color::from_rgb_u8(0x14, 0x8e, 0xff);
+const WARN: Color = Color::from_rgb_u8(0xf2, 0xb1, 0x34);
+const BAD: Color = Color::from_rgb_u8(0xf0, 0x5a, 0x5a);
+
+/// Models handed to Slint once; later updates change them in place so open lists and scroll positions survive.
+struct Models {
+    games: Rc<VecModel<GameRow>>,
+    licenses: Rc<VecModel<SharedString>>,
+    runtimes: Rc<VecModel<SharedString>>,
+    families: Rc<VecModel<FamilyRow>>,
+    detected: Rc<VecModel<SharedString>>,
+    products: Rc<VecModel<SharedString>>,
+    friends: Rc<VecModel<FriendRow>>,
+    chats: Rc<VecModel<FriendRow>>,
+    pop: RefCell<Option<ChatsWindow>>,
+    pop_msgs: Rc<VecModel<ChatMsg>>,
+    news: Rc<VecModel<NewsItem>>,
+    choices: Rc<VecModel<AvatarChoice>>,
+    groups: Rc<VecModel<SharedString>>,
+    news_seen: std::cell::Cell<u64>,
+    article_seen: std::cell::Cell<u64>,
+    chat: Rc<VecModel<ChatMsg>>,
+    inst_games: Rc<VecModel<SharedString>>,
+    inst_locales: Rc<VecModel<SharedString>>,
+    inst_packages: Rc<VecModel<PackageRow>>,
+}
+
+/// The name a game is listed under; WoW flavors follow the installed version.
+pub(crate) fn game_title(app: &App, name: &str, product: &str) -> String {
+    let version = match app.states.get(name).map(|s| &s.check) {
+        Some(Check::Done(c)) => Some(c.local_version.as_str()),
+        _ => None,
+    };
+    bnr_core::catalog::game_title(product, version)
+}
+
+fn initials(name: &str) -> String {
+    // Capitalised words only, so "World of Warcraft" gives WW.
+    let s: String = name.split([' ', '-', '_']).filter_map(|w| w.chars().next().filter(|c| c.is_uppercase())).take(2).collect();
+    if s.is_empty() { name.chars().take(2).collect::<String>().to_uppercase() } else { s }
+}
+
+fn tint(name: &str) -> Color {
+    let h = name.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let hues = [(0x1b, 0x6c, 0xd6), (0x8a, 0x3b, 0xc9), (0xc2, 0x5b, 0x1c), (0x16, 0x9a, 0x7a), (0xb2, 0x2f, 0x4f)];
+    let (r, g, b) = hues[(h % hues.len() as u32) as usize];
+    Color::from_rgb_u8(r, g, b)
+}
+
+fn set_vec<T: Clone + PartialEq + 'static>(m: &VecModel<T>, new: Vec<T>) {
+    let same = m.row_count() == new.len() && m.iter().zip(&new).all(|(a, b)| a == *b);
+    if !same {
+        m.set_vec(new);
+    }
+}
+
+fn ss(s: impl Into<SharedString>) -> SharedString {
+    s.into()
+}
+
+/// Fills the install dialog's language, options and folder once the game's details have arrived.
+fn sync_install(app: &App, w: &MainWindow, m: &Models) {
+    let Some(f) = app.add.as_ref() else { return };
+    w.set_inst_busy(f.info_busy);
+    let Some(info) = f.info.as_ref().filter(|_| !f.info_applied.get()) else { return };
+    f.info_applied.set(true);
+    m.inst_locales.set_vec(info.locales.iter().map(|l| SharedString::from(l.as_str())).collect::<Vec<_>>());
+    w.set_inst_locale_index(info.locales.iter().position(|l| l == "enUS").unwrap_or(0) as i32);
+    m.inst_packages.set_vec(info.packages.iter().map(|p| PackageRow { id: ss(p.id.as_str()), title: ss(p.title.as_str()), checked: p.default_checked }).collect::<Vec<_>>());
+    let name = if info.dirname.is_empty() { bnr_core::catalog::display_name(&f.product).to_string() } else { info.dirname.clone() };
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    w.set_inst_dir(ss(home.join("Games").join(name).display().to_string()));
+}
+
+/// Pushes the controller state into the window.
+fn sync(app: &App, w: &MainWindow, m: &Models) {
+    sync_install(app, w, m);
+    w.set_tray_available(app.tray.is_some());
+    match &app.picker {
+        Some((cat, g)) => {
+            if m.groups.row_count() != cat.groups.len() {
+                m.groups.set_vec(cat.groups.iter().map(|(n, _)| ss(n.as_str())).collect::<Vec<_>>());
+            }
+            let ids = cat.groups.get(*g).map(|(_, ids)| ids.as_slice()).unwrap_or(&[]);
+            m.choices.set_vec(
+                ids.iter()
+                    .map(|id| {
+                        let pic = app.avatar_images.get(id);
+                        AvatarChoice { id: *id as i32, name: ss(cat.names.get(id).map_or("", String::as_str)), image: pic.cloned().unwrap_or_default(), has_image: pic.is_some() }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            w.set_avatar_current(app.chat.own_avatar.map_or(-1, |a| a as i32));
+            w.set_avatar_open(true);
+        }
+        None => w.set_avatar_open(false),
+    }
+    let web = w.global::<Web>();
+    web.set_url(ss(app.web_url.as_str()));
+    web.set_loading(app.web_loading);
+    web.set_can_back(app.web_nav.0);
+    web.set_can_forward(app.web_nav.1);
+    web.set_available(app.web_available());
+    web.set_embedded(app.web_embedded);
+    w.set_gift_count(app.gifts.map_or(0, |n| n as i32));
+    w.global::<News>().set_article_open(app.article_open);
+    if m.article_seen.replace(app.article_version) != app.article_version {
+        let news = w.global::<News>();
+        news.set_article_title(ss(app.article_title.as_str()));
+        news.set_article_note(ss(app.article_note.as_str()));
+        news.set_article_blocks(ModelRc::new(VecModel::from(
+            app.article_blocks
+                .iter()
+                .map(|e| {
+                    use crate::news::Block;
+                    let mut b = crate::ArticleBlock { kind: 0, text: "".into(), depth: 0, image: Default::default(), has_image: false };
+                    match &e.block {
+                        Block::Text(t) => b.text = ss(t.as_str()),
+                        Block::Heading(t) => (b.kind, b.text) = (1, ss(t.as_str())),
+                        Block::Item { depth, text } => (b.kind, b.depth, b.text) = (2, i32::from(*depth), ss(text.as_str())),
+                        Block::Rule => b.kind = 3,
+                        Block::Image(_) => {
+                            b.kind = 4;
+                            if let Some(img) = &e.image {
+                                (b.image, b.has_image) = (img.clone(), true);
+                            }
+                        }
+                    }
+                    b
+                })
+                .collect::<Vec<_>>(),
+        )));
+    }
+    if m.news_seen.replace(app.news_version) != app.news_version {
+        let news = w.global::<News>();
+        news.set_note(ss(app.news_note.as_str()));
+        m.news.set_vec(
+            app.news
+                .iter()
+                .map(|e| NewsItem {
+                    title: ss(e.article.title.as_str()),
+                    game: ss(e.article.game.as_str()),
+                    category: ss(e.article.category.as_str()),
+                    date: ss(e.article.date.as_str()),
+                    url: ss(e.article.url.as_str()),
+                    image: e.image.clone().unwrap_or_default(),
+                    has_image: e.image.is_some(),
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let sel_saved = app.selected.as_ref().and_then(|n| app.account(n));
+    w.set_account_text(ss(match &sel_saved {
+        Some(s) => s.battletag.clone().unwrap_or_else(|| format!("Account {}", s.account_id)),
+        None => "Log in".into(),
+    }));
+    if let Some(i) = app.icons.get("app") {
+        w.set_app_icon(i.clone());
+        w.set_has_app_icon(true);
+    }
+
+    // Sidebar: games grouped by game; a group header only where a game has several versions.
+    let mut rows = Vec::new();
+    let mut selected = -1;
+    let ordered = app.ordered_games();
+    let mut i = 0;
+    while i < ordered.len() {
+        let family = bnr_core::catalog::family_id(&app.cfg.games[&ordered[i]].product).to_string();
+        let end = ordered[i..].iter().position(|n| bnr_core::catalog::family_id(&app.cfg.games[n].product) != family).map_or(ordered.len(), |p| i + p);
+        let members = &ordered[i..end];
+        let grouped = members.len() > 1;
+        let expanded = !app.collapsed.contains(&family);
+        if grouped {
+            rows.push(GameRow {
+                kind: 0,
+                name: ss(family.as_str()),
+                title: ss(bnr_core::catalog::family_name(&family)),
+                status: ss(members.len().to_string()),
+                expanded,
+                ..Default::default()
+            });
+        }
+        for n in members.iter().filter(|_| !grouped || expanded) {
+            let g = &app.cfg.games[n];
+            let title = game_title(app, n, &g.product);
+            let (status, color) = match app.states.get(n) {
+                Some(s) if s.running => ("Playing".to_string(), GOOD),
+                Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) => ("Installing".to_string(), ACCENT),
+                Some(s) if s.updating.is_some() => ("Updating".to_string(), ACCENT),
+                Some(GameState { check: Check::NotInstalled, .. }) => ("Not installed".to_string(), WEAK),
+                Some(GameState { check: Check::Done(c), .. }) if !c.up_to_date => ("Update available".to_string(), WARN),
+                Some(GameState { check: Check::Done(c), .. }) => (c.local_version.clone(), WEAK),
+                Some(GameState { check: Check::Failed(_), .. }) => ("Check failed".to_string(), BAD),
+                _ => (String::new(), WEAK),
+            };
+            let icon = app.icons.get(&format!("game:{n}"));
+            let is_selected = app.selected.as_deref() == Some(n.as_str());
+            if is_selected {
+                selected = rows.len() as i32;
+            }
+            rows.push(GameRow {
+                kind: 1,
+                name: ss(n.as_str()),
+                indent: grouped,
+                selected: is_selected,
+                favorite: app.cfg.settings.favorites.contains(n),
+                title: ss(title.as_str()),
+                status: ss(status),
+                status_color: color,
+                icon: icon.cloned().unwrap_or_default(),
+                has_icon: icon.is_some(),
+                tint: tint(&title),
+                initials: ss(initials(&title)),
+                ..Default::default()
+            });
+        }
+        i = end;
+    }
+    m.games.set_vec(rows);
+    // A game inside a folded group stays selected, so its page stays up.
+    w.set_selected(if app.selected.as_ref().is_some_and(|n| app.cfg.games.contains_key(n)) { selected.max(0) } else { -1 });
+
+    w.set_error_text(ss(app.error.clone().unwrap_or_default()));
+
+    if let Some(name) = app.selected.as_deref().filter(|n| app.cfg.games.contains_key(*n)) {
+        let game = &app.cfg.games[name];
+        let st = app.states.get(name);
+        let (running, updating, stopping) = st.map(|s| (s.running, s.updating.is_some(), s.stopping)).unwrap_or_default();
+        let (version, can_update, checking) = match st.map(|s| &s.check) {
+            None | Some(Check::Unknown) => (String::new(), false, false),
+            Some(Check::NotInstalled) => ("Not installed".into(), false, false),
+            Some(Check::Checking) => ("Checking for updates...".into(), false, true),
+            Some(Check::Done(s)) if s.up_to_date => (format!("Version {}", s.local_version), false, false),
+            Some(Check::Done(s)) => (format!("Version {} - {} available", s.local_version, s.remote_version), true, false),
+            Some(Check::Failed(e)) => (format!("Could not check for updates: {e}"), false, false),
+        };
+        w.set_page_title(ss(game_title(app, name, &game.product)));
+        w.set_page_name(ss(name));
+        w.set_page_favorite(app.cfg.settings.favorites.iter().any(|f| f == name));
+        w.set_version_text(ss(version));
+        w.set_version_warn(can_update);
+        let not_installed = matches!(st.map(|s| &s.check), Some(Check::NotInstalled));
+        let (label, enabled) = if running {
+            ("Playing", false)
+        } else if updating {
+            (if not_installed { "Installing" } else { "Updating" }, false)
+        } else if not_installed {
+            ("Install", true)
+        } else if can_update {
+            ("Update", true)
+        } else {
+            ("Play", true)
+        };
+        w.set_primary_label(ss(label));
+        w.set_primary_enabled(enabled);
+        w.set_show_close_game(running);
+        w.set_close_game_label(ss(if stopping { "Closing..." } else { "Close Game" }));
+        w.set_close_game_enabled(!stopping);
+        w.set_show_cancel(updating);
+        w.set_repair_enabled(!running && !updating && !not_installed);
+        w.set_check_enabled(!updating && !checking);
+
+        // Download progress
+        let speed = st.and_then(|s| match (s.samples.front(), s.samples.back()) {
+            (Some((t0, b0)), Some((t1, b1))) if t1 > t0 => Some(b1.saturating_sub(*b0) as f64 / t1.duration_since(*t0).as_secs_f64()),
+            _ => None,
+        });
+        w.set_progress_visible(updating);
+        if updating {
+            match st.and_then(|s| s.progress) {
+                Some((_, _, bd, bt)) if bt > 0 => {
+                    let (frac, text) = progress_line(bd, bt, speed);
+                    w.set_progress_value(frac);
+                    w.set_progress_text(ss(text));
+                }
+                Some((d, t, _, _)) => {
+                    w.set_progress_value(d as f32 / t.max(1) as f32);
+                    w.set_progress_text(ss(format!("Checking files...  {d} / {t}")));
+                }
+                None => {
+                    w.set_progress_value(0.0);
+                    w.set_progress_text(ss("Preparing..."));
+                }
+            }
+        }
+
+        // WoW license picker: every license of the account, banned ones included.
+        let saved = app.account(name);
+        w.set_license_visible(saved.is_some());
+        if saved.is_some() {
+            let names = login::license_names(game, name);
+            let (account_busy, lookup_busy, current) = st.map(|s| (s.account_busy, s.lookup_busy, s.account.clone().flatten())).unwrap_or_default();
+            // The picker only offers real licenses; until the current one is known it shows a disabled placeholder.
+            let region = game.region.to_uppercase();
+            let label = |n: &str| format!("{n} ({region})");
+            let known = current.as_ref().filter(|c| names.contains(c)).map(|c| label(c));
+            let shown = known.clone().unwrap_or_else(|| if account_busy || lookup_busy { "...".into() } else { "Default".into() });
+            if known.is_some() {
+                set_vec(&m.licenses, names.iter().map(|n| SharedString::from(label(n))).collect());
+            } else {
+                set_vec(&m.licenses, vec![SharedString::from(shown.as_str())]);
+            }
+            w.set_license_current(ss(shown));
+            w.set_license_enabled(known.is_some() && !running && !account_busy && !lookup_busy);
+            w.set_lookup_label(ss(if lookup_busy { "Refreshing..." } else { "Refresh list" }));
+            w.set_lookup_enabled(!running && !lookup_busy);
+        }
+    }
+
+    // Login dialog
+    match &app.login {
+        Some(f) => {
+            w.set_login_open(true);
+            w.set_login_window_mode(f.window);
+            w.set_login_url(ss(f.url.as_str()));
+            w.set_login_error(ss(f.error.clone().unwrap_or_default()));
+            w.set_login_busy(f.busy);
+        }
+        None => w.set_login_open(false),
+    }
+}
+
+fn status_index(s: Status) -> i32 {
+    match s {
+        Status::Offline => 0,
+        Status::Online => 1,
+        Status::Away => 2,
+        Status::Busy => 3,
+    }
+}
+
+fn status_text(s: Status) -> &'static str {
+    match s {
+        Status::Offline => "Offline",
+        Status::Online => "Online",
+        Status::Away => "Away",
+        Status::Busy => "Busy",
+    }
+}
+
+/// Today's messages show the time alone, older ones the date too.
+/// How to draw a program code from a friend's presence: the icon of that game when it is installed here, else letters.
+fn game_look(app: &App, program: Option<&str>) -> (Option<slint::Image>, String, Color) {
+    let Some(code) = program else { return (None, String::new(), Color::default()) };
+    let entry = bnr_core::catalog::CATALOG.iter().find(|e| e.program.eq_ignore_ascii_case(code));
+    let family = entry.map(|e| bnr_core::catalog::family_id(e.product));
+    let icon = family.and_then(|f| app.cfg.games.iter().find(|(_, g)| bnr_core::catalog::family_id(&g.product) == f)).and_then(|(n, _)| app.icons.get(&format!("game:{n}")));
+    let title = entry.map_or_else(|| code.to_string(), |e| bnr_core::catalog::family_name(bnr_core::catalog::family_id(e.product)).to_string());
+    (icon.cloned(), initials(&title), tint(&title))
+}
+
+fn app_web(a: &Rc<RefCell<App>>, line: String) {
+    a.borrow().web_command(line);
+}
+
+/// Puts text on the clipboard through whichever helper the desktop has (Slint has no clipboard call).
+fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for (bin, args) in [("wl-copy", &[][..]), ("xclip", &["-selection", "clipboard"][..]), ("xsel", &["--clipboard", "--input"][..])] {
+        let Ok(mut child) = Command::new(bin).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { continue };
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(text.as_bytes());
+        }
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return;
+    }
+}
+
+fn now_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+}
+
+fn format_time(us: u64) -> String {
+    use chrono::Local;
+    let Some(t) = i64::try_from(us).ok().and_then(chrono::DateTime::from_timestamp_micros) else { return String::new() };
+    let t = t.with_timezone(&Local);
+    if t.date_naive() == Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%d.%m. %H:%M").to_string() }
+}
+
+/// Pushes the friends list and the open conversation into the panel.
+fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
+    let c = &app.chat;
+    let soc = w.global::<Social>();
+    let logged = app.chat_logged_in();
+    soc.set_link(match (&c.link, logged) {
+        (_, false) => 0,
+        (Link::Off | Link::Connecting | Link::Verifying, true) => 1,
+        (Link::Online, true) => 2,
+        (Link::Offline { .. }, true) => 3,
+    });
+    soc.set_busy(app.social_busy || app.login.is_some());
+    let (note, reconnect) = match &c.link {
+        Link::Connecting => ("Connecting...".to_string(), false),
+        Link::Verifying => ("Waiting for the security check window...".to_string(), false),
+        Link::Offline { reason, retrying } => (format!("Offline: {reason}{}", if *retrying { " (retrying)" } else { "" }), !*retrying),
+        _ => (String::new(), false),
+    };
+    soc.set_note(ss(note));
+    soc.set_can_reconnect(reconnect);
+    soc.set_unread_total(c.unread_total() as i32);
+    soc.set_can_send(matches!(c.link, Link::Online));
+
+    let now = now_us();
+    let to_row = |r: crate::chat::Row| {
+        let avatar = r.avatar.and_then(|a| app.avatar_images.get(&a));
+        FriendRow {
+            kind: match r.kind {
+                RowKind::Header => 0,
+                RowKind::Friend => 1,
+                RowKind::Received => 2,
+                RowKind::Sent => 3,
+            },
+            id: ss(r.id.to_string()),
+            name: ss(r.name),
+            sub: ss(r.sub),
+            status: status_index(r.status),
+            unread: r.unread as i32,
+            favorite: r.favorite,
+            real_id: r.real_id,
+            can_manage: r.friend,
+            avatar: avatar.cloned().unwrap_or_default(),
+            has_avatar: avatar.is_some(),
+            has_game: r.game.is_some(),
+            game_icon: game_look(app, r.game.as_deref()).0.unwrap_or_default(),
+            has_game_icon: game_look(app, r.game.as_deref()).0.is_some(),
+            game_initials: ss(game_look(app, r.game.as_deref()).1),
+            game_tint: game_look(app, r.game.as_deref()).2,
+            key: ss(r.key),
+            expanded: r.expanded,
+        }
+    };
+    m.friends.set_vec(c.rows(&app.chat_filter, now).into_iter().map(to_row).collect::<Vec<_>>());
+    if c.show_chats {
+        m.chats.set_vec(c.conversations(&app.pop_filter, now).into_iter().map(to_row).collect::<Vec<_>>());
+        if let Some(pw) = m.pop.borrow().as_ref() {
+            sync_popout(app, pw, m);
+        }
+    }
+    let own = c.own_avatar.and_then(|a| app.avatar_images.get(&a));
+    soc.set_own_avatar(own.cloned().unwrap_or_default());
+    soc.set_own_has_avatar(own.is_some());
+    soc.set_own_name(ss(c.me.as_deref().map(crate::chat::base_name).unwrap_or_default()));
+    soc.set_own_tag(ss(c.me.as_deref().and_then(|m| m.find('#').map(|i| &m[i..])).unwrap_or_default()));
+    let region = app.cfg.settings_of("wow").region;
+    let region_name = bnr_core::catalog::REGIONS.iter().find(|r| r.0.eq_ignore_ascii_case(&region)).map_or(region.as_str(), |r| r.1);
+    soc.set_own_region(ss(region_name.split(" (").next().unwrap_or(region_name)));
+
+    match c.open {
+        Some(peer) => {
+            soc.set_chat_open(true);
+            soc.set_chat_id(ss(peer.to_string()));
+            soc.set_chat_favorite(c.friend(peer).is_some_and(|f| f.favorite));
+            soc.set_chat_real_id(c.friend(peer).is_some_and(|f| f.real_id));
+            soc.set_chat_name(ss(c.name(peer)));
+            let (sub, st) = chat_sub(c, peer);
+            soc.set_chat_sub(ss(sub));
+            soc.set_chat_status(st);
+            let pic = c.avatar_of(peer).and_then(|a| app.avatar_images.get(&a));
+            soc.set_chat_avatar(pic.cloned().unwrap_or_default());
+            soc.set_chat_has_avatar(pic.is_some());
+            m.chat.set_vec(chat_msgs(c, peer));
+        }
+        None => {
+            soc.set_chat_open(false);
+            m.chat.set_vec(vec![]);
+        }
+    }
+}
+
+/// The line under a conversation's name and the friend's status as a number.
+fn chat_sub(c: &crate::chat::Chats, peer: u64) -> (String, i32) {
+    let st = c.status_of(peer);
+    let sub = if c.is_typing(peer) { "typing...".to_string() } else { c.activity_of(peer).map(String::from).unwrap_or_else(|| status_text(st).to_string()) };
+    (sub, status_index(st))
+}
+
+fn chat_msgs(c: &crate::chat::Chats, peer: u64) -> Vec<ChatMsg> {
+    let peer_name = c.name(peer);
+    c.messages(peer)
+        .iter()
+        .map(|x| {
+            let mine = x.from == c.own_id;
+            ChatMsg { mine, sender: ss(if mine { "You" } else { peer_name.as_str() }), text: ss(x.text.as_str()), time: ss(format_time(x.time_us)) }
+        })
+        .collect()
+}
+
+/// Fills the Chats and Groups window from the same state as the friends panel.
+fn sync_popout(app: &App, pw: &ChatsWindow, m: &Models) {
+    let c = &app.chat;
+    pw.set_can_send(matches!(c.link, Link::Online));
+    match c.popout {
+        Some(peer) => {
+            pw.set_active_id(ss(peer.to_string()));
+            pw.set_chat_open(true);
+            pw.set_chat_id(ss(peer.to_string()));
+            pw.set_chat_favorite(c.friend(peer).is_some_and(|f| f.favorite));
+            pw.set_chat_real_id(c.friend(peer).is_some_and(|f| f.real_id));
+            pw.set_chat_can_manage(c.friend(peer).is_some());
+            pw.set_chat_name(ss(c.name(peer)));
+            let (sub, st) = chat_sub(c, peer);
+            pw.set_chat_sub(ss(sub));
+            pw.set_chat_status(st);
+            let pic = c.avatar_of(peer).and_then(|a| app.avatar_images.get(&a));
+            pw.set_chat_avatar(pic.cloned().unwrap_or_default());
+            pw.set_chat_has_avatar(pic.is_some());
+            m.pop_msgs.set_vec(chat_msgs(c, peer));
+        }
+        None => {
+            pw.set_active_id(ss(""));
+            pw.set_chat_open(false);
+            m.pop_msgs.set_vec(vec![]);
+        }
+    }
+}
+
+/// Shows the Chats and Groups window, making it first if need be.
+fn show_popout(app: &Rc<RefCell<App>>, main: &slint::Weak<MainWindow>, m: &Rc<Models>) {
+    if m.pop.borrow().is_none() {
+        let Ok(pw) = ChatsWindow::new() else { return };
+        pw.set_chats(ModelRc::from(m.chats.clone()));
+        pw.set_chat_msgs(ModelRc::from(m.pop_msgs.clone()));
+        let refresh = {
+            let (app, main, m) = (app.clone(), main.clone(), m.clone());
+            Rc::new(move || {
+                if let Some(win) = main.upgrade() {
+                    sync_chat(&app.borrow(), &win, &m);
+                }
+            })
+        };
+        {
+            let (app, refresh) = (app.clone(), refresh.clone());
+            pw.on_pick(move |id| {
+                if let Ok(id) = id.parse::<u64>() {
+                    let mut a = app.borrow_mut();
+                    for c in a.chat.open_popout(id) {
+                        a.chat_send(c);
+                    }
+                }
+                refresh();
+            });
+        }
+        {
+            let (app, refresh) = (app.clone(), refresh.clone());
+            pw.on_filter_changed(move |t| {
+                let mut a = app.borrow_mut();
+                a.pop_filter = t.to_string();
+                a.chat.dirty = true;
+                drop(a);
+                refresh();
+            });
+        }
+        {
+            let (app, refresh) = (app.clone(), refresh.clone());
+            pw.on_send(move |text| {
+                {
+                    let a = app.borrow();
+                    if let Some(peer) = a.chat.popout {
+                        a.chat_send(Command::Send { to: peer, text: text.trim().to_string() });
+                    }
+                }
+                refresh();
+            });
+        }
+        {
+            let app = app.clone();
+            let typing = std::cell::Cell::new(false);
+            pw.on_typing(move |on| {
+                let a = app.borrow();
+                if let (true, Some(peer)) = (typing.replace(on) != on, a.chat.popout) {
+                    a.chat_send(Command::Typing { peer, typing: on });
+                }
+            });
+        }
+        {
+            let (app, refresh) = (app.clone(), refresh.clone());
+            pw.on_friend_action(move |id, action| {
+                if let Ok(id) = id.parse::<u64>() {
+                    app.borrow_mut().friend_action(id, &action);
+                }
+                refresh();
+            });
+        }
+        {
+            let weak = pw.as_weak();
+            pw.on_drag_window(move |x, y| {
+                if let Some(win) = weak.upgrade() {
+                    win.window().with_winit_window(|ww| {
+                        let _ = ww.drag_window();
+                    });
+                    release_pointer(&win, x, y);
+                }
+            });
+            let weak = pw.as_weak();
+            pw.on_resize_window(move |dir, x, y| {
+                if let Some(win) = weak.upgrade() {
+                    win.window().with_winit_window(|ww| {
+                        let _ = ww.drag_resize_window(resize_direction(dir));
+                    });
+                    release_pointer(&win, x, y);
+                }
+            });
+            let (weak, app) = (pw.as_weak(), app.clone());
+            pw.on_close_window(move || {
+                app.borrow_mut().chat.show_chats = false;
+                if let Some(win) = weak.upgrade() {
+                    let _ = win.hide();
+                }
+            });
+        }
+        {
+            let app = app.clone();
+            pw.window().on_close_requested(move || {
+                app.borrow_mut().chat.show_chats = false;
+                slint::CloseRequestResponse::HideWindow
+            });
+        }
+        *m.pop.borrow_mut() = Some(pw);
+    }
+    app.borrow_mut().chat.show_chats = true;
+    app.borrow_mut().chat.dirty = true;
+    if let (Some(pw), Some(win)) = (m.pop.borrow().as_ref(), main.upgrade()) {
+        let _ = pw.show();
+        // The window exists a moment after it is shown; give it the app colour then.
+        let weak = pw.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(300), move || {
+            use slint::winit_030::WinitWindowAccessor;
+            if let Some(id) = weak.upgrade().and_then(|w| w.window().with_winit_window(crate::embed::x11_window_of).flatten()) {
+                let _ = crate::embed::set_background(id, 0xff0e1117);
+            }
+        });
+        sync_chat(&app.borrow(), &win, m);
+    }
+}
+
+/// The games listed in the settings: every known game, then any installed product of an unknown one.
+fn settings_games(app: &App) -> Vec<String> {
+    let mut v: Vec<String> = bnr_core::catalog::families().into_iter().map(String::from).collect();
+    for g in app.cfg.games.values() {
+        let f = bnr_core::catalog::family_id(&g.product);
+        if !v.iter().any(|x| x == f) {
+            v.push(f.to_string());
+        }
+    }
+    v
+}
+
+fn family_rows(app: &App) -> Vec<FamilyRow> {
+    settings_games(app)
+        .iter()
+        .map(|f| {
+            let n = app.cfg.games.values().filter(|g| bnr_core::catalog::family_id(&g.product) == f).count();
+            let detail = match n {
+                0 => "Not added".to_string(),
+                1 => "1 version".to_string(),
+                n => format!("{n} versions"),
+            };
+            FamilyRow { title: ss(bnr_core::catalog::family_name(f)), detail: ss(detail) }
+        })
+        .collect()
+}
+
+fn region_index(code: &str) -> i32 {
+    bnr_core::catalog::REGIONS.iter().position(|(c, _)| c.eq_ignore_ascii_case(code)).unwrap_or(1) as i32
+}
+
+fn region_code(index: i32) -> String {
+    bnr_core::catalog::REGIONS.get(index.max(0) as usize).map_or("eu", |r| r.0).to_string()
+}
+
+fn help_items(list: &[crate::help::Entry]) -> ModelRc<HelpItem> {
+    ModelRc::new(VecModel::from(list.iter().map(|e| HelpItem { text: ss(e.text), desc: ss(e.desc) }).collect::<Vec<_>>()))
+}
+
+/// Loads the settings forms from the config; done when the dialog opens, not on every refresh, so typing is never overwritten.
+fn load_settings(app: &App, w: &MainWindow, m: &Models) {
+    let s = &app.cfg.settings;
+    w.set_after_launch(match s.after_launch {
+        AfterLaunch::Keep => 0,
+        AfterLaunch::Minimize => 1,
+        AfterLaunch::Close => 2,
+    });
+    w.set_limit_download(s.limit_download);
+    w.set_download_limit(s.download_limit_kbps as i32);
+    w.set_limit_playing(s.limit_while_playing);
+    w.set_playing_limit(s.playing_limit_kbps as i32);
+    w.set_auto_update(s.auto_update);
+    w.set_notify_messages(s.notify_messages);
+    w.set_message_sound(s.message_sound);
+    w.set_close_to_tray(s.close_to_tray);
+    w.set_about_version(ss(env!("CARGO_PKG_VERSION")));
+    let mut rts = vec![SharedString::from("Newest")];
+    rts.extend(app.runtimes.iter().map(|r| SharedString::from(r.name.as_str())));
+    m.runtimes.set_vec(rts);
+    m.families.set_vec(family_rows(app));
+    load_family(app, w);
+}
+
+/// Fills the open game's fields.
+fn load_family(app: &App, w: &MainWindow) {
+    let list = settings_games(app);
+    let open = app.gs_open.as_ref().and_then(|f| list.iter().position(|x| x == f));
+    w.set_gs_open(open.map_or(-1, |i| i as i32));
+    let Some(family) = app.gs_open.as_deref().filter(|_| open.is_some()) else { return };
+    let g = app.cfg.settings_of(family);
+    w.set_gs_region_index(region_index(&g.region));
+    w.set_gs_prefix(ss(g.prefix.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
+    let idx = g.runtime.as_ref().and_then(|r| app.runtimes.iter().position(|x| &x.name == r)).map(|i| i as i32 + 1).unwrap_or(0);
+    w.set_gs_runtime_index(idx);
+    w.set_gs_launcher_index(if g.launcher == Launcher::Umu { 1 } else { 0 });
+    w.set_gs_args(ss(g.args.join(" ")));
+    w.set_gs_env(ss(g.env.iter().map(|(k, v)| format!("{k}={v}\n")).collect::<String>()));
+    w.set_gs_launcher_login(g.launcher_login);
+    w.set_gs_show_login(family == "wow");
+    w.set_gs_args_help(help_items(crate::help::args(family)));
+    w.set_gs_env_help(help_items(crate::help::ENV));
+}
+
+/// Writes the settings forms back to the config.
+fn store_settings(app: &mut App, w: &MainWindow) {
+    let s = &mut app.cfg.settings;
+    s.after_launch = match w.get_after_launch() {
+        1 => AfterLaunch::Minimize,
+        2 => AfterLaunch::Close,
+        _ => AfterLaunch::Keep,
+    };
+    s.limit_download = w.get_limit_download();
+    s.download_limit_kbps = w.get_download_limit().max(16) as u32;
+    s.limit_while_playing = w.get_limit_playing();
+    s.playing_limit_kbps = w.get_playing_limit().max(16) as u32;
+    s.auto_update = w.get_auto_update();
+    s.notify_messages = w.get_notify_messages();
+    s.message_sound = w.get_message_sound();
+    s.close_to_tray = w.get_close_to_tray();
+    if let Some(family) = app.gs_open.clone() {
+        let runtimes: Vec<String> = app.runtimes.iter().map(|r| r.name.clone()).collect();
+        let mut g = app.cfg.settings_of(&family);
+        g.region = region_code(w.get_gs_region_index());
+        let p = w.get_gs_prefix().to_string();
+        g.prefix = if p.is_empty() { None } else { Some(p.into()) };
+        g.runtime = usize::try_from(w.get_gs_runtime_index() - 1).ok().and_then(|i| runtimes.get(i).cloned());
+        g.launcher = if w.get_gs_launcher_index() == 1 { Launcher::Umu } else { Launcher::Proton };
+        g.args = w.get_gs_args().split_whitespace().map(String::from).collect();
+        g.env = w.get_gs_env().lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+        g.launcher_login = if family == "wow" { w.get_gs_launcher_login() } else { g.launcher_login };
+        app.cfg.set_settings(&family, g);
+    }
+    app.save();
+}
+
+fn refresh_products(w: &MainWindow, m: &Models) {
+    let root = w.get_add_root().to_string();
+    let from_info: Vec<SharedString> = Install::open(std::path::Path::new(&root)).map(|i| i.info.rows.iter().map(|r| SharedString::from(r.product.as_str())).collect()).unwrap_or_default();
+    let list: Vec<SharedString> = if from_info.is_empty() { PRODUCTS.iter().map(|p| SharedString::from(*p)).collect() } else { from_info };
+    if !list.iter().any(|p| *p == w.get_add_product()) {
+        w.set_add_product(list[0].clone());
+    }
+    set_vec(&m.products, list);
+}
+
+fn resize_direction(dir: i32) -> winit::window::ResizeDirection {
+    use winit::window::ResizeDirection as D;
+    match dir {
+        0 => D::North,
+        1 => D::South,
+        2 => D::East,
+        3 => D::West,
+        4 => D::SouthEast,
+        5 => D::SouthWest,
+        6 => D::NorthEast,
+        _ => D::NorthWest,
+    }
+}
+
+/// The compositor takes over the pointer when a move or resize starts, so the button release never reaches the window and
+/// Slint would keep the press (and ignore later clicks). Deliver the release ourselves.
+fn release_pointer<C: ComponentHandle + 'static>(win: &C, x: f32, y: f32) {
+    let weak = win.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(1), move || {
+        if let Some(w) = weak.upgrade() {
+            w.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position: slint::LogicalPosition::new(x, y), button: slint::platform::PointerEventButton::Left });
+        }
+    });
+}
+
+/// Builds the models, connects every callback, and starts the refresh timer. Keep the returned timer alive.
+pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
+    let m = Rc::new(Models {
+        games: Rc::new(VecModel::default()),
+        licenses: Rc::new(VecModel::default()),
+        runtimes: Rc::new(VecModel::default()),
+        families: Rc::new(VecModel::default()),
+        detected: Rc::new(VecModel::default()),
+        products: Rc::new(VecModel::default()),
+        friends: Rc::new(VecModel::default()),
+        chats: Rc::new(VecModel::default()),
+        pop: RefCell::new(None),
+        pop_msgs: Rc::new(VecModel::default()),
+        news: Rc::new(VecModel::default()),
+        choices: Rc::new(VecModel::default()),
+        groups: Rc::new(VecModel::default()),
+        news_seen: std::cell::Cell::new(u64::MAX),
+        article_seen: std::cell::Cell::new(u64::MAX),
+        chat: Rc::new(VecModel::default()),
+        inst_games: Rc::new(VecModel::default()),
+        inst_locales: Rc::new(VecModel::default()),
+        inst_packages: Rc::new(VecModel::default()),
+    });
+    w.set_regions(ModelRc::new(VecModel::from(bnr_core::catalog::REGIONS.iter().map(|r| ss(r.1)).collect::<Vec<_>>())));
+    w.set_gs_families(ModelRc::from(m.families.clone()));
+    w.global::<News>().set_items(ModelRc::from(m.news.clone()));
+    w.set_avatar_choices(ModelRc::from(m.choices.clone()));
+    w.set_avatar_groups(ModelRc::from(m.groups.clone()));
+    {
+        let soc = w.global::<Social>();
+        soc.set_rows(ModelRc::from(m.friends.clone()));
+        soc.set_chat_msgs(ModelRc::from(m.chat.clone()));
+    }
+    w.set_games(ModelRc::from(m.games.clone()));
+    w.set_licenses(ModelRc::from(m.licenses.clone()));
+    w.set_gs_runtimes(ModelRc::from(m.runtimes.clone()));
+    w.set_add_detected(ModelRc::from(m.detected.clone()));
+    w.set_add_products(ModelRc::from(m.products.clone()));
+    w.set_inst_games(ModelRc::from(m.inst_games.clone()));
+    w.set_inst_locales(ModelRc::from(m.inst_locales.clone()));
+    w.set_inst_packages(ModelRc::from(m.inst_packages.clone()));
+
+    // Runs `$body` with the app and window, then refreshes the view.
+    macro_rules! on {
+        ($setter:ident, |$a:ident, $win:ident $(, $arg:ident)*| $body:block) => {{
+            let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+            w.$setter(move |$($arg),*| {
+                let Some($win) = weak.upgrade() else { return };
+                {
+                    #[allow(unused_mut)]
+                    let mut $a = app.borrow_mut();
+                    $body
+                }
+                sync(&app.borrow(), &$win, &m);
+            });
+        }};
+    }
+
+    on!(on_select_game, |a, win, name| {
+        if a.cfg.games.contains_key(name.as_str()) {
+            a.selected = Some(name.to_string());
+        }
+    });
+    on!(on_toggle_group, |a, win, id| {
+        if !a.collapsed.remove(id.as_str()) {
+            a.collapsed.insert(id.to_string());
+        }
+    });
+    on!(on_toggle_favorite, |a, win, name| {
+        a.toggle_favorite(&name);
+    });
+    on!(on_primary_clicked, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            match a.states.get(&n).map(|s| &s.check) {
+                Some(Check::NotInstalled) => a.start_install(&n),
+                Some(Check::Done(s)) if !s.up_to_date => a.start_update(&n, false, win.get_dry_run()),
+                _ => a.play(&n),
+            }
+        }
+    });
+    on!(on_scan_repair, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            a.start_update(&n, true, win.get_dry_run());
+        }
+    });
+    on!(on_check_updates, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            a.check(&n);
+        }
+    });
+    on!(on_show_files, |a, win| {
+        if let Some(g) = a.selected.as_ref().and_then(|n| a.cfg.games.get(n)) {
+            let _ = std::process::Command::new("xdg-open").arg(&g.root).spawn();
+        }
+    });
+    on!(on_close_game, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            a.stop_game(&n);
+        }
+    });
+    on!(on_cancel_update, |a, win| {
+        if let Some(c) = a.selected.as_ref().and_then(|n| a.states.get(n)).and_then(|s| s.updating.clone()) {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    on!(on_pick_license, |a, win, v| {
+        if let Some(n) = a.selected.clone() {
+            // The list shows "WoW3 (EU)"; the account itself is "WoW3".
+            a.set_account(&n, v.rsplit_once(" (").map_or(v.as_str(), |(name, _)| name));
+        }
+    });
+    on!(on_refresh_licenses, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            a.start_lookup(&n);
+        }
+    });
+    on!(on_dismiss_error, |a, win| {
+        a.error = None;
+    });
+
+    // Settings
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_open_settings(move |tab| {
+            let Some(win) = weak.upgrade() else { return };
+            if tab == 2 {
+                let mut a = app.borrow_mut();
+                a.gs_open = a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).map(|g| bnr_core::catalog::family_id(&g.product).to_string());
+            }
+            app.borrow_mut().settings = Some(match tab {
+                1 => Tab::Downloads,
+                2 => Tab::GameSettings,
+                3 => Tab::About,
+                _ => Tab::General,
+            });
+            load_settings(&app.borrow(), &win, &m);
+            win.set_settings_tab(tab);
+            win.set_settings_open(true);
+            sync(&app.borrow(), &win, &m);
+        });
+    }
+    {
+        let weak = w.as_weak();
+        let app = app.clone();
+        w.on_close_settings(move || {
+            if let Some(win) = weak.upgrade() {
+                win.set_settings_open(false);
+                app.borrow_mut().settings = None;
+            }
+        });
+    }
+    {
+        let (app, weak) = (app.clone(), w.as_weak());
+        w.on_settings_changed(move || {
+            if let Some(win) = weak.upgrade() {
+                store_settings(&mut app.borrow_mut(), &win);
+            }
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_gs_toggle(move |i| {
+            let Some(win) = weak.upgrade() else { return };
+            {
+                let mut a = app.borrow_mut();
+                let list = settings_games(&a);
+                let family = list.get(i as usize).cloned();
+                a.gs_open = if a.gs_open == family { None } else { family };
+            }
+            load_family(&app.borrow(), &win);
+            sync(&app.borrow(), &win, &m);
+        });
+    }
+    {
+        let (app, weak) = (app.clone(), w.as_weak());
+        w.on_gs_use_help(move |kind, i| {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(family) = app.borrow().gs_open.clone() else { return };
+            let i = i.max(0) as usize;
+            if kind == 0 {
+                let Some(e) = crate::help::args(&family).get(i) else { return };
+                let mut args = win.get_gs_args().to_string();
+                if !args.split_whitespace().any(|a| a == e.text) {
+                    if !args.is_empty() {
+                        args.push(' ');
+                    }
+                    args.push_str(e.text);
+                    win.set_gs_args(ss(args));
+                }
+            } else {
+                let Some(e) = crate::help::ENV.get(i) else { return };
+                let key = e.text.split('=').next().unwrap_or_default();
+                let mut env = win.get_gs_env().to_string();
+                // Setting a variable again replaces its line.
+                let kept: Vec<&str> = env.lines().filter(|l| l.split('=').next().map(str::trim) != Some(key)).collect();
+                env = kept.join("\n");
+                if !env.is_empty() {
+                    env.push('\n');
+                }
+                env.push_str(e.text);
+                env.push('\n');
+                win.set_gs_env(ss(env));
+            }
+            store_settings(&mut app.borrow_mut(), &win);
+        });
+    }
+    on!(on_remove_game, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            a.cfg.games.remove(&n);
+            a.cfg.settings.favorites.retain(|f| f != &n);
+            a.states.remove(&n);
+            a.selected = a.ordered_games().first().cloned();
+            a.settings = None;
+            a.save();
+            win.set_settings_open(false);
+        }
+    });
+    on!(on_start_login, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            win.set_settings_open(false);
+            win.set_login_paste(ss(""));
+            a.open_login(&n);
+        }
+    });
+    on!(on_logout, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            a.logout(&n);
+        }
+    });
+
+    // Add-game dialog
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_add_game_open(move || {
+            let Some(win) = weak.upgrade() else { return };
+            app.borrow_mut().add_open();
+            let a = app.borrow();
+            let form = a.add.as_ref().expect("just opened");
+            set_vec(&m.detected, form.detected.iter().map(|p| SharedString::from(p.display().to_string())).collect());
+            win.set_add_name(ss(""));
+            win.set_add_root(ss(""));
+            let region = a.cfg.settings_of("wow").region;
+            win.set_add_region_index(region_index(&region));
+            win.set_add_prefix(ss(""));
+            win.set_add_product(ss("wow"));
+            refresh_products(&win, &m);
+            // Installing is the first choice; the first game of the list is looked up right away.
+            m.inst_games.set_vec(bnr_core::catalog::CATALOG.iter().map(|e| SharedString::from(e.name)).collect::<Vec<_>>());
+            win.set_inst_game_index(0);
+            win.set_add_mode(0);
+            win.set_inst_dir(ss(""));
+            m.inst_locales.set_vec(vec![]);
+            m.inst_packages.set_vec(vec![]);
+            drop(a);
+            app.borrow_mut().fetch_install_info(bnr_core::catalog::CATALOG[0].product, &region);
+            win.set_inst_busy(true);
+            win.set_add_open(true);
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_add_pick_detected(move |i| {
+            let Some(win) = weak.upgrade() else { return };
+            let a = app.borrow();
+            let Some(p) = a.add.as_ref().and_then(|f| f.detected.get(i as usize)) else { return };
+            win.set_add_root(ss(p.display().to_string()));
+            if win.get_add_name().is_empty() {
+                win.set_add_name(ss(p.file_name().map(|n| n.to_string_lossy().to_lowercase().replace(' ', "-")).unwrap_or_default()));
+            }
+            // The wineprefix is the directory above drive_c, when there is one.
+            if let Some(pfx) = p.ancestors().find(|x| x.join("drive_c").is_dir()) {
+                win.set_add_prefix(ss(pfx.display().to_string()));
+            }
+            refresh_products(&win, &m);
+        });
+    }
+    {
+        let (weak, m) = (w.as_weak(), m.clone());
+        w.on_add_root_edited(move || {
+            if let Some(win) = weak.upgrade() {
+                refresh_products(&win, &m);
+            }
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_add_confirm(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let form = AddForm {
+                name: win.get_add_name().to_string(),
+                root: win.get_add_root().to_string(),
+                product: win.get_add_product().to_string(),
+                region: region_code(win.get_add_region_index()),
+                prefix: win.get_add_prefix().to_string(),
+                ..Default::default()
+            };
+            let ok = app.borrow_mut().add_confirm(form);
+            if ok {
+                app.borrow_mut().add = None;
+                win.set_add_open(false);
+            }
+            sync(&app.borrow(), &win, &m);
+        });
+    }
+    on!(on_add_cancel, |a, win| {
+        a.add = None;
+        win.set_add_open(false);
+    });
+    {
+        let (app, weak) = (app.clone(), w.as_weak());
+        w.on_inst_game_picked(move |i| {
+            let (Some(win), Some(e)) = (weak.upgrade(), bnr_core::catalog::CATALOG.get(i as usize)) else { return };
+            let region = region_code(win.get_add_region_index());
+            app.borrow_mut().fetch_install_info(e.product, &region);
+            win.set_inst_busy(true);
+        });
+    }
+    {
+        let m = m.clone();
+        w.on_inst_package_toggled(move |i| {
+            if let Some(mut row) = m.inst_packages.row_data(i as usize) {
+                row.checked = !row.checked;
+                m.inst_packages.set_row_data(i as usize, row);
+            }
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_inst_confirm(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(e) = bnr_core::catalog::CATALOG.get(win.get_inst_game_index().max(0) as usize) else { return };
+            let locale = m.inst_locales.row_data(win.get_inst_locale_index().max(0) as usize).map(|s| s.to_string()).unwrap_or_default();
+            let skip = m.inst_packages.iter().filter(|p| !p.checked).map(|p| p.id.to_string()).collect();
+            let req = InstallRequest { product: e.product.to_string(), locale, root: win.get_inst_dir().to_string(), region: region_code(win.get_add_region_index()), prefix: win.get_add_prefix().to_string(), skip };
+            let ok = app.borrow_mut().install_confirm(req);
+            if ok {
+                app.borrow_mut().add = None;
+                win.set_add_open(false);
+            }
+            sync(&app.borrow(), &win, &m);
+        });
+    }
+
+    on!(on_avatar_group_picked, |a, win, i| {
+        if let Some(p) = a.picker.as_mut() {
+            p.1 = i.max(0) as usize;
+        }
+    });
+    on!(on_avatar_closed, |a, win| {
+        a.picker = None;
+    });
+    on!(on_avatar_picked, |a, win, id| {
+        a.pick_avatar(id.max(0) as u32);
+    });
+
+    // Login dialog
+    on!(on_login_use_browser, |a, win| {
+        a.login_use_browser();
+    });
+    {
+        let (app, weak) = (app.clone(), w.as_weak());
+        w.on_login_open_browser(move || {
+            if let (Some(win), Some(f)) = (weak.upgrade(), app.borrow().login.as_ref()) {
+                let _ = &win;
+                login::open_browser(&f.url);
+            }
+        });
+    }
+    on!(on_login_save, |a, win| {
+        a.login_save(win.get_login_paste().to_string());
+    });
+    on!(on_login_cancel, |a, win| {
+        win.set_login_paste(ss(""));
+        a.login = None;
+    });
+
+    // Friends and chat
+    {
+        let soc = w.global::<Social>();
+        // Runs `$body` with the app, then refreshes the panel.
+        macro_rules! chat {
+            ($setter:ident, |$a:ident $(, $arg:ident)*| $body:block) => {{
+                let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+                soc.$setter(move |$($arg),*| {
+                    let Some(win) = weak.upgrade() else { return };
+                    {
+                        #[allow(unused_mut)]
+                        let mut $a = app.borrow_mut();
+                        $body
+                    }
+                    sync_chat(&app.borrow(), &win, &m);
+                });
+            }};
+        }
+        chat!(on_login, |a| {
+            match a.selected.clone().or_else(|| a.cfg.games.keys().next().cloned()) {
+                Some(n) => a.open_login(&n),
+                None => a.error = Some("add a game first: the login belongs to a game's prefix".into()),
+            }
+        });
+        chat!(on_reconnect, |a| {
+            a.start_social();
+        });
+        chat!(on_filter_changed, |a, t| {
+            a.chat_filter = t.to_string();
+            a.chat.dirty = true;
+        });
+        chat!(on_pick, |a, id| {
+            if let Ok(id) = id.parse::<u64>() {
+                for c in a.chat.open_chat(id) {
+                    a.chat_send(c);
+                }
+            }
+        });
+        chat!(on_back, |a| {
+            a.chat.close_chat();
+        });
+        chat!(on_send, |a, text| {
+            if let Some(peer) = a.chat.open {
+                a.chat_send(Command::Send { to: peer, text: text.trim().to_string() });
+            }
+        });
+        let typing = Rc::new(std::cell::Cell::new(false));
+        chat!(on_typing, |a, on| {
+            // Tell the friend once when typing starts and once when it stops, not on every key.
+            if let (true, Some(peer)) = (typing.replace(on) != on, a.chat.open) {
+                a.chat_send(Command::Typing { peer, typing: on });
+            }
+        });
+        chat!(on_accept, |a, id| {
+            if let Ok(id) = id.parse() {
+                a.chat_send(Command::Accept { id, level: 1 });
+            }
+        });
+        chat!(on_decline, |a, id| {
+            if let Ok(id) = id.parse() {
+                a.chat_send(Command::Decline { id });
+            }
+        });
+        chat!(on_withdraw, |a, id| {
+            if let Ok(id) = id.parse() {
+                a.chat_send(Command::Revoke { id });
+            }
+        });
+        chat!(on_toggle_group, |a, key| {
+            let key: &'static str = ["new", "requests", "favorites", "friends"].into_iter().find(|k| *k == key.as_str()).unwrap_or("friends");
+            if !a.chat.collapsed.remove(key) {
+                a.chat.collapsed.insert(key);
+            }
+            a.chat.dirty = true;
+        });
+        chat!(on_copy_tag, |a| {
+            if let Some(me) = a.chat.me.clone() {
+                copy_to_clipboard(&me);
+            }
+        });
+        {
+            let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+            soc.on_account_action(move |action| {
+                let Some(win) = weak.upgrade() else { return };
+                let region = app.borrow().cfg.settings_of("wow").region.to_lowercase();
+                let shop = |path: &str| format!("https://{}.shop.battle.net{path}", if region == "cn" { "us" } else { &region });
+                match action.as_str() {
+                    "settings" => login::open_browser("https://account.battle.net/"),
+                    "redeem" => login::open_browser("https://account.battle.net/redeem"),
+                    "wishlist" => {
+                        app.borrow_mut().shop_go(&shop("/en-us/wishlist"));
+                        win.set_nav_page(1);
+                    }
+                    "logout" => {
+                        let name = app.borrow().selected.clone();
+                        if let Some(n) = name {
+                            app.borrow_mut().logout(&n);
+                        }
+                    }
+                    _ => {}
+                }
+                sync(&app.borrow(), &win, &m);
+            });
+        }
+        chat!(on_change_avatar, |a| {
+            a.open_picker();
+        });
+        {
+            let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+            soc.on_toggle_chats(move || show_popout(&app, &weak, &m));
+        }
+        {
+            let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+            soc.on_popout_chat(move || {
+                {
+                    let mut a = app.borrow_mut();
+                    if let Some(peer) = a.chat.open.take() {
+                        for c in a.chat.open_popout(peer) {
+                            a.chat_send(c);
+                        }
+                    }
+                }
+                show_popout(&app, &weak, &m);
+            });
+        }
+        chat!(on_friend_action, |a, id, action| {
+            if let Ok(id) = id.parse::<u64>() {
+                a.friend_action(id, &action);
+            }
+        });
+        chat!(on_add_friend, |a, tag| {
+            let tag = tag.trim();
+            match tag.split_once('#') {
+                Some((n, d)) if !n.is_empty() && !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => a.chat_send(Command::AddFriend { battletag: tag.to_string() }),
+                _ => a.error = Some("enter a BattleTag like Name#1234".into()),
+            }
+        });
+        chat!(on_set_status, |a, i| {
+            let st = match i {
+                0 => Status::Offline,
+                2 => Status::Away,
+                3 => Status::Busy,
+                _ => Status::Online,
+            };
+            a.chat.status = st;
+            a.chat_send(Command::SetStatus(st));
+        });
+    }
+
+    // Window chrome of the frameless window.
+    {
+        let weak = w.as_weak();
+        w.on_drag_window(move |x, y| {
+            if let Some(win) = weak.upgrade() {
+                win.window().with_winit_window(|ww| {
+                    let _ = ww.drag_window();
+                });
+                release_pointer(&win, x, y);
+            }
+        });
+    }
+    {
+        let weak = w.as_weak();
+        w.on_resize_window(move |dir, x, y| {
+            let d = resize_direction(dir);
+            if let Some(win) = weak.upgrade() {
+                win.window().with_winit_window(|ww| {
+                    let _ = ww.drag_resize_window(d);
+                });
+                release_pointer(&win, x, y);
+            }
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        let news = w.global::<News>();
+        let (a, wk, mm) = (app.clone(), w.as_weak(), m.clone());
+        news.on_open(move |url, title| {
+            a.borrow_mut().open_article(&url, &title);
+            if let Some(win) = wk.upgrade() {
+                sync(&a.borrow(), &win, &mm);
+            }
+        });
+        let (a, wk, mm) = (app.clone(), w.as_weak(), m.clone());
+        news.on_shop_home(move || {
+            let mut ap = a.borrow_mut();
+            let home = ap.shop_home();
+            ap.shop_go(&home);
+            drop(ap);
+            if let Some(win) = wk.upgrade() {
+                sync(&a.borrow(), &win, &mm);
+            }
+        });
+        let (a, wk, mm) = (app.clone(), w.as_weak(), m.clone());
+        news.on_close_article(move || {
+            a.borrow_mut().article_open = false;
+            if let Some(win) = wk.upgrade() {
+                sync(&a.borrow(), &win, &mm);
+            }
+        });
+        let a = app.clone();
+        news.on_open_shop(move || a.borrow().open_shop());
+        news.on_reload(move || {
+            app.borrow_mut().load_news();
+            if let Some(win) = weak.upgrade() {
+                sync(&app.borrow(), &win, &m);
+            }
+        });
+    }
+    {
+        let (app, weak) = (app.clone(), w.as_weak());
+        w.on_close_window(move || {
+            let (to_tray, win) = {
+                let a = app.borrow();
+                (a.cfg.settings.close_to_tray && a.tray.is_some(), weak.upgrade())
+            };
+            match win {
+                Some(win) if to_tray => {
+                    let _ = win.hide();
+                }
+                _ => {
+                    let _ = slint::quit_event_loop();
+                }
+            }
+        });
+    }
+
+    // The web view: what the pane asks for goes to the helper process.
+    {
+        let web = w.global::<Web>();
+        let (a, wk) = (app.clone(), w.as_weak());
+        web.on_resized(move |pw, ph| {
+            let scale = wk.upgrade().map_or(1.0, |w| w.window().scale_factor());
+            a.borrow_mut().web_resized(pw, ph, scale);
+        });
+        let a = app.clone();
+        web.on_geometry(move |x, y, w, h| {
+            let mut a = a.borrow_mut();
+            a.web_geom = Some((x, y, w, h));
+            a.embed_place();
+        });
+        let a = app.clone();
+        let last_move = std::cell::Cell::new(std::time::Instant::now());
+        web.on_mouse(move |kind, x, y, button, state| {
+            let a = a.borrow();
+            match kind {
+                // A mouse reports far more positions than a page can use.
+                0 if last_move.get().elapsed() < Duration::from_millis(8) => {}
+                0 => {
+                    last_move.set(std::time::Instant::now());
+                    a.web_command(format!("move {x} {y} {state}"));
+                }
+                1 => {
+                    a.web_command("focus 1".into());
+                    a.web_command(format!("down {x} {y} {button} {state}"));
+                }
+                2 => a.web_command(format!("up {x} {y} {button} {}", state | (256 << (button - 1)))),
+                _ => {}
+            }
+        });
+        let a = app.clone();
+        // Slint reports pixels with positive values for "content moves down"; the page wants wheel steps, down positive.
+        web.on_scroll(move |x, y, dx, dy, state| app_web(&a, format!("scroll {x} {y} {} {} {state}", -dx / 60.0, -dy / 60.0)));
+        let a = app.clone();
+        web.on_key(move |down, text, state| {
+            if let Some(k) = crate::web::keyval(&text) {
+                app_web(&a, format!("{} {k} {state}", if down { "keydown" } else { "keyup" }));
+            }
+        });
+        let a = app.clone();
+        web.on_back(move || app_web(&a, "back".into()));
+        let a = app.clone();
+        web.on_forward(move || app_web(&a, "forward".into()));
+        let a = app.clone();
+        web.on_reload(move || app_web(&a, "reload".into()));
+        let a = app.clone();
+        web.on_external(move || {
+            if let Some(u) = a.borrow().current_web_url() {
+                login::open_browser(&u);
+            }
+        });
+    }
+
+    // Background results arrive as messages; refresh when any did, and while a download runs (speed/ETA).
+    let timer = slint::Timer::default();
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+            let Some(win) = weak.upgrade() else { return };
+            let changed = {
+                let mut a = app.borrow_mut();
+                let changed = a.drain();
+                a.request_icons();
+                a.request_avatars();
+                let want = match win.get_nav_page() {
+                    1 => Some(crate::controller::WebCtx::Shop),
+                    3 => Some(crate::controller::WebCtx::Gifts),
+                    _ => None,
+                };
+                a.tune_window();
+                a.web_wanted(want);
+                a.embed_tick(want.is_some() && !win.get_overlay_open());
+                a.poll_tray();
+                if let Some(n) = a.selected.clone() {
+                    let (tried, running) = a.states.get(&n).map(|s| (s.lookup_tried, s.running)).unwrap_or_default();
+                    if a.account(&n).is_some_and(|s| s.licenses.is_empty()) && !tried && !running {
+                        a.start_lookup(&n);
+                    }
+                    a.refresh_account(&n);
+                }
+                changed || a.states.values().any(|s| s.updating.is_some())
+            };
+            if changed {
+                sync(&app.borrow(), &win, &m);
+            }
+            let chat_dirty = std::mem::take(&mut app.borrow_mut().chat.dirty);
+            if chat_dirty {
+                sync_chat(&app.borrow(), &win, &m);
+            }
+        });
+    }
+    sync(&app.borrow(), w, &m);
+    sync_chat(&app.borrow(), w, &m);
+    timer
+}

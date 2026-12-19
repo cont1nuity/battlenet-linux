@@ -1,0 +1,134 @@
+//! Game and launcher icons, taken from the executables already on this machine, so nothing is bundled or downloaded.
+use std::path::{Path, PathBuf};
+
+fn cache_file(exe: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(exe).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    // FNV-1a over path, size and mtime: a changed exe gets a fresh cache entry.
+    let key = format!("{}|{}|{}", exe.display(), meta.len(), mtime);
+    let h = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("bnr").join("icons").join(format!("{h:016x}.png")))
+}
+
+/// The main icon of a Windows executable; the decoded result is cached as a PNG.
+/// Decoded RGBA pixels, ready to become a texture on the UI thread.
+pub struct RawIcon {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub fn exe_icon(exe: &Path) -> Option<RawIcon> {
+    let cache = cache_file(exe);
+    if let Some(img) = cache.as_ref().and_then(|c| image::open(c).ok()) {
+        return Some(to_color_image(&img));
+    }
+    let data = std::fs::read(exe).ok()?;
+    let ico = ico_bytes(&data)?;
+    let img = image::load_from_memory_with_format(&ico, image::ImageFormat::Ico).ok()?;
+    if let Some(c) = cache {
+        if let Some(dir) = c.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = img.save_with_format(&c, image::ImageFormat::Png);
+    }
+    Some(to_color_image(&img))
+}
+
+impl RawIcon {
+    /// Scaled down to at most `max` pixels with a proper filter; a big icon squeezed into a small tile on the fly looks jagged.
+    pub fn fit(&self, max: u32) -> RawIcon {
+        if self.w <= max && self.h <= max {
+            return RawIcon { w: self.w, h: self.h, rgba: self.rgba.clone() };
+        }
+        // Filter with premultiplied colors so transparent edges do not bleed their hidden color in.
+        let mut px = self.rgba.clone();
+        for p in px.as_chunks_mut::<4>().0 {
+            let a = u32::from(p[3]);
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+        let Some(img) = image::RgbaImage::from_raw(self.w, self.h, px) else { return RawIcon { w: self.w, h: self.h, rgba: self.rgba.clone() } };
+        let (w, h) = if self.w >= self.h { (max, (max * self.h / self.w).max(1)) } else { ((max * self.w / self.h).max(1), max) };
+        let mut out = image::imageops::resize(&img, w, h, image::imageops::FilterType::Lanczos3).into_raw();
+        for p in out.as_chunks_mut::<4>().0 {
+            let a = u32::from(p[3]);
+            for c in &mut p[..3] {
+                *c = (u32::from(*c) * 255 + a / 2).checked_div(a).map_or(0, |v| v.min(255)) as u8;
+            }
+        }
+        RawIcon { w, h, rgba: out }
+    }
+}
+
+fn to_color_image(img: &image::DynamicImage) -> RawIcon {
+    let rgba = img.to_rgba8();
+    RawIcon { w: rgba.width(), h: rgba.height(), rgba: rgba.into_raw() }
+}
+
+macro_rules! first_icon {
+    ($pe:ident, $file:expr) => {{
+        use pelite::$pe::Pe;
+        let res = $file.resources().ok()?;
+        let (_, group) = res.icons().filter_map(Result::ok).next()?;
+        let mut out = Vec::new();
+        group.write(&mut out).ok()?;
+        Some(out)
+    }};
+}
+
+fn ico_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    match pelite::PeFile::from_bytes(data).ok()? {
+        pelite::PeFile::T64(f) => first_icon!(pe64, f),
+        pelite::PeFile::T32(f) => first_icon!(pe32, f),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_down_keeps_the_aspect_and_does_not_bleed_transparent_pixels() {
+        // Left half opaque red, right half fully transparent with a hidden green color.
+        let (w, h) = (64u32, 32u32);
+        let mut rgba = Vec::new();
+        for _ in 0..h {
+            for x in 0..w {
+                rgba.extend(if x < w / 2 { [255, 0, 0, 255] } else { [0, 255, 0, 0] });
+            }
+        }
+        let small = RawIcon { w, h, rgba }.fit(16);
+        assert_eq!((small.w, small.h), (16, 8));
+        for p in small.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] == 255) {
+            assert_eq!(&p[..3], &[255, 0, 0], "opaque pixels stay red");
+        }
+        for p in small.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0) {
+            assert!(p[1] < 8, "no green leaks into partly transparent pixels: {p:?}");
+        }
+        assert_eq!(RawIcon { w: 8, h: 8, rgba: vec![9; 256] }.fit(16).w, 8, "small icons are left alone");
+    }
+
+    // Needs real Windows executables, so it only runs when BNR_TEST_EXES lists some (colon separated).
+    #[test]
+    fn extracts_and_caches_icons_from_real_exes() {
+        let Some(list) = std::env::var_os("BNR_TEST_EXES") else {
+            eprintln!("skipping: BNR_TEST_EXES not set");
+            return;
+        };
+        let cache = std::env::temp_dir().join(format!("bnr-icon-test-{}", std::process::id()));
+        // SAFETY: this is the only test touching the environment.
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &cache) };
+        for exe in std::env::split_paths(&list) {
+            let first = exe_icon(&exe).unwrap_or_else(|| panic!("no icon in {}", exe.display()));
+            assert!(first.w >= 32 && first.w == first.h, "{}x{}", first.w, first.h);
+            let cached = cache_file(&exe).unwrap();
+            assert!(cached.is_file(), "no cache file for {}", exe.display());
+            assert_eq!(exe_icon(&exe).unwrap().w, first.w, "cached copy differs");
+            eprintln!("{}: {}x{}", exe.file_name().unwrap().to_string_lossy(), first.w, first.h);
+        }
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}

@@ -1,0 +1,410 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+import { P, FocusCtl, Btn, MenuItem, Avatar, Chevron } from "widgets.slint";
+
+export struct FriendRow {
+    // 0 header, 1 friend, 2 received request, 3 sent request
+    kind: int,
+    id: string,
+    name: string,
+    sub: string,
+    // 0 offline, 1 online, 2 away, 3 busy
+    status: int,
+    unread: int,
+    favorite: bool,
+    real-id: bool,
+    // a friend, so the friend options apply
+    can-manage: bool,
+    avatar: image,
+    has-avatar: bool,
+    // the game being played: its icon, or letters on a color when there is no icon
+    has-game: bool,
+    game-icon: image,
+    has-game-icon: bool,
+    game-initials: string,
+    game-tint: color,
+    // on a header: which group it folds, and whether it is open
+    key: string,
+    expanded: bool,
+}
+
+export struct ChatMsg {
+    mine: bool,
+    sender: string,
+    text: string,
+    time: string,
+}
+
+/// Everything the friends panel shows and asks for; the Rust side fills it in.
+export global Social {
+    in-out property <bool> open;
+    // 0 not logged in, 1 connecting, 2 online, 3 offline
+    in property <int> link;
+    in property <string> note;
+    in property <bool> busy;
+    in property <int> unread-total;
+    in property <string> own-name;
+    in property <string> own-tag;
+    in property <string> own-region;
+    in-out property <int> own-status: 1;
+    in property <[FriendRow]> rows;
+    in property <image> own-avatar;
+    in property <bool> own-has-avatar;
+    in property <image> chat-avatar;
+    in property <bool> chat-has-avatar;
+    callback toggle-chats();
+    callback popout-chat();
+    callback change-avatar();
+    callback copy-tag();
+    // settings, wishlist, redeem or logout
+    callback account-action(string);
+    in-out property <string> filter;
+    in-out property <bool> adding;
+    in property <bool> chat-open;
+    in property <string> chat-id;
+    in property <bool> chat-favorite;
+    in property <bool> chat-real-id;
+    in property <string> chat-name;
+    in property <string> chat-sub;
+    in property <int> chat-status;
+    in property <[ChatMsg]> chat-msgs;
+    in property <bool> can-send: true;
+    in property <bool> can-reconnect;
+
+    callback login();
+    callback reconnect();
+    callback filter-changed(string);
+    callback pick(string);
+    callback back();
+    callback send(string);
+    callback typing(bool);
+    callback accept(string);
+    callback decline(string);
+    callback withdraw(string);
+    // favorite, unfavorite, realid or remove, for the friend with this account id
+    callback friend-action(string, string);
+    callback toggle-group(string);
+    callback add-friend(string);
+    callback set-status(int);
+}
+
+/// The options of a friend (right-click on a row, or the three dots of a conversation), with the removal confirmed.
+export component FriendMenu inherits Rectangle {
+    in property <bool> favorite;
+    in property <bool> real-id;
+    in property <string> name;
+    callback action(string);
+    property <length> mx;
+    property <length> my;
+    public function open(x: length, y: length) {
+        root.mx = x;
+        root.my = y;
+        menu.show();
+    }
+    menu := PopupWindow {
+        x: root.mx; y: root.my; width: 200px; height: root.real-id ? 80px : 114px;
+        Rectangle {
+            background: P.card; border-radius: 4px; border-width: 1px; border-color: #2a313f;
+            VerticalLayout {
+                padding: 6px; spacing: 2px;
+                MenuItem { text: root.favorite ? "Remove from Favorites" : "Add to Favorites"; clicked => { menu.close(); root.action(root.favorite ? "unfavorite" : "favorite"); } }
+                if !root.real-id: MenuItem { text: "Convert to Real ID"; clicked => { menu.close(); root.action("realid"); } }
+                MenuItem { text: "Remove Friend"; text-color: P.bad; clicked => { menu.close(); confirm.show(); } }
+            }
+        }
+    }
+    confirm := PopupWindow {
+        x: min(root.mx, root.width - 290px); y: root.my; width: 290px; height: 100px;
+        Rectangle {
+            background: P.card; border-radius: 4px; border-width: 1px; border-color: #2a313f;
+            VerticalLayout {
+                padding: 12px; spacing: 10px;
+                Text { text: "Remove " + root.name + " from your friends?"; color: P.text; font-size: 13px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 8px; alignment: end;
+                    Btn { text: "Cancel"; font-size: 12px; width: 80px; height: 28px; clicked => { confirm.close(); } }
+                    Btn { text: "Remove"; primary: true; font-size: 12px; width: 80px; height: 28px; clicked => { confirm.close(); root.action("remove"); } }
+                }
+            }
+        }
+    }
+}
+
+component Row inherits Rectangle {
+    in property <FriendRow> r;
+    in property <bool> menu-enabled: true;
+    height: r.kind == 0 ? 34px : 58px;
+    background: r.kind != 0 && ta.has-hover ? P.row-hover : transparent;
+    if r.kind == 0: Chevron { x: 14px; y: (parent.height - self.height) / 2; open: r.expanded; }
+    if r.kind == 0 && r.key == "favorites": Text { x: 30px; text: "★"; color: #f2b134; font-size: 13px; vertical-alignment: center; }
+    if r.kind == 0: Text { x: r.key == "favorites" ? 48px : 30px; text: r.name; color: P.text; font-size: 13px; font-weight: 700; vertical-alignment: center; width: parent.width - 60px; overflow: elide; }
+    if r.kind != 0: HorizontalLayout {
+        padding-left: 14px; padding-right: 10px; spacing: 12px;
+        Avatar { y: (parent.height - self.height) / 2; size: 42px; picture: r.avatar; has-picture: r.has-avatar; status: r.kind == 1 ? r.status : -1; }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: 6px; alignment: start;
+                Text { text: r.name; color: r.kind == 1 && r.status == 0 ? P.weak : #86bdf5; font-size: 14px; font-weight: 600; overflow: elide; }
+                if r.favorite: Text { text: "★"; color: #f2b134; font-size: 13px; vertical-alignment: center; }
+            }
+            if r.sub != "": Text { text: r.sub; color: P.weak; font-size: 12px; overflow: elide; }
+        }
+        if r.kind == 1 && r.has-game: Rectangle {
+            width: 30px; height: 30px; y: (parent.height - self.height) / 2; border-radius: 6px; clip: true;
+            background: r.has-game-icon ? transparent : r.game-tint;
+            if r.has-game-icon: Image { x: 0; y: 0; width: parent.width; height: parent.height; source: r.game-icon; image-fit: contain; }
+            if !r.has-game-icon: Text { text: r.game-initials; color: white; font-size: 12px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        if r.kind == 1 && r.unread > 0: Rectangle {
+            width: 22px; height: 22px; y: (parent.height - self.height) / 2; border-radius: 11px; background: P.accent;
+            Text { text: r.unread > 99 ? "99+" : r.unread; color: white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        if r.kind == 2: HorizontalLayout {
+            spacing: 4px; alignment: end;
+            Btn { text: "Accept"; primary: true; font-size: 12px; width: 62px; height: 28px; y: (parent.height - self.height) / 2; clicked => { Social.accept(r.id); } }
+            Btn { text: "✕"; font-size: 12px; width: 28px; height: 28px; y: (parent.height - self.height) / 2; clicked => { Social.decline(r.id); } }
+        }
+        if r.kind == 3: Btn { text: "Withdraw"; font-size: 12px; width: 70px; height: 28px; y: (parent.height - self.height) / 2; clicked => { Social.withdraw(r.id); } }
+    }
+    ta := TouchArea {
+        enabled: r.kind == 1 || r.kind == 0;
+        mouse-cursor: r.kind == 1 || r.kind == 0 ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { if r.kind == 0 { Social.toggle-group(r.key); } else { Social.pick(r.id); } }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { FocusCtl.tick += 1; }
+            if root.menu-enabled && r.kind == 1 && r.can-manage && e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                fm.open(min(self.mouse-x, root.width - 200px), self.mouse-y);
+            }
+        }
+    }
+    fm := FriendMenu { width: parent.width; height: parent.height; favorite: r.favorite; real-id: r.real-id; name: r.name; action(a) => { Social.friend-action(r.id, a); } }
+}
+
+/// One conversation: header, messages, input. Used in the friends panel and in the Chats and Groups window.
+export component ChatPane inherits VerticalLayout {
+    in property <string> name;
+    in property <string> sub;
+    in property <int> status;
+    in property <image> avatar;
+    in property <bool> has-avatar;
+    in property <[ChatMsg]> messages;
+    in property <bool> can-send: true;
+    in property <bool> show-back: true;
+    in property <bool> show-popout: true;
+    in property <bool> favorite;
+    in property <bool> real-id;
+    in property <bool> can-manage: true;
+    callback action(string);
+    callback back();
+    callback send(string);
+    callback typing(bool);
+    callback popout();
+    // Keep the newest message in view as they arrive; the list only knows its size after layout, hence the short delay.
+    property <int> count: root.messages.length;
+    changed count => { to-bottom.running = true; }
+    init => { to-bottom.running = true; }
+    to-bottom := Timer {
+        interval: 60ms; running: false;
+        triggered => { self.running = false; msgs.content-y = min(0px, msgs.visible-height - msgs.content-height); }
+    }
+    Rectangle {
+        height: 54px; background: #11141a;
+        HorizontalLayout {
+            padding-left: 6px; padding-right: 6px; spacing: 6px;
+            if root.show-back: Btn { text: "‹"; flat: true; width: 32px; height: 32px; font-size: 22px; y: (parent.height - self.height) / 2; clicked => { root.back(); } }
+            Rectangle { width: root.show-back ? 0px : 8px; }
+            Avatar { y: (parent.height - self.height) / 2; size: 38px; picture: root.avatar; has-picture: root.has-avatar; status: root.status; ring: #11141a; }
+            VerticalLayout {
+                alignment: center; spacing: 1px; horizontal-stretch: 1;
+                Text { text: root.name; color: P.text; font-size: 15px; font-weight: 700; overflow: elide; }
+                Text { text: root.sub; color: P.weak; font-size: 12px; overflow: elide; }
+            }
+            if root.show-popout: Btn { text: "⧉"; flat: true; width: 32px; height: 32px; font-size: 16px; y: (parent.height - self.height) / 2; clicked => { root.popout(); } }
+            if root.can-manage: Btn {
+                text: "⋯"; flat: true; width: 32px; height: 32px; font-size: 18px; y: (parent.height - self.height) / 2;
+                clicked => { fm.open(root.width - 206px, 50px); }
+            }
+        }
+        fm := FriendMenu { width: parent.width; height: parent.height; favorite: root.favorite; real-id: root.real-id; name: root.name; action(a) => { root.action(a); } }
+    }
+    Rectangle { height: 1px; background: P.line; }
+    msgs := ListView {
+        vertical-stretch: 1;
+        for m in root.messages: Rectangle {
+            VerticalLayout {
+                padding-left: 14px; padding-right: 14px; padding-top: 6px; padding-bottom: 4px; spacing: 2px;
+                HorizontalLayout {
+                    spacing: 8px; alignment: start;
+                    Text { text: m.sender; color: m.mine ? P.accent : P.good; font-size: 12px; font-weight: 700; }
+                    Text { text: m.time; color: P.weak; font-size: 11px; vertical-alignment: bottom; }
+                }
+                Text { text: m.text; color: P.text; font-size: 14px; wrap: word-wrap; }
+            }
+        }
+    }
+    Rectangle {
+        height: 52px; background: #11141a;
+        HorizontalLayout {
+            padding: 10px; spacing: 8px;
+            input := LineEdit {
+                placeholder-text: root.can-send ? "Write a message" : "Offline";
+                enabled: root.can-send;
+                edited(t) => { root.typing(t != ""); }
+                accepted(t) => {
+                    if (t != "") { root.send(t); self.text = ""; root.typing(false); }
+                }
+            }
+            Btn { text: "Send"; primary: true; width: 64px; font-size: 13px; enabled: root.can-send && input.text != ""; clicked => { root.send(input.text); input.text = ""; root.typing(false); } }
+        }
+    }
+}
+
+component ChatView inherits ChatPane {
+    name: Social.chat-name; sub: Social.chat-sub; status: Social.chat-status; avatar: Social.chat-avatar; has-avatar: Social.chat-has-avatar;
+    messages: Social.chat-msgs; can-send: Social.can-send; favorite: Social.chat-favorite; real-id: Social.chat-real-id;
+    action(a) => { Social.friend-action(Social.chat-id, a); }
+    back => { Social.back(); }
+    send(t) => { Social.send(t); }
+    typing(on) => { Social.typing(on); }
+    popout => { Social.popout-chat(); }
+}
+
+component StatusItem inherits Rectangle {
+    in property <string> label;
+    in property <int> status;
+    callback clicked;
+    height: 30px; border-radius: 3px;
+    background: ta.has-hover ? #ffffff14 : transparent;
+    Rectangle {
+        x: 12px; y: (parent.height - 12px) / 2; width: 12px; height: 12px; border-radius: 6px;
+        background: root.status == 0 ? transparent : P.status-color(root.status);
+        border-width: root.status == 0 ? 2px : 0px; border-color: #5b6372;
+    }
+    Text { x: 36px; text: root.label; color: P.text; font-size: 14px; vertical-alignment: center; }
+    ta := TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
+}
+
+component NoteBar inherits Rectangle {
+    height: Social.note == "" ? 0px : 30px;
+    background: #2a2418;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 6px; spacing: 6px;
+        Text { text: Social.note; color: P.warn; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+        if Social.can-reconnect: Btn { text: "Reconnect"; font-size: 12px; width: 76px; height: 24px; y: 3px; clicked => { Social.reconnect(); } }
+    }
+}
+
+// The button at the foot of the list: switches between the friends and the conversations.
+component FootBar inherits Rectangle {
+    height: 62px;
+    HorizontalLayout {
+        padding: 12px; spacing: 8px;
+        Btn {
+            text: "Chats and Groups"; font-size: 14px; horizontal-stretch: 1;
+            clicked => { Social.toggle-chats(); }
+        }
+        Btn { text: "⇥"; flat: true; width: 36px; font-size: 18px; clicked => { Social.open = false; } }
+    }
+}
+
+component FriendList inherits VerticalLayout {
+    Rectangle {
+        height: 72px;
+        HorizontalLayout {
+            padding-left: 14px; padding-right: 10px; spacing: 12px;
+            Rectangle {
+                width: 46px; y: (parent.height - 46px) / 2; height: 46px;
+                Avatar { size: 46px; picture: Social.own-avatar; has-picture: Social.own-has-avatar; status: Social.own-status; }
+                if av-ta.has-hover: Rectangle {
+                    width: 46px; height: 46px; border-radius: 23px; background: #000000b0;
+                    Text { text: "Change"; color: white; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                av-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { Social.change-avatar(); } }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    alignment: center; spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 7px; alignment: start;
+                        Text { text: Social.own-name; color: #86bdf5; font-size: 16px; font-weight: 700; overflow: elide; vertical-alignment: center; }
+                        Rectangle { width: 11px; Chevron { y: (parent.height - self.height) / 2 + 1px; open: true; tint: #86bdf5; } }
+                    }
+                    Text { text: Social.own-status == 0 ? "Appear Offline" : Social.own-status == 2 ? "Away" : Social.own-status == 3 ? "Busy" : "Online"; color: P.weak; font-size: 13px; }
+                }
+                TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { status-menu.show(); }
+                    status-menu := PopupWindow {
+                        x: -60px; y: parent.height; width: 270px; height: 330px;
+                        Rectangle {
+                            background: P.card; border-radius: 4px; border-width: 1px; border-color: #2a313f;
+                            VerticalLayout {
+                                padding: 6px; spacing: 2px;
+                                Rectangle {
+                                    height: 52px;
+                                    VerticalLayout {
+                                        padding-left: 10px; alignment: center; spacing: 2px;
+                                        HorizontalLayout {
+                                            spacing: 6px; alignment: start;
+                                            Text { text: Social.own-name; color: #86bdf5; font-size: 15px; font-weight: 700; overflow: elide; }
+                                            Text { text: Social.own-tag; color: P.weak; font-size: 15px; }
+                                        }
+                                        Text { text: "Connected to: " + Social.own-region; color: P.weak; font-size: 12px; }
+                                    }
+                                    Btn { x: parent.width - 46px; y: 6px; width: 38px; height: 38px; text: "⧉"; flat: true; font-size: 22px; clicked => { status-menu.close(); Social.copy-tag(); } }
+                                }
+                                Rectangle { height: 1px; background: P.line; }
+                                StatusItem { label: "Online"; status: 1; clicked => { status-menu.close(); Social.own-status = 1; Social.set-status(1); } }
+                                StatusItem { label: "Away"; status: 2; clicked => { status-menu.close(); Social.own-status = 2; Social.set-status(2); } }
+                                StatusItem { label: "Busy"; status: 3; clicked => { status-menu.close(); Social.own-status = 3; Social.set-status(3); } }
+                                StatusItem { label: "Appear Offline"; status: 0; clicked => { status-menu.close(); Social.own-status = 0; Social.set-status(0); } }
+                                Rectangle { height: 1px; background: P.line; }
+                                MenuItem { text: "Account Settings  ↗"; clicked => { status-menu.close(); Social.account-action("settings"); } }
+                                MenuItem { text: "Wish List"; clicked => { status-menu.close(); Social.account-action("wishlist"); } }
+                                MenuItem { text: "Redeem Code"; clicked => { status-menu.close(); Social.account-action("redeem"); } }
+                                Rectangle { height: 1px; background: P.line; }
+                                MenuItem { text: "Log Out"; clicked => { status-menu.close(); Social.account-action("logout"); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Rectangle {
+        height: 52px;
+        HorizontalLayout {
+            padding-left: 12px; padding-right: 12px; spacing: 8px;
+            Btn { text: "+"; width: 38px; height: 38px; y: 7px; font-size: 20px; clicked => { Social.adding = !Social.adding; } }
+            LineEdit { y: 7px; height: 38px; placeholder-text: "Search"; text <=> Social.filter; edited(t) => { Social.filter-changed(t); } }
+        }
+    }
+    if Social.adding: Rectangle {
+        height: 48px; background: #151922;
+        HorizontalLayout {
+            padding: 8px; spacing: 6px;
+            add := LineEdit { placeholder-text: "BattleTag#1234"; accepted(t) => { if (t != "") { Social.add-friend(t); self.text = ""; Social.adding = false; } } }
+            Btn { text: "Add"; primary: true; width: 56px; font-size: 13px; enabled: add.text != ""; clicked => { Social.add-friend(add.text); add.text = ""; Social.adding = false; } }
+        }
+    }
+    if Social.link == 3 || Social.link == 1: NoteBar { }
+    ListView {
+        vertical-stretch: 1;
+        for r in Social.rows: Row { r: r; }
+    }
+    FootBar { }
+}
+
+export component FriendsPanel inherits Rectangle {
+    width: 320px;
+    background: P.sidebar;
+    Rectangle { x: 0; width: 1px; background: P.line; }
+    if Social.link == 0: VerticalLayout {
+        alignment: center; spacing: 10px; padding: 24px;
+        Text { text: "Friends"; color: P.text; font-size: 17px; font-weight: 700; horizontal-alignment: center; }
+        Text { text: Social.busy ? "Waiting for the login window..." : "Log in to see who is online and to send messages."; color: P.weak; font-size: 13px; wrap: word-wrap; horizontal-alignment: center; }
+    }
+    if Social.link != 0 && !Social.chat-open: FriendList { }
+    if Social.link != 0 && Social.chat-open: ChatView { }
+}

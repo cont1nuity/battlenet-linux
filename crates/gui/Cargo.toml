@@ -1,0 +1,33 @@
+[package]
+name = "bnr-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[lib]
+name = "bnr_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bnr-gui"
+path = "src/main.rs"
+
+[dependencies]
+x11rb = "0.13"
+bnr-core = { path = "../bnr", package = "bnr" }
+bnr-proton = { path = "../proton" }
+anyhow.workspace = true
+tokio.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+slint = { version = "1.19.1", features = ["unstable-winit-030"] }
+pelite = "0.10"
+image = { version = "0.25", default-features = false, features = ["ico", "png", "bmp", "jpeg"] }
+reqwest.workspace = true
+serde_json.workspace = true
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+
+[build-dependencies]
+slint-build = "1.19.1"

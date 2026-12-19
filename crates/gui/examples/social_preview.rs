@@ -1,0 +1,51 @@
+//! Shows the friends panel with made-up data and no network: `cargo run -p bnr-gui --example social_preview`.
+use bnr_core::config::{Config, Game, Launcher};
+use bnr_core::social::{Chat, Event, Friend, Invite, Status};
+
+fn main() -> Result<(), slint::PlatformError> {
+    let dir = std::env::temp_dir().join(format!("bnr-preview-{}", std::process::id()));
+    let (cfg, state) = (dir.join("config"), dir.join("state"));
+    std::fs::create_dir_all(cfg.join("bnr")).unwrap();
+    std::fs::create_dir_all(state.join("bnr")).unwrap();
+    // A saved chat login makes the panel show the list instead of the login prompt.
+    std::fs::write(state.join("bnr/chat-eu.token"), "EU-0123456789abcdef0123456789abcdef-1").unwrap();
+    // SAFETY: nothing else is running yet.
+    unsafe {
+        std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        std::env::set_var("XDG_STATE_HOME", &state);
+    }
+    let mut c = Config::default();
+    c.games.insert(
+        "wow".into(),
+        Game { product: "wow".into(), root: dir.clone(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None },
+    );
+    c.save(&cfg.join("bnr/config.toml")).unwrap();
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+    let f = |id, tag: &str| Friend { id, battletag: tag.into(), name: None, note: None, favorite: id % 2 == 0, real_id: false };
+    let p = |account, status, activity: Option<&str>, avatar, ago_h: Option<u64>| Event::Presence { account, status, activity: activity.map(String::from), avatar, last_online: ago_h.map(|h| now - h * 3_600_000_000), game: activity.and_then(|a| if a.starts_with("World") { Some("WoW".to_string()) } else if a == "Hearthstone" { Some("WTCG".to_string()) } else { None }) };
+    let m = |peer, from, text: &str, t, p| Chat { peer, from, text: text.into(), time_us: t, position: p };
+    let events = vec![
+        p(1, Status::Online, None, Some(1), None),
+        Event::Online { account: 1, battletag: Some("Preview#0001".into()) },
+        Event::Friends(vec![f(10, "Aria#1111"), f(11, "Brom#2222"), f(12, "Cato#3333"), f(13, "Dara#4444"), f(14, "Eliot#5555"), f(15, "Faye#6666")]),
+        p(10, Status::Online, Some("World of Warcraft - Stormwind City"), Some(38), None),
+        p(11, Status::Online, Some("In App"), Some(225), None),
+        p(12, Status::Away, None, Some(408), None),
+        p(13, Status::Busy, Some("Hearthstone"), Some(56), None),
+        p(14, Status::Offline, None, Some(140), Some(3)),
+        p(15, Status::Offline, None, None, Some(24 * 9)),
+        Event::Received(vec![Invite { id: 5, name: "Gwen#7777".into(), note: None }]),
+        Event::Sent(vec![Invite { id: 6, name: "Hugo#8888".into(), note: None }]),
+        Event::Whisper(m(10, 10, "Are you coming to the raid tonight? We still need a healer, and the guild is waiting on a reply from you.", now - 300_000_000, 1)),
+        Event::Whisper(m(10, 1, "Yes, give me ten minutes", now - 200_000_000, 2)),
+        Event::Whisper(m(10, 10, "Great!", now - 100_000_000, 3)),
+        Event::Whisper(m(11, 11, "ping", now - 50_000_000, 1)),
+        Event::Whisper(m(11, 11, "ping again", now - 40_000_000, 2)),
+    ];
+    let mut events = events;
+    for i in 0..40u64 {
+        events.push(Event::Whisper(m(12, if i % 3 == 0 { 1 } else { 12 }, &format!("message number {i} in a long conversation"), now - (60 - i) * 1_000_000, i + 1)));
+    }
+    bnr_gui::run_preview(events)
+}

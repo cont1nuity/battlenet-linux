@@ -1,0 +1,133 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+import { P, FocusCtl, Avatar, WinButton, ResizeEdges } from "widgets.slint";
+import { FriendRow, ChatMsg, ChatPane, FriendMenu } from "social.slint";
+
+component ConversationRow inherits Rectangle {
+    in property <FriendRow> r;
+    in property <bool> active;
+    callback picked();
+    callback action(string);
+    height: 60px;
+    background: root.active ? P.row-selected : ta.has-hover ? P.row-hover : transparent;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 12px; spacing: 12px;
+        Avatar { y: (parent.height - self.height) / 2; size: 42px; picture: r.avatar; has-picture: r.has-avatar; status: r.status; ring: root.active ? P.row-selected : P.sidebar; }
+        VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text { text: r.name; color: r.status == 0 ? P.weak : #86bdf5; font-size: 14px; font-weight: 600; overflow: elide; }
+            Text { text: r.sub; color: P.weak; font-size: 12px; overflow: elide; }
+        }
+        if r.unread > 0: Rectangle {
+            width: 22px; height: 22px; y: (parent.height - self.height) / 2; border-radius: 11px; background: P.accent;
+            Text { text: r.unread > 99 ? "99+" : r.unread; color: white; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.picked(); }
+        pointer-event(e) => {
+            if r.can-manage && e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                fm.open(min(self.mouse-x, root.width - 200px), self.mouse-y);
+            }
+        }
+    }
+    fm := FriendMenu { width: parent.width; height: parent.height; favorite: r.favorite; real-id: r.real-id; name: r.name; action(a) => { root.action(a); } }
+}
+
+/// The Chats and Groups window: conversations on the left, the open one on the right.
+export component ChatsWindow inherits Window {
+    no-frame: true;
+    title: "Chats and Groups";
+    preferred-width: 980px;
+    preferred-height: 680px;
+    min-width: 640px;
+    min-height: 420px;
+    background: P.bg;
+
+    in property <[FriendRow]> chats;
+    in property <string> active-id;
+    in property <bool> chat-open;
+    in property <string> chat-id;
+    in property <bool> chat-favorite;
+    in property <bool> chat-real-id;
+    in property <bool> chat-can-manage: true;
+    in property <string> chat-name;
+    in property <string> chat-sub;
+    in property <int> chat-status;
+    in property <image> chat-avatar;
+    in property <bool> chat-has-avatar;
+    in property <[ChatMsg]> chat-msgs;
+    in property <bool> can-send: true;
+    in-out property <string> filter;
+    callback pick(string);
+    callback filter-changed(string);
+    callback send(string);
+    callback typing(bool);
+    // favorite, unfavorite, realid or remove, for the friend with this account id
+    callback friend-action(string, string);
+    callback drag-window(length, length);
+    callback resize-window(int, length, length);
+    callback close-window();
+
+    property <int> focus-tick: FocusCtl.tick;
+    changed focus-tick => { sink.focus(); }
+    sink := FocusScope { }
+    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { sink.focus(); } } }
+
+    VerticalLayout {
+        Rectangle {
+            height: 40px; background: P.topbar;
+            TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.drag-window(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                }
+                double-clicked => { root.maximized = !root.maximized; }
+            }
+            HorizontalLayout {
+                padding-left: 14px;
+                Text { text: "Chats and Groups"; color: P.text; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                WinButton { kind: "min"; clicked => { root.minimized = true; } }
+                WinButton { kind: root.maximized ? "restore" : "max"; clicked => { root.maximized = !root.maximized; } }
+                WinButton { kind: "close"; clicked => { root.close-window(); } }
+            }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            Rectangle {
+                width: 340px; background: P.sidebar;
+                VerticalLayout {
+                    Rectangle {
+                        height: 56px;
+                        LineEdit { x: 12px; width: parent.width - 24px; y: 9px; height: 38px; placeholder-text: "Search"; text <=> root.filter; edited(t) => { root.filter-changed(t); } }
+                    }
+                    if root.chats.length == 0: Text {
+                        text: "No conversations yet.\nGroup chats are not available in this client.";
+                        color: P.weak; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; vertical-stretch: 1; wrap: word-wrap;
+                    }
+                    if root.chats.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for r in root.chats: ConversationRow {
+                            r: r; active: r.id == root.active-id;
+                            picked => { FocusCtl.tick += 1; root.pick(r.id); }
+                            action(a) => { root.friend-action(r.id, a); }
+                        }
+                    }
+                }
+            }
+            Rectangle { width: 1px; background: P.line; }
+            Rectangle {
+                horizontal-stretch: 1;
+                if !root.chat-open: Text { text: "Select a conversation"; color: P.weak; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                if root.chat-open: ChatPane {
+                    name: root.chat-name; sub: root.chat-sub; status: root.chat-status; avatar: root.chat-avatar; has-avatar: root.chat-has-avatar;
+                    messages: root.chat-msgs; can-send: root.can-send; show-back: false; show-popout: false;
+                    favorite: root.chat-favorite; real-id: root.chat-real-id; can-manage: root.chat-can-manage;
+                    action(a) => { root.friend-action(root.chat-id, a); }
+                    send(t) => { root.send(t); }
+                    typing(on) => { root.typing(on); }
+                }
+            }
+        }
+    }
+    ResizeEdges { active: !root.maximized; resize(d, x, y) => { root.resize-window(d, x, y); } }
+}
