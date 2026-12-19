@@ -1,0 +1,19 @@
+[package]
+name = "bnr-login"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wry = "0.58"
+tao = "0.38"
+webkit2gtk = "3.1"
+gtk = "0.19"
+gdk = "0.19"
+glib = "0.22"
+url = "2"
+gdk-sys = "0.19"
+cairo-rs = "0.22"
+gdkx11 = "0.19"
