@@ -238,7 +238,8 @@ export component ChatPane inherits VerticalLayout {
                     Text { text: m.sender; color: m.mine ? P.accent : P.good; font-size: 12px; font-weight: 700; }
                     Text { text: m.time; color: P.weak; font-size: 11px; vertical-alignment: bottom; }
                 }
-                Text { text: m.text; color: P.text; font-size: 14px; wrap: word-wrap; }
+                // Read-only text input, so the words can be marked and copied.
+                TextInput { text: m.text; read-only: true; color: P.text; font-size: 14px; wrap: word-wrap; selection-background-color: #1a6fd0; selection-foreground-color: white; }
             }
         }
     }
