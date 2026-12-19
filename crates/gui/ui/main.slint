@@ -332,7 +332,6 @@ export component MainWindow inherits Window {
     in property <string> progress-text;
     in property <bool> repair-enabled: true;
     in property <bool> check-enabled: true;
-    in-out property <bool> dry-run;
     in property <bool> license-visible;
     in property <[string]> licenses;
     in property <string> license-current;
@@ -454,7 +453,7 @@ export component MainWindow inherits Window {
     in-out property <int> add-region-index: 1;
     in-out property <string> add-prefix;
     in property <[string]> add-products;
-    in-out property <string> add-product;
+    in-out property <int> add-product-index;
     callback add-pick-detected(int);
     callback add-root-edited();
     callback add-confirm();
@@ -888,7 +887,7 @@ export component MainWindow inherits Window {
                 for d[i] in root.add-detected: Btn { text: d; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.add-pick-detected(i); } }
                 Field { label: "Name"; LineEdit { text <=> root.add-name; } }
                 Field { label: "Install folder"; LineEdit { text <=> root.add-root; edited(t) => { root.add-root-edited(); } } }
-                Field { label: "Product"; ComboBox { width: 220px; model: root.add-products; current-value <=> root.add-product; } }
+                Field { label: "Product"; ComboBox { width: 220px; model: root.add-products; current-index <=> root.add-product-index; } }
                 Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }
                 Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; } }
                 HorizontalLayout {
@@ -937,7 +936,6 @@ export component MainWindow inherits Window {
         if Menu.kind == "options": MenuItem { text: "Game Settings"; clicked => { Menu.open = false; root.open-settings(2); } }
         if Menu.kind == "options": MenuItem { text: root.page-favorite ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.open = false; root.toggle-favorite(root.page-name); } }
         if Menu.kind == "options": MenuItem { text: "Remove from Launcher"; text-color: P.bad; clicked => { Menu.open = false; root.remove-game(); } }
-        if Menu.kind == "options": Rectangle { height: 34px; HorizontalLayout { padding-left: 6px; CheckBox { text: "Dry run (no download)"; checked <=> root.dry-run; } } }
     }
 
     // ===== window edges: resize handles for the frameless window =====

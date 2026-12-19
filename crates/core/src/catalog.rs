@@ -91,6 +91,23 @@ pub fn icon_url(product: &str) -> Option<&'static str> {
 /// The products that have a picture to download.
 pub const ICON_PRODUCTS: [&str; 14] = ["wow", "wowf", "wow_classic", "wow_classic_era", "hsb", "fenris", "d3", "osi", "hero", "pro", "s2", "s1", "w3", "w1r"];
 
+/// A product id in plain words, for picking one in a list: "wow" is Retail, "wowf" is Forever.
+pub fn product_label(product: &str) -> String {
+    match product {
+        "wow" => "Retail",
+        "wow_classic" => "Classic",
+        "wow_classic_era" => "Classic Era",
+        "wowf" => "Forever",
+        "wowt" => "PTR",
+        "wowxptr" => "XPTR",
+        "wow_beta" => "Beta",
+        "wow_classic_ptr" => "Classic PTR",
+        "wow_classic_beta" => "Classic Beta",
+        other => return display_name(other).to_string(),
+    }
+    .to_string()
+}
+
 /// The name a game is listed under. WoW flavors are named for what they play, which follows the installed version.
 pub fn game_title(product: &str, version: Option<&str>) -> String {
     let major = version.and_then(|v| v.split('.').next()).and_then(|m| m.parse::<u32>().ok());
@@ -145,6 +162,7 @@ mod tests {
         assert_eq!(slug("Diablo II: Resurrected"), "diablo-ii-resurrected");
         assert_eq!(display_name("fenris"), "Diablo IV");
         assert_eq!(display_name("nope"), "nope");
+        assert_eq!((product_label("wow").as_str(), product_label("wowf").as_str(), product_label("fenris").as_str(), product_label("nope").as_str()), ("Retail", "Forever", "Diablo IV", "nope"));
         assert_eq!(game_title("wow", Some("12.1.7.71586")), "WoW: Midnight");
         assert_eq!(game_title("wow", Some("11.2.0.1")), "WoW: The War Within");
         assert_eq!(game_title("wowf", Some("1.60.1.71542")), "WoW: Forever");

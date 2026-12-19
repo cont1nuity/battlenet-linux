@@ -27,6 +27,8 @@ struct Models {
     families: Rc<VecModel<FamilyRow>>,
     detected: Rc<VecModel<SharedString>>,
     products: Rc<VecModel<SharedString>>,
+    /// The product ids behind `products`, which shows their names.
+    product_ids: RefCell<Vec<String>>,
     friends: Rc<VecModel<FriendRow>>,
     chats: Rc<VecModel<FriendRow>>,
     pop: RefCell<Option<ChatsWindow>>,
@@ -840,14 +842,16 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     app.save();
 }
 
-fn refresh_products(w: &MainWindow, m: &Models) {
+/// Lists the products of the install folder (or the usual WoW ones), keeping the chosen one, or `prefer`, selected.
+fn refresh_products(w: &MainWindow, m: &Models, prefer: Option<&str>) {
     let root = w.get_add_root().to_string();
-    let from_info: Vec<SharedString> = Install::open(std::path::Path::new(&root)).map(|i| i.info.rows.iter().map(|r| SharedString::from(r.product.as_str())).collect()).unwrap_or_default();
-    let list: Vec<SharedString> = if from_info.is_empty() { PRODUCTS.iter().map(|p| SharedString::from(*p)).collect() } else { from_info };
-    if !list.iter().any(|p| *p == w.get_add_product()) {
-        w.set_add_product(list[0].clone());
-    }
-    set_vec(&m.products, list);
+    let from_info: Vec<String> = Install::open(std::path::Path::new(&root)).map(|i| i.info.rows.iter().map(|r| r.product.clone()).collect()).unwrap_or_default();
+    let ids: Vec<String> = if from_info.is_empty() { PRODUCTS.iter().map(|p| p.to_string()).collect() } else { from_info };
+    let chosen = prefer.map(str::to_string).or_else(|| m.product_ids.borrow().get(w.get_add_product_index() as usize).cloned());
+    let index = chosen.and_then(|c| ids.iter().position(|p| *p == c)).unwrap_or(0);
+    set_vec(&m.products, ids.iter().map(|p| SharedString::from(bnet_core::catalog::product_label(p))).collect());
+    *m.product_ids.borrow_mut() = ids;
+    w.set_add_product_index(index as i32);
 }
 
 fn resize_direction(dir: i32) -> winit::window::ResizeDirection {
@@ -885,6 +889,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         families: Rc::new(VecModel::default()),
         detected: Rc::new(VecModel::default()),
         products: Rc::new(VecModel::default()),
+        product_ids: RefCell::new(Vec::new()),
         friends: Rc::new(VecModel::default()),
         chats: Rc::new(VecModel::default()),
         pop: RefCell::new(None),
@@ -955,14 +960,14 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         if let Some(n) = a.selected.clone() {
             match a.states.get(&n).map(|s| &s.check) {
                 Some(Check::NotInstalled) => a.start_install(&n),
-                Some(Check::Done(s)) if !s.up_to_date => a.start_update(&n, false, win.get_dry_run()),
+                Some(Check::Done(s)) if !s.up_to_date => a.start_update(&n, false),
                 _ => a.play(&n),
             }
         }
     });
     on!(on_scan_repair, |a, win| {
         if let Some(n) = a.selected.clone() {
-            a.start_update(&n, true, win.get_dry_run());
+            a.start_update(&n, true);
         }
     });
     on!(on_check_updates, |a, win| {
@@ -1153,8 +1158,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let region = a.cfg.settings_of("wow").region;
             win.set_add_region_index(region_index(&region));
             win.set_add_prefix(ss(""));
-            win.set_add_product(ss("wow"));
-            refresh_products(&win, &m);
+            refresh_products(&win, &m, Some("wow"));
             // Installing is the first choice; the first game of the list is looked up right away.
             m.inst_games.set_vec(bnet_core::catalog::CATALOG.iter().map(|e| SharedString::from(e.name)).collect::<Vec<_>>());
             win.set_inst_game_index(0);
@@ -1182,14 +1186,14 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             if let Some(pfx) = p.ancestors().find(|x| x.join("drive_c").is_dir()) {
                 win.set_add_prefix(ss(pfx.display().to_string()));
             }
-            refresh_products(&win, &m);
+            refresh_products(&win, &m, None);
         });
     }
     {
         let (weak, m) = (w.as_weak(), m.clone());
         w.on_add_root_edited(move || {
             if let Some(win) = weak.upgrade() {
-                refresh_products(&win, &m);
+                refresh_products(&win, &m, None);
             }
         });
     }
@@ -1200,7 +1204,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let form = AddForm {
                 name: win.get_add_name().to_string(),
                 root: win.get_add_root().to_string(),
-                product: win.get_add_product().to_string(),
+                product: m.product_ids.borrow().get(win.get_add_product_index() as usize).cloned().unwrap_or_default(),
                 region: region_code(win.get_add_region_index()),
                 prefix: win.get_add_prefix().to_string(),
                 ..Default::default()

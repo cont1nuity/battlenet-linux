@@ -1,5 +1,5 @@
 //! Game and launcher icons: taken from the executables already on this machine, and for the games that are not installed
-//! downloaded once from Blizzard's site (nothing is bundled).
+//! downloaded once from Blizzard's site. Only the launcher's own icon is bundled, for when no Battle.net install is around.
 use std::path::{Path, PathBuf};
 
 fn cache_file(exe: &Path) -> Option<PathBuf> {
@@ -19,6 +19,12 @@ pub struct RawIcon {
     pub w: u32,
     pub h: u32,
     pub rgba: Vec<u8>,
+}
+
+/// The launcher's own icon (packaging/linux/bnet-client.svg rendered at 256 px).
+pub fn bundled() -> Option<RawIcon> {
+    let img = image::load_from_memory_with_format(include_bytes!("../assets/app-icon.png"), image::ImageFormat::Png).ok()?;
+    Some(to_color_image(&img))
 }
 
 pub fn exe_icon(exe: &Path) -> Option<RawIcon> {
@@ -128,6 +134,12 @@ mod tests {
             assert!(p[1] < 8, "no green leaks into partly transparent pixels: {p:?}");
         }
         assert_eq!(RawIcon { w: 8, h: 8, rgba: vec![9; 256] }.fit(16).w, 8, "small icons are left alone");
+    }
+
+    #[test]
+    fn bundled_icon_decodes() {
+        let icon = bundled().expect("the bundled icon decodes");
+        assert_eq!((icon.w, icon.h, icon.rgba.len()), (256, 256, 256 * 256 * 4));
     }
 
     // Needs real Windows executables, so it only runs when BNET_CLIENT_TEST_EXES lists some (colon separated).

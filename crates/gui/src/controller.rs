@@ -438,7 +438,7 @@ impl App {
         });
     }
 
-    pub(crate) fn start_update(&mut self, name: &str, force: bool, dry_run: bool) {
+    pub(crate) fn start_update(&mut self, name: &str, force: bool) {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
         let st = self.states.entry(name.into()).or_default();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -452,7 +452,7 @@ impl App {
             let r = guarded(|| {
                 let inst = Install::open(&game.root)?;
                 let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-                let opts = Options { dry_run, force, concurrency: 16, cancel, limiter };
+                let opts = Options { dry_run: false, force, concurrency: 16, cancel, limiter };
                 let (s, n) = (send.clone(), name.clone());
                 let rep = move |e: Event| match e {
                     Event::Log(_) => {}
@@ -535,6 +535,17 @@ impl App {
                 });
             });
         }
+        // Without a Battle.net install to take the icon from, the bundled one keeps the window, tray and taskbar from being blank.
+        if self.app_icon.is_none()
+            && !self.icon_requested.contains("app")
+            && !wanted.iter().any(|(k, _)| k == "app")
+            && let Some(icon) = crate::icons::bundled()
+        {
+            let small = icon.fit(64);
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&small.rgba, small.w, small.h);
+            self.icons.insert("app".into(), slint::Image::from_rgba8(buf));
+            self.app_icon_ready(icon);
+        }
         for (key, exe) in wanted {
             if self.icon_requested.insert(key.clone()) {
                 let send = self.sender();
@@ -608,7 +619,7 @@ impl App {
             return;
         }
         match &st.check {
-            Check::Done(s) if !s.up_to_date => self.start_update(name, false, false),
+            Check::Done(s) if !s.up_to_date => self.start_update(name, false),
             Check::NotInstalled => {}
             _ => self.play(name),
         }
@@ -1092,7 +1103,7 @@ impl App {
                     };
                     let busy = self.states.values().any(|s| s.updating.is_some() || s.running);
                     if outdated && self.cfg.settings.auto_update && !busy {
-                        self.start_update(&n, false, false);
+                        self.start_update(&n, false);
                     }
                 }
                 Msg::Progress(n, d, t, bd, bt) => {
