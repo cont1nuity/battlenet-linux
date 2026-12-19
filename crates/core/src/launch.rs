@@ -80,6 +80,14 @@ pub fn leave_appimage(cmd: &mut std::process::Command) {
     }
 }
 
+/// Opens a file, folder or address with the desktop's default program, without the launcher's own libraries in its way.
+pub fn open_with_desktop(target: impl AsRef<std::ffi::OsStr>) {
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    leave_appimage(&mut cmd);
+    let _ = cmd.spawn();
+}
+
 pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: Vec<String>) -> Result<std::process::Command> {
     let prefix = game.prefix.clone().context("no prefix configured for this game (bnet-client add --prefix ...)")?;
     let runtime = pick_runtime(game.runtime.as_deref())?;

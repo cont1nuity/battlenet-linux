@@ -1014,18 +1014,19 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     });
     on!(on_open_release, |a, win| {
         if let crate::controller::AppUpdate::Available(r) = &a.app_update {
-            let _ = std::process::Command::new("xdg-open").arg(&r.page).spawn();
+            bnet_core::launch::open_with_desktop(&r.page);
         }
     });
     on!(on_open_link, |_a, win, url| {
         // Only the project's own pages: the address comes from the window.
         if url.starts_with(crate::selfupdate::REPOSITORY) {
-            let _ = std::process::Command::new("xdg-open").arg(url.as_str()).spawn();
+            bnet_core::launch::open_with_desktop(url.as_str());
         }
     });
+    w.on_show_logs(|| bnet_core::launch::open_with_desktop(bnet_core::login::logs_dir()));
     on!(on_show_files, |a, win| {
         if let Some(g) = a.selected.as_ref().and_then(|n| a.cfg.games.get(n)) {
-            let _ = std::process::Command::new("xdg-open").arg(&g.root).spawn();
+            bnet_core::launch::open_with_desktop(&g.root);
         }
     });
     on!(on_close_game, |a, win| {

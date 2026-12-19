@@ -460,6 +460,7 @@ export component MainWindow inherits Window {
     in-out property <string> add-prefix;
     in property <[string]> add-products;
     in-out property <int> add-product-index;
+    callback show-logs();
     callback add-pick-detected(int);
     callback add-root-edited();
     callback add-confirm();
@@ -831,9 +832,9 @@ export component MainWindow inherits Window {
                         Link { text: root.repo-url; clicked => { root.open-link(root.repo-url); } }
                     }
                     HorizontalLayout {
-                        spacing: 6px; alignment: start;
-                        Text { text: "Found a bug?"; color: P.weak; font-size: 13px * Fonts.scale; vertical-alignment: center; }
-                        Link { text: "Open an issue"; clicked => { root.open-link(root.repo-url + "/issues"); } }
+                        spacing: 10px; alignment: start;
+                        Btn { text: "Report an issue"; width: 150px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.open-link(root.repo-url + "/issues"); } }
+                        Btn { text: "Show logs"; width: 110px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.show-logs(); } }
                     }
                     Text { text: "Updates"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     HorizontalLayout {
