@@ -91,6 +91,8 @@ pub(crate) struct AddForm {
     pub(crate) region: String,
     pub(crate) prefix: String,
     pub(crate) detected: Vec<PathBuf>,
+    /// The wine prefix Faugus uses for Battle.net, offered as the place to install to.
+    pub(crate) faugus: Option<PathBuf>,
     /// The product's own configuration, once fetched (install mode).
     pub(crate) info: Option<bnet_core::fresh::ProductInfo>,
     pub(crate) info_busy: bool,
@@ -1416,7 +1418,7 @@ impl App {
     }
 
     pub(crate) fn add_open(&mut self) {
-        self.add = Some(AddForm { product: "wow".into(), region: "eu".into(), detected: find_installs(), ..Default::default() });
+        self.add = Some(AddForm { product: "wow".into(), region: "eu".into(), detected: find_installs(), faugus: bnet_core::install::faugus_battlenet_prefix(), ..Default::default() });
     }
 
     /// Adds the game described by the dialog; on failure the dialog stays and the error is shown.

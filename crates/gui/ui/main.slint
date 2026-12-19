@@ -442,11 +442,13 @@ export component MainWindow inherits Window {
     in property <[string]> inst-locales;
     in-out property <int> inst-locale-index;
     in-out property <string> inst-dir;
+    in-out property <string> inst-faugus;
     in property <[PackageRow]> inst-packages;
     in property <bool> inst-busy;
     callback inst-game-picked(int);
     callback inst-package-toggled(int);
     callback inst-confirm();
+    callback inst-use-faugus();
     in property <[string]> add-detected;
     in-out property <string> add-name;
     in-out property <string> add-root;
@@ -864,6 +866,8 @@ export component MainWindow inherits Window {
             }
             if root.add-mode == 0: VerticalLayout {
                 spacing: 10px;
+                if root.inst-faugus != "": Text { text: "Faugus has a Battle.net folder"; color: P.weak; font-size: 13px * Fonts.scale; }
+                if root.inst-faugus != "": Btn { text: root.inst-faugus; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.inst-use-faugus(); } }
                 Field { label: "Game"; ComboBox { model: root.inst-games; current-index <=> root.inst-game-index; selected(v) => { root.inst-game-picked(self.current-index); } } }
                 Field { label: "Language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-locale-index; enabled: root.inst-locales.length > 0; } }
                 Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }

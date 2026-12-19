@@ -93,9 +93,21 @@ fn sync_install(app: &App, w: &MainWindow, m: &Models) {
     m.inst_locales.set_vec(info.locales.iter().map(|l| SharedString::from(l.as_str())).collect::<Vec<_>>());
     w.set_inst_locale_index(info.locales.iter().position(|l| l == "enUS").unwrap_or(0) as i32);
     m.inst_packages.set_vec(info.packages.iter().map(|p| PackageRow { id: ss(p.id.as_str()), title: ss(p.title.as_str()), checked: p.default_checked }).collect::<Vec<_>>());
-    let name = if info.dirname.is_empty() { bnet_core::catalog::display_name(&f.product).to_string() } else { info.dirname.clone() };
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-    w.set_inst_dir(ss(home.join("Games").join(name).display().to_string()));
+    w.set_inst_dir(ss(default_install_dir(f, w)));
+}
+
+/// Where a game goes by default: inside Faugus's Battle.net prefix when that is the chosen wine prefix, else ~/Games.
+fn default_install_dir(f: &AddForm, w: &MainWindow) -> String {
+    let name = match f.info.as_ref().map(|i| i.dirname.as_str()) {
+        Some(d) if !d.is_empty() => d.to_string(),
+        _ => bnet_core::catalog::display_name(&f.product).to_string(),
+    };
+    let prefix = w.get_add_prefix();
+    let base = match &f.faugus {
+        Some(p) if !prefix.is_empty() && std::path::Path::new(prefix.as_str()) == p => p.join("drive_c/Program Files (x86)"),
+        _ => std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Games"),
+    };
+    base.join(name).display().to_string()
 }
 
 /// Pushes the controller state into the window.
@@ -1158,6 +1170,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let region = a.cfg.settings_of("wow").region;
             win.set_add_region_index(region_index(&region));
             win.set_add_prefix(ss(""));
+            win.set_inst_faugus(ss(form.faugus.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
             refresh_products(&win, &m, Some("wow"));
             // Installing is the first choice; the first game of the list is looked up right away.
             m.inst_games.set_vec(bnet_core::catalog::CATALOG.iter().map(|e| SharedString::from(e.name)).collect::<Vec<_>>());
@@ -1170,6 +1183,16 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             app.borrow_mut().fetch_install_info(bnet_core::catalog::CATALOG[0].product, &region);
             win.set_inst_busy(true);
             win.set_add_open(true);
+        });
+    }
+    {
+        let (app, weak) = (app.clone(), w.as_weak());
+        w.on_inst_use_faugus(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let a = app.borrow();
+            let Some(f) = a.add.as_ref() else { return };
+            win.set_add_prefix(win.get_inst_faugus());
+            win.set_inst_dir(ss(default_install_dir(f, &win)));
         });
     }
     {
