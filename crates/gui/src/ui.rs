@@ -879,6 +879,11 @@ fn refresh_products(w: &MainWindow, m: &Models, prefer: Option<&str>) {
     set_vec(&m.products, ids.iter().map(|p| SharedString::from(bnet_core::catalog::product_label(p))).collect());
     *m.product_ids.borrow_mut() = ids;
     w.set_add_product_index(index as i32);
+    // Everything that is in the folder (or the folders below it) can be added in one go.
+    let found = bnet_core::install::scan_folder(std::path::Path::new(root.trim()));
+    let all: Vec<String> = found.iter().flat_map(|f| f.products.iter().map(|p| bnet_core::catalog::product_label(p))).collect();
+    w.set_add_found_count(all.len() as i32);
+    w.set_add_found(ss(if all.len() > 1 { format!("Found: {}", all.join(", ")) } else { String::new() }));
 }
 
 /// Fills the add-existing form from an install folder: its name, the wine prefix around it and the products in it.
@@ -1285,6 +1290,19 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 ..Default::default()
             };
             let ok = app.borrow_mut().add_confirm(form);
+            if ok {
+                app.borrow_mut().add = None;
+                win.set_add_open(false);
+            }
+            sync(&app.borrow(), &win, &m);
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_add_all(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let form = AddForm { root: win.get_add_root().to_string(), region: region_code(win.get_add_region_index()), prefix: win.get_add_prefix().to_string(), ..Default::default() };
+            let ok = app.borrow_mut().add_all(&form);
             if ok {
                 app.borrow_mut().add = None;
                 win.set_add_open(false);

@@ -94,6 +94,54 @@ fn faugus_battlenet_prefix_in(home: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The products of the install in `root` that are really there: listed in `.build.info` with a build, and for WoW with
+/// the folder of their version (`_retail_`, `_classic_`, ...). Ordered as the official client lists them.
+pub fn products_of(root: &Path) -> Vec<String> {
+    let Ok(install) = Install::open(root) else { return vec![] };
+    let mut out: Vec<String> = Vec::new();
+    for row in install.info.rows.iter().filter(|r| !r.build_key.is_empty()) {
+        let there = !row.product.starts_with("wow") || install.game_dir(&row.product).is_some();
+        if there && !out.contains(&row.product) {
+            out.push(row.product.clone());
+        }
+    }
+    out.sort_by_key(|p| crate::catalog::product_order(p));
+    out
+}
+
+/// An install folder and what is in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub root: PathBuf,
+    pub products: Vec<String>,
+}
+
+/// The installs in a folder the user picked: the folder itself when it is one, else the ones below it. That covers a
+/// game's own folder (every version of WoW is in it), a folder of games, and a Wine prefix with games inside.
+pub fn scan_folder(path: &Path) -> Vec<Found> {
+    let here = |p: &Path| Some(Found { root: p.to_path_buf(), products: products_of(p) }).filter(|f| !f.products.is_empty());
+    if path.join(".build.info").is_file() {
+        return here(path).into_iter().collect();
+    }
+    let mut parents = vec![path.to_path_buf()];
+    if path.join("drive_c").is_dir() {
+        parents = ["Program Files (x86)", "Program Files", "Games"].iter().map(|d| path.join("drive_c").join(d)).collect();
+    }
+    let mut out: Vec<Found> = Vec::new();
+    for parent in parents {
+        let Ok(rd) = std::fs::read_dir(&parent) else { continue };
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join(".build.info").is_file()).collect();
+        dirs.sort();
+        out.extend(dirs.iter().filter_map(|p| here(p)));
+    }
+    out
+}
+
+/// The wine prefix an install sits in (the folder above `drive_c`), when it is inside one.
+pub fn prefix_of(root: &Path) -> Option<PathBuf> {
+    root.ancestors().skip(1).find(|a| a.join("drive_c").is_dir()).map(Path::to_path_buf)
+}
+
 /// Install roots (directories with a `.build.info`) in the usual Wine/Faugus/Games locations.
 pub fn find_installs() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
@@ -152,6 +200,40 @@ mod tests {
         std::fs::create_dir_all(home.join("Spiele/battlenet/drive_c")).unwrap();
         std::fs::write(home.join(".config/faugus-launcher/config.ini"), "language=en_US\ndefault-prefix=\"~/Spiele\"\n").unwrap();
         assert_eq!(faugus_battlenet_prefix_in(home), Some(home.join("Spiele/battlenet")));
+    }
+
+    fn build_info(products: &[(&str, &str)]) -> String {
+        let mut t = String::from("Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0\n");
+        for (product, build) in products {
+            t.push_str(&format!("eu|1|{build}|cdn||0|tpr/x|h|s|tags||t|1.0||{product}\n"));
+        }
+        t
+    }
+
+    #[test]
+    fn a_game_folder_gives_every_version_that_is_really_there() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("World of Warcraft");
+        // retail and forever are installed; the PTR is listed but its folder is gone; classic has no build yet.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".build.info"), build_info(&[("wowf", "bb"), ("wow", "aa"), ("wowt", "cc"), ("wow_classic", "")])).unwrap();
+        for (dir, product) in [("_retail_", "wow"), ("_forever_", "wowf")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(".flavor.info"), format!("Product Flavor!STRING:0\n{product}\n")).unwrap();
+        }
+        assert_eq!(products_of(&root), ["wow", "wowf"], "in the official order, only what is there");
+        assert_eq!(scan_folder(&root), [Found { root: root.clone(), products: vec!["wow".into(), "wowf".into()] }]);
+        // a folder of games and a wine prefix with games inside both lead to the same install
+        assert_eq!(scan_folder(d.path()).len(), 1);
+        let prefix = d.path().join("pfx");
+        let inside = prefix.join("drive_c/Program Files (x86)/World of Warcraft");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::rename(&root, &inside).unwrap();
+        let found = scan_folder(&prefix);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].root, inside);
+        assert_eq!(prefix_of(&inside), Some(prefix));
+        assert!(scan_folder(&d.path().join("nothing")).is_empty());
     }
 
     #[test]

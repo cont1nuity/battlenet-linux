@@ -7,7 +7,7 @@ use bnet_core::social::{self, Social};
 use bnet_core::{launch, login};
 use crate::chat::Chats;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -1456,6 +1456,79 @@ impl App {
 
     pub(crate) fn add_open(&mut self) {
         self.add = Some(AddForm { product: "wow".into(), region: "eu".into(), detected: find_installs(), faugus: bnet_core::install::faugus_battlenet_prefix(), ..Default::default() });
+    }
+
+    fn has_game(&self, root: &Path, product: &str) -> bool {
+        self.cfg.games.values().any(|g| g.product == product && g.root.canonicalize().unwrap_or_else(|_| g.root.clone()) == root)
+    }
+
+    /// Adds every version found in the install folders, each as a game of its own, in the region of its `.build.info`.
+    /// A folder's prefix is `prefix`, else the one it sits in, else ours. Returns the names added.
+    pub(crate) fn add_folder(&mut self, found: &[bnet_core::install::Found], prefix: Option<&Path>, region: &str) -> Vec<String> {
+        let mut added = Vec::new();
+        for f in found {
+            let root = f.root.canonicalize().unwrap_or_else(|_| f.root.clone());
+            let Ok(install) = Install::open(&root) else { continue };
+            for product in &f.products {
+                if self.has_game(&root, product) {
+                    continue;
+                }
+                let prefix = prefix.map(Path::to_path_buf).or_else(|| bnet_core::install::prefix_of(&root)).unwrap_or_else(|| self.default_prefix(product));
+                let _ = std::fs::create_dir_all(&prefix);
+                let own_region = install.row(product).map(|r| r.branch.to_lowercase()).ok().filter(|b| bnet_core::catalog::REGIONS.iter().any(|(c, _)| c == b));
+                let region = own_region.unwrap_or_else(|| region.to_string());
+                let name = self.free_name(&Self::game_name(product));
+                self.cfg.games.insert(
+                    name.clone(),
+                    Game { product: product.clone(), root: root.clone(), region: region.clone(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None },
+                );
+                self.cfg.apply_settings();
+                added.push(name);
+            }
+        }
+        if let Some(first) = added.first() {
+            self.selected = Some(first.clone());
+            self.save();
+            for n in added.clone() {
+                self.check(&n);
+            }
+        }
+        added
+    }
+
+    /// The name a game gets in the list: "wow" for retail, "wow-forever" for the other WoWs, else the game's own name.
+    fn game_name(product: &str) -> String {
+        use bnet_core::catalog::{display_name, product_label, slug};
+        match product {
+            "wow" => "wow".into(),
+            p if p.starts_with("wow") => format!("wow-{}", slug(&product_label(p))),
+            p => slug(display_name(p)),
+        }
+    }
+
+    fn free_name(&self, base: &str) -> String {
+        let mut name = base.to_string();
+        let mut n = 2;
+        while self.cfg.games.contains_key(&name) {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
+        name
+    }
+
+    /// "Add all versions" of the existing-install form: every version in the folder, or in the folders below it.
+    pub(crate) fn add_all(&mut self, f: &AddForm) -> bool {
+        let found = bnet_core::install::scan_folder(Path::new(f.root.trim()));
+        if found.is_empty() {
+            self.error = Some(format!("no Blizzard game found in {}", f.root.trim()));
+            return false;
+        }
+        let prefix = Some(f.prefix.trim()).filter(|p| !p.is_empty()).map(PathBuf::from);
+        if self.add_folder(&found, prefix.as_deref(), &f.region).is_empty() {
+            self.error = Some("everything in that folder is in the list already".into());
+            return false;
+        }
+        true
     }
 
     /// The Wine prefix a game gets when none is chosen: the one the other games of it share, else a new one of our own

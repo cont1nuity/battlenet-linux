@@ -455,6 +455,10 @@ export component MainWindow inherits Window {
     callback inst-confirm();
     callback inst-use-faugus();
     in property <[string]> add-detected;
+    // what the folder holds: every version found, to add them all at once
+    in property <string> add-found;
+    in property <int> add-found-count;
+    callback add-all();
     in-out property <string> add-name;
     in-out property <string> add-root;
     in-out property <int> add-region-index: 1;
@@ -690,7 +694,7 @@ export component MainWindow inherits Window {
     // ===== avatar picker =====
     if root.avatar-live: Dialog {
         open: root.avatar-open; faded-out => { root.avatar-live = false; }
-        heading: "Choose your avatar"; dialog-width: 700px; dialog-height: 540px;
+        heading: "Choose your avatar"; dialog-width: 700px; dialog-height: 580px;
         closed => { root.avatar-closed(); }
         VerticalLayout {
             padding: 18px; spacing: 12px;
@@ -931,15 +935,24 @@ export component MainWindow inherits Window {
             if root.add-mode == 1: VerticalLayout {
                 spacing: 10px;
                 if root.add-detected.length > 0: Text { text: "Detected installs"; color: P.weak; font-size: 13px * Fonts.scale; }
-                for d[i] in root.add-detected: Btn { text: d; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.add-pick-detected(i); } }
+                // a long list scrolls instead of pushing the form out of the dialog
+                ScrollView {
+                    height: min(root.add-detected.length * 36px, 108px);
+                    VerticalLayout {
+                        spacing: 6px; alignment: start;
+                        for d[i] in root.add-detected: Btn { text: d; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.add-pick-detected(i); } }
+                    }
+                }
                 Field { label: "Name"; LineEdit { text <=> root.add-name; } }
                 Field { label: "Install folder"; LineEdit { text <=> root.add-root; edited(t) => { root.add-root-edited(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(1); } } }
                 Field { label: "Product"; ComboBox { width: 220px; model: root.add-products; current-index <=> root.add-product-index; } }
                 Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }
                 Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; placeholder-text: "a new one is created for you"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
                 Text { text: "Leave the prefix empty to get a new one, for an install moved over from Windows. It is set up the first time the game starts."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                if root.add-found != "": Text { text: root.add-found; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 10px; alignment: end;
+                    if root.add-found-count > 1: Btn { text: "Add all " + root.add-found-count; width: 130px * Fonts.scale; clicked => { root.add-all(); } }
                     Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }
                     Btn { text: "Add"; primary: true; width: 100px * Fonts.scale; enabled: root.add-name != "" && root.add-root != ""; clicked => { root.add-confirm(); } }
                 }
