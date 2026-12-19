@@ -1,0 +1,10 @@
+/target/
+/build/
+/dist/
+*.AppImage
+*.pkg.tar.*
+
+# Blizzard's own CDN files used by a few local-only tests; not redistributed here.
+/fixtures/agent/*.blte
+/fixtures/agent/*.index
+/fixtures/agent/*.data.head
