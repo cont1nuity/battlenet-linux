@@ -53,6 +53,16 @@ pub fn run() -> Result<(), slint::PlatformError> {
     };
     bnet_core::config::migrate_legacy_dirs();
     bnet_core::login::migrate_logs();
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| "-".into());
+    bnet_core::login::note_launcher(&format!(
+        "start {}, session {}, wayland {}, display {}, appimage {}, args {}",
+        selfupdate::VERSION,
+        var("XDG_SESSION_TYPE"),
+        var("WAYLAND_DISPLAY"),
+        var("DISPLAY"),
+        std::env::var_os("APPIMAGE").is_some(),
+        std::env::args().skip(1).collect::<Vec<_>>().join(" "),
+    ));
     desktop::refresh_autostart();
     log_panics();
     // The display to use is decided when the backend starts, so the X11 preference comes first.

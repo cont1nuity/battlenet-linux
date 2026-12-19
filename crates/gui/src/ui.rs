@@ -192,6 +192,8 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     let sel_saved = app.selected.as_ref().and_then(|n| app.account(n));
     w.set_account_text(ss(match &sel_saved {
         Some(s) => s.battletag.clone().unwrap_or_else(|| format!("Account {}", s.account_id)),
+        // Logged in with no game to show it on.
+        None if app.chat_logged_in() => "Logged in".into(),
         None => "Log in".into(),
     }));
     if let Some(i) = app.icons.get("app") {
@@ -1171,16 +1173,15 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         }
     });
     on!(on_start_login, |a, win| {
-        if let Some(n) = a.selected.clone() {
-            win.set_settings_open(false);
-            win.set_login_paste(ss(""));
-            a.open_login(&n);
-        }
+        // No game is needed: without one it is the account's login.
+        let n = a.selected.clone().or_else(|| a.cfg.games.keys().next().cloned()).unwrap_or_default();
+        win.set_settings_open(false);
+        win.set_login_paste(ss(""));
+        a.open_login(&n);
     });
     on!(on_logout, |a, win| {
-        if let Some(n) = a.selected.clone() {
-            a.logout(&n);
-        }
+        let n = a.selected.clone().unwrap_or_default();
+        a.logout(&n);
     });
 
     // Add-game dialog
@@ -1388,10 +1389,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             }};
         }
         chat!(on_login, |a| {
-            match a.selected.clone().or_else(|| a.cfg.games.keys().next().cloned()) {
-                Some(n) => a.open_login(&n),
-                None => a.error = Some("add a game first: the login belongs to a game's prefix".into()),
-            }
+            let n = a.selected.clone().or_else(|| a.cfg.games.keys().next().cloned()).unwrap_or_default();
+            a.open_login(&n);
         });
         chat!(on_reconnect, |a| {
             a.start_social();
@@ -1463,10 +1462,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                         win.set_nav_page(1);
                     }
                     "logout" => {
-                        let name = app.borrow().selected.clone();
-                        if let Some(n) = name {
-                            app.borrow_mut().logout(&n);
-                        }
+                        let name = app.borrow().selected.clone().unwrap_or_default();
+                        app.borrow_mut().logout(&name);
                     }
                     _ => {}
                 }

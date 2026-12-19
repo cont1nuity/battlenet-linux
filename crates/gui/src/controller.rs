@@ -294,6 +294,20 @@ fn chat_log(e: &social::Event) {
     login::note_chat(&line);
 }
 
+/// Stands in for a game when there is none: chat and the shop need only the region of the account.
+fn account_game(region: String) -> Game {
+    Game { product: "wow".into(), root: PathBuf::new(), region, prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None }
+}
+
+/// Finishes a login with the token: the game's login when there is a game, else the account's alone.
+fn finish_login(game: Option<&Game>, name: &str, token: &str) -> Result<(), String> {
+    match game {
+        Some(g) => login::finish_login(g, name, token).map(|_| ()),
+        None => login::finish_app_login(token),
+    }
+    .map_err(|e| format!("{e:#}"))
+}
+
 /// Runs background work, turning a panic into an error the window can show instead of a silently dead job.
 fn guarded(f: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow::anyhow!("internal error, details are in {}", login::logs_dir().join("crash.log").display())))
@@ -1148,6 +1162,19 @@ impl App {
                     }
                 },
                 Msg::LoginDone(n, r) => match r {
+                    // The account's own login: no game is involved.
+                    Ok(()) if n.is_empty() => {
+                        self.login = None;
+                        // Its region is where the shop, and any game added later, belong.
+                        if let Some(region) = login::saved_chat_region() {
+                            let mut s = self.cfg.settings_of("wow");
+                            s.region = region;
+                            self.cfg.set_settings("wow", s);
+                        }
+                        self.save();
+                        self.start_social();
+                        self.chat.dirty = true;
+                    }
                     Ok(()) => {
                         self.login = None;
                         if let Some(g) = self.cfg.games.get_mut(&n) {
@@ -1170,6 +1197,7 @@ impl App {
                         self.chat.dirty = true;
                     }
                     Err(e) => {
+                        login::note_launcher(&format!("login failed: {e}"));
                         if let Some(f) = &mut self.login {
                             f.busy = false;
                             f.error = Some(e);
@@ -1179,6 +1207,7 @@ impl App {
                     }
                 },
                 Msg::WindowFailed(e) => {
+                    login::note_launcher(&format!("login window failed: {e}"));
                     if let Some(f) = &mut self.login {
                         f.window = false;
                         f.error = Some(e);
@@ -1367,19 +1396,21 @@ impl App {
         any
     }
 
+    /// Logs in. With no game of that name (or none at all) it is the account's login alone, which needs no game.
     pub(crate) fn open_login(&mut self, name: &str) {
-        let Some(game) = self.cfg.games.get(name).cloned() else { return };
-        let url = login::app_login_url(&game.region);
-        let window = login::webview_helper().is_some();
+        let game = self.cfg.games.get(name).cloned();
+        let name = if game.is_some() { name } else { "" };
+        let region = game.as_ref().map_or_else(|| self.cfg.settings_of("wow").region, |g| g.region.clone());
+        let url = login::app_login_url(&region);
+        let helper = login::webview_helper();
+        login::note_launcher(&format!("login for {}: {}", if game.is_some() { name } else { "the account" }, helper.as_ref().map_or("window helper not found, using the browser".into(), |h| format!("window helper {}", h.display()))));
+        let window = helper.is_some();
         self.login = Some(LoginForm { name: name.into(), url: url.clone(), error: None, busy: false, window });
         if window {
             let send = self.sender();
             let name = name.to_string();
             std::thread::spawn(move || match login::web_login(&url) {
-                Ok(token) => {
-                    let r = login::finish_login(&game, &name, &token).map(|_| ()).map_err(|e| format!("{e:#}"));
-                    send(Msg::LoginDone(name, r));
-                }
+                Ok(token) => send(Msg::LoginDone(name.clone(), finish_login(game.as_ref(), &name, &token))),
                 Err(e) => send(Msg::WindowFailed(format!("{e:#}"))),
             });
         } else {
@@ -1388,7 +1419,14 @@ impl App {
     }
 
     pub(crate) fn logout(&mut self, name: &str) {
-        let Some(game) = self.cfg.games.get(name).cloned() else { return };
+        let Some(game) = self.cfg.games.get(name).cloned() else {
+            // No game: forget the app login itself.
+            login::clear_app_login();
+            self.social = None;
+            self.chat = Chats::default();
+            self.chat.dirty = true;
+            return;
+        };
         let send = self.sender();
         let name = name.to_string();
         std::thread::spawn(move || {
@@ -1397,7 +1435,6 @@ impl App {
         });
     }
 
-
     // ---------- dialogs ----------
 
     pub(crate) fn login_save(&mut self, paste: String) {
@@ -1405,13 +1442,9 @@ impl App {
         form.busy = true;
         form.error = None;
         let name = form.name.clone();
-        if let Some(game) = self.cfg.games.get(&name).cloned() {
-            let send = self.sender();
-            std::thread::spawn(move || {
-                let r = login::finish_login(&game, &name, &paste).map(|_| ()).map_err(|e| format!("{e:#}"));
-                send(Msg::LoginDone(name, r));
-            });
-        }
+        let game = self.cfg.games.get(&name).cloned();
+        let send = self.sender();
+        std::thread::spawn(move || send(Msg::LoginDone(name.clone(), finish_login(game.as_ref(), &name, &paste))));
     }
 
     pub(crate) fn login_use_browser(&mut self) {
@@ -1554,9 +1587,9 @@ impl App {
 
     // ---------- chat ----------
 
-    /// The game whose region chat uses: the selected one, else any.
+    /// The game whose region chat uses: the selected one, else any, else the account's own region.
     fn chat_game(&self) -> Option<Game> {
-        self.selected.as_ref().and_then(|n| self.cfg.games.get(n)).or_else(|| self.cfg.games.values().next()).cloned()
+        self.selected.as_ref().and_then(|n| self.cfg.games.get(n)).or_else(|| self.cfg.games.values().next()).cloned().or_else(|| login::saved_chat_region().map(account_game))
     }
 
     pub(crate) fn chat_region(&self) -> Option<String> {
