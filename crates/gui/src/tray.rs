@@ -27,10 +27,7 @@ impl ksni::Tray for Tray {
         "Battle.net".into()
     }
 
-    fn icon_name(&self) -> String {
-        "bnet-client".into()
-    }
-
+    // No icon name: panels look a name up in the icon theme first, which finds whatever file of that name is lying around.
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         self.icon.clone()
     }
@@ -64,25 +61,25 @@ pub(crate) struct TrayHandle(Handle<Tray>);
 
 /// Starts the tray; `None` when the desktop has no tray to show it in.
 pub(crate) fn spawn(tx: Sender<TrayEvent>) -> Option<TrayHandle> {
-    Tray { tx, favorites: vec![], icon: vec![] }.spawn().ok().map(TrayHandle)
+    let icon = crate::icons::bundled().map(|i| pixmaps(&i)).unwrap_or_default();
+    Tray { tx, favorites: vec![], icon }.spawn().ok().map(TrayHandle)
+}
+
+/// A few sizes, so the panel can pick the one that fits.
+fn pixmaps(icon: &RawIcon) -> Vec<ksni::Icon> {
+    [22, 32, 48, 64]
+        .iter()
+        .map(|s| {
+            let i = icon.fit(*s);
+            // ARGB, network byte order.
+            let data = i.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+            ksni::Icon { width: i.w as i32, height: i.h as i32, data }
+        })
+        .collect()
 }
 
 impl TrayHandle {
     pub(crate) fn set_favorites(&self, favorites: Vec<(String, String)>) {
         self.0.update(|t| t.favorites = favorites);
-    }
-
-    pub(crate) fn set_icon(&self, icon: &RawIcon) {
-        // A few sizes, so the panel can pick the one that fits.
-        let sizes: Vec<ksni::Icon> = [22, 32, 48, 64]
-            .iter()
-            .map(|s| {
-                let i = icon.fit(*s);
-                // ARGB, network byte order.
-                let data = i.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
-                ksni::Icon { width: i.w as i32, height: i.h as i32, data }
-            })
-            .collect();
-        self.0.update(|t| t.icon = sizes);
     }
 }

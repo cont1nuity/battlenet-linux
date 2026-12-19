@@ -510,15 +510,12 @@ impl App {
         });
     }
 
-    /// Loads each game's icon (and the Battle.net one) from its executable, off the UI thread.
+    /// Loads each game's icon from its executable, off the UI thread, and sets the launcher's own icon.
     pub(crate) fn request_icons(&mut self) {
         let mut wanted: Vec<(String, PathBuf)> = Vec::new();
         for (n, g) in &self.cfg.games {
             if let Some(exe) = Install::open(&g.root).ok().and_then(|i| i.game_dir(&g.product)).and_then(|d| launch::find_exe(&d, &g.product, g.exe.as_deref()).ok()) {
                 wanted.push((format!("game:{n}"), exe));
-            }
-            if let Some(exe) = g.prefix.as_deref().and_then(launch::battlenet_exe) {
-                wanted.push(("app".into(), exe));
             }
         }
         // Pictures of the games that are not installed, for the friends playing them.
@@ -537,10 +534,8 @@ impl App {
                 });
             });
         }
-        // Without a Battle.net install to take the icon from, the bundled one keeps the window, tray and taskbar from being blank.
+        // The launcher's own icon is the same everywhere: title bar, window, tray, desktop entry and the AppImage.
         if self.app_icon.is_none()
-            && !self.icon_requested.contains("app")
-            && !wanted.iter().any(|(k, _)| k == "app")
             && let Some(icon) = crate::icons::bundled()
         {
             let small = icon.fit(64);
@@ -552,14 +547,7 @@ impl App {
             if self.icon_requested.insert(key.clone()) {
                 let send = self.sender();
                 std::thread::spawn(move || {
-                    let full = crate::icons::exe_icon(&exe);
-                    if key == "app" {
-                        // The small copy is for the title bar, the full one for the window, tray and desktop entry.
-                        send(Msg::Icon("app-large".into(), full.as_ref().map(|i| i.fit(256))));
-                        send(Msg::Icon(key, full.map(|i| i.fit(64))));
-                    } else {
-                        send(Msg::Icon(key, full.map(|i| i.fit(96))));
-                    }
+                    send(Msg::Icon(key, crate::icons::exe_icon(&exe).map(|i| i.fit(96))));
                 });
             }
         }
@@ -636,14 +624,11 @@ impl App {
         }
     }
 
-    /// Sets the Battle.net icon on the window, the tray and the desktop entry once it has been read.
+    /// Sets the launcher's icon on the window and the desktop entry (the tray has it from the start).
     fn app_icon_ready(&mut self, icon: crate::icons::RawIcon) {
         use slint::winit_030::{WinitWindowAccessor, winit};
         if let (Some(w), Ok(i)) = (self.win.upgrade(), winit::window::Icon::from_rgba(icon.rgba.clone(), icon.w, icon.h)) {
             w.window().with_winit_window(|ww| ww.set_window_icon(Some(i)));
-        }
-        if let Some(t) = &self.tray {
-            t.set_icon(&icon);
         }
         self.app_icon = Some(icon.clone());
         std::thread::spawn(move || crate::desktop::install(&icon));
@@ -1258,10 +1243,6 @@ impl App {
                 }
                 Msg::Icon(key, img) => {
                     if let Some(img) = img {
-                        if key == "app-large" {
-                            self.app_icon_ready(img);
-                            continue;
-                        }
                         let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.w, img.h);
                         self.icons.insert(key, slint::Image::from_rgba8(buf));
                     }

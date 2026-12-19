@@ -130,11 +130,6 @@ pub fn command(game: &Game, extra_args: &[String]) -> Result<std::process::Comma
     build(game, exe_arg, Some(game_dir), args)
 }
 
-/// The official client inside a prefix, if installed there: only its icon is used.
-pub fn battlenet_exe(prefix: &Path) -> Option<PathBuf> {
-    ["Program Files (x86)", "Program Files"].iter().map(|pf| prefix.join("pfx").join("drive_c").join(pf).join("Battle.net").join("Battle.net.exe")).find(|p| p.is_file())
-}
-
 /// True when a Windows process under this install root is alive.
 pub fn game_running_for(game: &Game) -> bool {
     crate::update::game_running(&game.root)
