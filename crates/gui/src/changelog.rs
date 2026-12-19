@@ -68,6 +68,12 @@ mod tests {
     const SAMPLE: &str = "# Changelog\n\n## 0.2.0\n\nSmall things.\n\n- First `thing`.\n- Second\n  wrapped.\n\n## 0.1.0\n\n- Start.\n";
 
     #[test]
+    fn the_release_workflow_commit_is_not_listed_as_a_change() {
+        let noise: Vec<_> = all().into_iter().flat_map(|s| s.lines).filter(|l| l.text.starts_with("Changelog for")).collect();
+        assert!(noise.is_empty(), "{noise:?}");
+    }
+
+    #[test]
     fn parses_versions_items_and_wrapped_lines() {
         let s = parse(SAMPLE);
         assert_eq!(s.iter().map(|s| s.version.as_str()).collect::<Vec<_>>(), ["0.2.0", "0.1.0"]);

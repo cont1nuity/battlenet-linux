@@ -54,6 +54,8 @@ jobs:
             prev=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
             git log --no-merges --pretty='- %s' "${prev:+$prev..}$TAG" > notes.md
           fi
+          # the commit this workflow makes for the changelog is not a change
+          sed -i -E '/^[-*] Changelog for [0-9]/d' notes.md
           grep -q '[^[:space:]]' notes.md || echo "Maintenance release." > notes.md
           # no blank lines at either end
           sed -i -e '/./,$!d' notes.md
