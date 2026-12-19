@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  statuses: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,6 +20,13 @@ jobs:
       TAG: ${{ github.event.release.tag_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      # A run started by a release belongs to the tag, so GitHub leaves it out of the checks of the commit. A status on
+      # the commit puts the build behind the dot next to it.
+      - name: Show the build on the commit
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=pending -f context="Release / build" \
+            -f description="Building $TAG" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name }}
@@ -108,6 +116,19 @@ jobs:
           git diff --quiet CHANGELOG.md && exit 0
           git commit -m "Changelog for $VERSION" CHANGELOG.md
           git push origin HEAD:main
+
+      - name: Show the result on the commit
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          case "$JOB_STATUS" in
+            success) state=success; text="Built $TAG" ;;
+            cancelled) state=error; text="Build cancelled" ;;
+            *) state=failure; text="Build failed" ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="$state" -f context="Release / build" \
+            -f description="$text" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
   aur:
     # Set the repository variable AUR_PUBLISH to "true" and add the secret AUR_SSH_PRIVATE_KEY to turn this on.
