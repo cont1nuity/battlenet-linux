@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
-use bnr_proton::{LaunchSpec, Runtime, discover_runtimes_in, find_runtime};
+use bnet_proton::{LaunchSpec, Runtime, discover_runtimes_in, find_runtime};
 use tempfile::tempdir;
 
 fn make_runtime(root: &std::path::Path, name: &str) -> PathBuf {

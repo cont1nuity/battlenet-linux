@@ -1,5 +1,5 @@
 [package]
-name = "bnr-casc"
+name = "bnet-casc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

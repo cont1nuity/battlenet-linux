@@ -27,5 +27,5 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Anything in `~/.local/state/bnr/chat.log` or the terminal output that looks related. Remove tokens and your BattleTag first.
+      description: Anything in `~/.local/state/bnet-client/chat.log` or the terminal output that looks related. Remove tokens and your BattleTag first.
       render: text

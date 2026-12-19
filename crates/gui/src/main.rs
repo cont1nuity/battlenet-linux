@@ -1,3 +1,3 @@
 fn main() -> Result<(), slint::PlatformError> {
-    bnr_gui::run()
+    bnet_client_gui::run()
 }

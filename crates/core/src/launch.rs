@@ -1,7 +1,7 @@
 use crate::config::{Game, Launcher};
 use crate::install::Install;
 use anyhow::{Context, Result, bail};
-use bnr_proton::{LaunchSpec, Runtime, discover_runtimes, find_runtime};
+use bnet_proton::{LaunchSpec, Runtime, discover_runtimes, find_runtime};
 use std::path::{Path, PathBuf};
 
 // Fallback order when a product has no known exe name.
@@ -51,13 +51,13 @@ pub fn windows_path(prefix: &Path, root: &Path, rel: &Path) -> Option<String> {
 
 pub fn pick_runtime(name: Option<&str>) -> Result<Runtime> {
     match name {
-        Some(n) => find_runtime(n).with_context(|| format!("Proton runtime '{n}' not found (see `bnr runtimes`)")),
-        None => discover_runtimes().into_iter().next().context("no Proton runtime found (see `bnr runtimes`)"),
+        Some(n) => find_runtime(n).with_context(|| format!("Proton runtime '{n}' not found (see `bnet-client runtimes`)")),
+        None => discover_runtimes().into_iter().next().context("no Proton runtime found (see `bnet-client runtimes`)"),
     }
 }
 
 pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: Vec<String>) -> Result<std::process::Command> {
-    let prefix = game.prefix.clone().context("no prefix configured for this game (bnr add --prefix ...)")?;
+    let prefix = game.prefix.clone().context("no prefix configured for this game (bnet-client add --prefix ...)")?;
     let runtime = pick_runtime(game.runtime.as_deref())?;
     std::fs::create_dir_all(&prefix)?;
     let mut s = LaunchSpec::new(runtime, prefix, exe_arg);
@@ -88,7 +88,7 @@ pub fn command(game: &Game, extra_args: &[String]) -> Result<std::process::Comma
     let inst = Install::open(&game.root)?;
     let game_dir = inst.play_dir(&game.product);
     let exe = find_exe(&game_dir, &game.product, game.exe.as_deref())?;
-    let prefix = game.prefix.clone().context("no prefix configured for this game (bnr add --prefix ...)")?;
+    let prefix = game.prefix.clone().context("no prefix configured for this game (bnet-client add --prefix ...)")?;
     // Same Windows path as the Battle.net app uses keeps the game's shared-memory key stable.
     let rel_exe = exe.strip_prefix(&game.root).unwrap_or(&exe).to_path_buf();
     let exe_arg = match windows_path(&prefix, &game.root, &rel_exe) {

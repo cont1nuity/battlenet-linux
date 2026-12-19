@@ -2,13 +2,13 @@
 
 use std::path::Path;
 
-use bnr_tact::archive_index::ArchiveIndex;
-use bnr_tact::blte::{decode, header_len, verify_ekey};
-use bnr_tact::config::{BuildConfig, CdnConfig};
-use bnr_tact::download::DownloadManifest;
-use bnr_tact::encoding::EncodingFile;
-use bnr_tact::install::InstallManifest;
-use bnr_tact::{hex_key, parse_hex_key, Key};
+use bnet_tact::archive_index::ArchiveIndex;
+use bnet_tact::blte::{decode, header_len, verify_ekey};
+use bnet_tact::config::{BuildConfig, CdnConfig};
+use bnet_tact::download::DownloadManifest;
+use bnet_tact::encoding::EncodingFile;
+use bnet_tact::install::InstallManifest;
+use bnet_tact::{hex_key, parse_hex_key, Key};
 use md5::Digest;
 
 /// The binary CDN files are not part of the public repository (they are Blizzard's data); without them these tests skip.

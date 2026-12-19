@@ -1,6 +1,6 @@
 //! A Blizzard install root: `.build.info`, `Data/`, and one `_flavor_` dir per product.
 use anyhow::{Context, Result, bail};
-use bnr_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
+use bnet_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
 use std::path::{Path, PathBuf};
 
 pub struct Install {

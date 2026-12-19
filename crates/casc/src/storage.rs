@@ -437,7 +437,7 @@ mod header_tests {
     // Rebuilding the local header must reproduce what the real game wrote, checksums included.
     #[test]
     fn rebuilt_headers_match_real_ones() {
-        let dir = std::env::var("BNR_CASC_FIXTURE").unwrap_or_else(|_| "/tmp/casc-fixture".into());
+        let dir = std::env::var("BNET_CLIENT_CASC_FIXTURE").unwrap_or_else(|_| "/tmp/casc-fixture".into());
         let data = Path::new(&dir).join("Data/data");
         if !data.exists() {
             eprintln!("skipping: fixture missing");

@@ -20,7 +20,7 @@ struct Tray {
 
 impl ksni::Tray for Tray {
     fn id(&self) -> String {
-        "bnr".into()
+        "bnet-client".into()
     }
 
     fn title(&self) -> String {
@@ -28,7 +28,7 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_name(&self) -> String {
-        "bnr".into()
+        "bnet-client".into()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {

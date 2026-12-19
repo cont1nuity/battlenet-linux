@@ -1,12 +1,12 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use bnr_core::config::{Config, Game, Launcher, config_path};
-use bnr_core::install::Install;
-use bnr_core::{launch, login, social, update};
+use bnet_core::config::{Config, Game, Launcher, config_path};
+use bnet_core::install::Install;
+use bnet_core::{launch, login, social, update};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "bnr", about = "Battle.net game manager: update installs and launch them with Proton")]
+#[command(name = "bnet-client", about = "Battle.net game manager: update installs and launch them with Proton")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -60,7 +60,7 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         limit_kbps: u64,
     },
-    /// Install a game from Blizzard's servers (see `bnr games` for names)
+    /// Install a game from Blizzard's servers (see `bnet-client games` for names)
     Install {
         product: String,
         /// Where to put it (default: ~/Games/<game name>)
@@ -139,12 +139,13 @@ fn parse_env(s: &str) -> Result<(String, String), String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    bnet_core::config::migrate_legacy_dirs();
     let cli = Cli::parse();
     let path = config_path();
     let mut cfg = Config::load(&path)?;
     match cli.cmd {
         Cmd::Runtimes => {
-            for r in bnr_proton::discover_runtimes() {
+            for r in bnet_proton::discover_runtimes() {
                 println!("{}\t{}", r.name, r.dir.display());
             }
         }
@@ -183,11 +184,11 @@ async fn main() -> Result<()> {
                 bail!("--jobs must be at least 1");
             }
             let inst = Install::open(&g.root)?;
-            let opts = update::Options { dry_run, force, concurrency: jobs, cancel: Default::default(), limiter: bnr_core::throttle::RateLimiter::new(limit_kbps * 1024) };
+            let opts = update::Options { dry_run, force, concurrency: jobs, cancel: Default::default(), limiter: bnet_core::throttle::RateLimiter::new(limit_kbps * 1024) };
             update::update(&inst, g, &opts, &update::stderr_reporter).await?;
         }
         Cmd::Games => {
-            for e in bnr_core::catalog::CATALOG {
+            for e in bnet_core::catalog::CATALOG {
                 println!("{:<12} {}", e.product, e.name);
             }
         }
@@ -195,20 +196,20 @@ async fn main() -> Result<()> {
             if jobs == 0 {
                 bail!("--jobs must be at least 1");
             }
-            let entry = bnr_core::catalog::find(&product).with_context(|| format!("'{product}' is not in the catalog, see `bnr games`"))?;
-            let remote = bnr_core::fresh::fetch_remote(&region, &product).await?;
-            let info = bnr_core::fresh::product_info(&remote).await?;
+            let entry = bnet_core::catalog::find(&product).with_context(|| format!("'{product}' is not in the catalog, see `bnet-client games`"))?;
+            let remote = bnet_core::fresh::fetch_remote(&region, &product).await?;
+            let info = bnet_core::fresh::product_info(&remote).await?;
             let root = dir.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Games").join(if info.dirname.is_empty() { entry.name } else { &info.dirname }));
-            let prefix = prefix.or_else(|| cfg.games.values().find_map(|g| g.prefix.clone())).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/bnr/prefix"));
+            let prefix = prefix.or_else(|| cfg.games.values().find_map(|g| g.prefix.clone())).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/bnet-client/prefix"));
             if !dry_run {
                 std::fs::create_dir_all(&prefix)?;
             }
             let prefix = Some(prefix);
-            let game = bnr_core::fresh::new_game(&product, &root, &region, prefix, &info, bnr_core::config::InstallChoice { locale: locale.clone(), skip: skip.clone() });
-            let opts = update::Options { dry_run, force: true, concurrency: jobs, cancel: Default::default(), limiter: bnr_core::throttle::RateLimiter::new(limit_kbps * 1024) };
-            bnr_core::fresh::install(&game, &locale, &skip, &opts, &update::stderr_reporter).await?;
+            let game = bnet_core::fresh::new_game(&product, &root, &region, prefix, &info, bnet_core::config::InstallChoice { locale: locale.clone(), skip: skip.clone() });
+            let opts = update::Options { dry_run, force: true, concurrency: jobs, cancel: Default::default(), limiter: bnet_core::throttle::RateLimiter::new(limit_kbps * 1024) };
+            bnet_core::fresh::install(&game, &locale, &skip, &opts, &update::stderr_reporter).await?;
             if !dry_run {
-                let name = name.unwrap_or_else(|| bnr_core::catalog::slug(entry.name));
+                let name = name.unwrap_or_else(|| bnet_core::catalog::slug(entry.name));
                 cfg.games.insert(name.clone(), game);
                 cfg.save(&path)?;
                 println!("installed, added as '{name}'");
@@ -257,7 +258,7 @@ async fn main() -> Result<()> {
             let (n, g) = cfg.pick(name.as_deref())?;
             match login::account_login(g, n) {
                 Some(s) => println!("{n}: login saved for {} (account {}, {})", s.battletag.as_deref().unwrap_or("unknown BattleTag"), s.account_id, s.region),
-                None => println!("{n}: no login saved by bnr"),
+                None => println!("{n}: no login saved by bnet-client"),
             }
             println!("registry: {}", login::check_login(g)?);
         }

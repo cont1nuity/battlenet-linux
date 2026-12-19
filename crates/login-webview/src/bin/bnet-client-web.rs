@@ -6,10 +6,10 @@
 //! Standard input takes one command per line; standard output carries `T <kind> <len>` text messages and
 //! `F <width> <height> <len>` frames (raw BGRA, as cairo draws them; the page is opaque), each header line followed by `len` bytes.
 //!
-//! Environment: `BNR_LOGIN_DATA` is the profile directory shared with the login window, `BNR_WEB_ST` the first
+//! Environment: `BNET_CLIENT_LOGIN_DATA` is the profile directory shared with the login window, `BNET_CLIENT_WEB_ST` the first
 //! account login ticket, which the login service takes in place of a password, as for the official launcher's shop.
 //! A ticket works once; after using it the helper writes `T ticket need` and the launcher answers with `ticket <value>`.
-//! `BNR_WEB_GPU=1` turns on WebKit's accelerated drawing, which can be much lighter on the processor but shows black
+//! `BNET_CLIENT_WEB_GPU=1` turns on WebKit's accelerated drawing, which can be much lighter on the processor but shows black
 //! pages on some setups.
 use gdk::prelude::*;
 use gtk::prelude::*;
@@ -138,12 +138,12 @@ fn main() {
     if let Some(dir) = std::env::var_os("APPDIR") {
         let _ = std::env::set_current_dir(std::path::Path::new(&dir).join("usr"));
     }
-    let embed = std::env::var_os("BNR_WEB_EMBED").is_some();
+    let embed = std::env::var_os("BNET_CLIENT_WEB_EMBED").is_some();
     // Software drawing: the pictures are read back anyway, and it avoids black frames from a missing GPU surface.
     // SAFETY: nothing else runs yet.
     unsafe {
         // Drawn into a window of its own the page is composited by the graphics card; only the picture mode needs software.
-        if std::env::var_os("BNR_WEB_GPU").is_none() && std::env::var_os("BNR_WEB_EMBED").is_none() {
+        if std::env::var_os("BNET_CLIENT_WEB_GPU").is_none() && std::env::var_os("BNET_CLIENT_WEB_EMBED").is_none() {
             std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
         }
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
@@ -153,7 +153,7 @@ fn main() {
 
     let mut builder = WebContext::builder();
     let manager;
-    if let Some(dir) = std::env::var_os("BNR_LOGIN_DATA").map(std::path::PathBuf::from) {
+    if let Some(dir) = std::env::var_os("BNET_CLIENT_LOGIN_DATA").map(std::path::PathBuf::from) {
         manager = WebsiteDataManager::builder().base_cache_directory(dir.to_string_lossy()).base_data_directory(dir.to_string_lossy()).build();
         if let Some(cookies) = manager.cookie_manager() {
             cookies.set_persistent_storage(&dir.join("cookies").to_string_lossy(), CookiePersistentStorage::Text);
@@ -164,12 +164,12 @@ fn main() {
     let view = WebView::with_context(&context);
     if let Some(s) = WebViewExt::settings(&view) {
         if !embed {
-            s.set_hardware_acceleration_policy(if std::env::var_os("BNR_WEB_GPU").is_some() { HardwareAccelerationPolicy::Always } else { HardwareAccelerationPolicy::Never });
+            s.set_hardware_acceleration_policy(if std::env::var_os("BNET_CLIENT_WEB_GPU").is_some() { HardwareAccelerationPolicy::Always } else { HardwareAccelerationPolicy::Never });
         }
         // In picture mode the page jumps at once: every animation step would be a full repaint, and the queue of them lags.
         s.set_enable_smooth_scrolling(embed);
         // Without a ticket to sign in with, the pages are better off as an ordinary browser, where the user can log in.
-        if std::env::var_os("BNR_WEB_ST").is_some_and(|t| !t.is_empty()) {
+        if std::env::var_os("BNET_CLIENT_WEB_ST").is_some_and(|t| !t.is_empty()) {
             s.set_user_agent(Some(USER_AGENT));
         }
     }
@@ -232,7 +232,7 @@ fn main() {
         }
         None
     });
-    let ticket_cell: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(std::env::var("BNR_WEB_ST").ok().filter(|t| !t.is_empty())));
+    let ticket_cell: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(std::env::var("BNET_CLIENT_WEB_ST").ok().filter(|t| !t.is_empty())));
     {
         // Tickets work once: a used one is asked for again, and the launcher sends the next with `ticket`.
         let ticket = ticket_cell.clone();
@@ -446,7 +446,7 @@ fn main() {
             if changed {
                 *last2.borrow_mut() = (w, h);
                 send_frame(w, h, &prev2.borrow());
-                if std::env::var_os("BNR_WEB_STATS").is_some() {
+                if std::env::var_os("BNET_CLIENT_WEB_STATS").is_some() {
                     eprintln!("frame {w}x{h}: {:?}", t_start.elapsed());
                 }
             }

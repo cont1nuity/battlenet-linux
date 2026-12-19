@@ -11,9 +11,9 @@ static void key_path(char *out, size_t n, const char *code) {
     snprintf(out, n, "Software\\Blizzard Entertainment\\Battle.net\\Launch Options\\%s", code);
 }
 
-/* The token arrives in BNR_TOKEN: Proton does not forward stdin, and argv would show up in ps. */
+/* The token arrives in BNET_CLIENT_TOKEN: Proton does not forward stdin, and argv would show up in ps. */
 static int read_token(char *buf, size_t n) {
-    DWORD len = GetEnvironmentVariableA("BNR_TOKEN", buf, (DWORD)n);
+    DWORD len = GetEnvironmentVariableA("BNET_CLIENT_TOKEN", buf, (DWORD)n);
     return (len == 0 || len >= n) ? 0 : (int)len;
 }
 
@@ -25,10 +25,10 @@ static int has_value(HKEY k, const char *name) {
     return RegQueryValueExA(k, name, NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
 }
 
-/* write <code> <REGION> <LOCALE>; token in BNR_TOKEN. LOCALE is only set when missing. */
+/* write <code> <REGION> <LOCALE>; token in BNET_CLIENT_TOKEN. LOCALE is only set when missing. */
 static int cmd_write(const char *code, const char *region, const char *locale) {
     char token[512], path[256];
-    if (read_token(token, sizeof token) < 8) { fputs("BNR_TOKEN not set\n", stderr); return 2; }
+    if (read_token(token, sizeof token) < 8) { fputs("BNET_CLIENT_TOKEN not set\n", stderr); return 2; }
     DATA_BLOB in = {(DWORD)strlen(token), (BYTE *)token}, ent = {sizeof ENTROPY, (BYTE *)ENTROPY}, out;
     if (!CryptProtectData(&in, NULL, &ent, NULL, NULL, 0, &out)) { fputs("CryptProtectData failed\n", stderr); return 3; }
     key_path(path, sizeof path, code);
@@ -55,7 +55,7 @@ static int cmd_clear(const char *code) {
     return 0;
 }
 
-/* export <code>: decrypts the stored token and writes it to stdout (redirected to BNR_OUT by the caller). */
+/* export <code>: decrypts the stored token and writes it to stdout (redirected to BNET_CLIENT_OUT by the caller). */
 static int cmd_export(const char *code) {
     char path[256];
     key_path(path, sizeof path, code);
@@ -119,15 +119,15 @@ static int cmd_check(const char *code) {
 }
 
 int main(int argc, char **argv) {
-    /* Proton drops the console, so results can also go to the file named by BNR_OUT. */
+    /* Proton drops the console, so results can also go to the file named by BNET_CLIENT_OUT. */
     char outp[512];
-    if (GetEnvironmentVariableA("BNR_OUT", outp, sizeof outp) > 0) freopen(outp, "w", stdout);
+    if (GetEnvironmentVariableA("BNET_CLIENT_OUT", outp, sizeof outp) > 0) freopen(outp, "w", stdout);
     if (argc == 5 && !strcmp(argv[1], "write")) return cmd_write(argv[2], argv[3], argv[4]);
     if (argc == 3 && !strcmp(argv[1], "clear")) return cmd_clear(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "check")) return cmd_check(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "export")) return cmd_export(argv[2]);
     if (argc == 5 && !strcmp(argv[1], "set")) return cmd_set(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "get")) return cmd_get(argv[2], argv[3]);
-    fputs("usage: bnr-token write <code> <REGION> <LOCALE> | clear <code> | check <code> | set <code> <name> <value> | get <code> <name>\n", stderr);
+    fputs("usage: bnet-token write <code> <REGION> <LOCALE> | clear <code> | check <code> | set <code> <name> <value> | get <code> <name>\n", stderr);
     return 1;
 }

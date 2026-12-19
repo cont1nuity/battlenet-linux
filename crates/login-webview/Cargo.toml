@@ -1,5 +1,5 @@
 [package]
-name = "bnr-login"
+name = "bnet-client-login"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

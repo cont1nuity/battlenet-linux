@@ -31,9 +31,9 @@ export PATH=$TOOLS:$PATH
 export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 DEPLOY_GTK_VERSION=3
 
 rm -rf "$APPDIR"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/libexec/bnr"
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/libexec/bnet-client"
 
-install -m755 target/release/bnr-gui target/release/bnr target/release/bnr-web target/release/bnr-login "$APPDIR/usr/bin/"
+install -m755 target/release/bnet-client-gui target/release/bnet-client target/release/bnet-client-web target/release/bnet-client-login "$APPDIR/usr/bin/"
 install -m755 packaging/appimage/AppRun "$APPDIR/AppRun"
 
 # WebKit's own helper processes, copied to the same place relative to the AppDir as on the build machine.
@@ -58,10 +58,10 @@ cp "$giotls" "$APPDIR/usr/lib/gio/modules/"
 plugin=(--plugin gtk)
 [ -n "${SKIP_GTK_PLUGIN:-}" ] && plugin=()
 args=(--appdir "$APPDIR" "${plugin[@]}"
-      --executable "$APPDIR/usr/bin/bnr-gui" --executable "$APPDIR/usr/bin/bnr"
-      --executable "$APPDIR/usr/bin/bnr-web" --executable "$APPDIR/usr/bin/bnr-login"
+      --executable "$APPDIR/usr/bin/bnet-client-gui" --executable "$APPDIR/usr/bin/bnet-client"
+      --executable "$APPDIR/usr/bin/bnet-client-web" --executable "$APPDIR/usr/bin/bnet-client-login"
       --library "$APPDIR/usr/lib/gio/modules/libgiognutls.so"
-      --desktop-file packaging/linux/bnr.desktop --icon-file packaging/linux/bnr.svg)
+      --desktop-file packaging/linux/bnet-client.desktop --icon-file packaging/linux/bnet-client.svg)
 for helper in "$APPDIR/usr/$webrel"/WebKit*Process; do
     [ -x "$helper" ] && args+=(--executable "$helper")
 done
@@ -70,9 +70,9 @@ linuxdeploy "${args[@]}"
 patchelf --set-rpath "\$ORIGIN/../.." "$APPDIR/usr/lib/gio/modules/libgiognutls.so"
 
 # The web helpers keep to themselves in libexec; the wrappers in usr/bin start them with GTK set up (see helper-wrapper.sh).
-for name in bnr-web bnr-login; do
-    mv "$APPDIR/usr/bin/$name" "$APPDIR/usr/libexec/bnr/$name"
-    patchelf --set-rpath "\$ORIGIN/../../lib" "$APPDIR/usr/libexec/bnr/$name"
+for name in bnet-client-web bnet-client-login; do
+    mv "$APPDIR/usr/bin/$name" "$APPDIR/usr/libexec/bnet-client/$name"
+    patchelf --set-rpath "\$ORIGIN/../../lib" "$APPDIR/usr/libexec/bnet-client/$name"
     sed "s/@NAME@/$name/" packaging/appimage/helper-wrapper.sh > "$APPDIR/usr/bin/$name"
     chmod +x "$APPDIR/usr/bin/$name"
 done

@@ -1,10 +1,10 @@
 use slint::ComponentHandle;
-use bnr_core::config::{AfterLaunch, Config, Game, Launcher, config_path};
-use bnr_core::install::{Install, find_installs};
-use bnr_core::throttle::RateLimiter;
-use bnr_core::update::{self, Event, Options};
-use bnr_core::social::{self, Social};
-use bnr_core::{launch, login};
+use bnet_core::config::{AfterLaunch, Config, Game, Launcher, config_path};
+use bnet_core::install::{Install, find_installs};
+use bnet_core::throttle::RateLimiter;
+use bnet_core::update::{self, Event, Options};
+use bnet_core::social::{self, Social};
+use bnet_core::{launch, login};
 use crate::chat::Chats;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -31,9 +31,27 @@ pub(crate) enum Msg {
     Gifts(Result<usize, String>),
     Lookup(String, Result<(), String>),
     NotInstalled(String),
-    InstallInfo(String, Result<bnr_core::fresh::ProductInfo, String>),
+    InstallInfo(String, Result<bnet_core::fresh::ProductInfo, String>),
     SocialCreds(Result<social::Credentials, String>),
     Social(social::Event),
+    AppRelease(Result<Option<crate::selfupdate::Release>, String>),
+    AppProgress(u8),
+    AppInstalled(Result<(), String>),
+    Contributors(Vec<String>),
+}
+
+/// Where the launcher's own update stands.
+#[derive(Default)]
+pub(crate) enum AppUpdate {
+    #[default]
+    Idle,
+    Checking,
+    Current,
+    Available(crate::selfupdate::Release),
+    /// The version being fetched, and the percent done.
+    Downloading(String, u8),
+    Installed(String),
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -74,7 +92,7 @@ pub(crate) struct AddForm {
     pub(crate) prefix: String,
     pub(crate) detected: Vec<PathBuf>,
     /// The product's own configuration, once fetched (install mode).
-    pub(crate) info: Option<bnr_core::fresh::ProductInfo>,
+    pub(crate) info: Option<bnet_core::fresh::ProductInfo>,
     pub(crate) info_busy: bool,
     /// The dialog's locale/package/folder fields already show `info`.
     pub(crate) info_applied: std::cell::Cell<bool>,
@@ -115,7 +133,7 @@ pub(crate) struct App {
     pub(crate) tx: Arc<Mutex<Sender<Msg>>>,
     pub(crate) rx: Receiver<Msg>,
     pub(crate) win: slint::Weak<crate::MainWindow>,
-    pub(crate) runtimes: Vec<bnr_proton::Runtime>,
+    pub(crate) runtimes: Vec<bnet_proton::Runtime>,
     pub(crate) add: Option<AddForm>,
     pub(crate) login: Option<LoginForm>,
     pub(crate) settings: Option<Tab>,
@@ -179,6 +197,12 @@ pub(crate) struct App {
     pub(crate) gifts: Option<usize>,
     gifts_due: Option<Instant>,
     gifts_busy: bool,
+    pub(crate) app_update: AppUpdate,
+    /// The people shown on the About page, once asked for.
+    pub(crate) contributors: Vec<String>,
+    contributors_asked: bool,
+    /// The version the launcher was updated from, until the changes have been shown.
+    pub(crate) whats_new: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,7 +225,7 @@ pub(crate) fn state_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("bnr")
+    base.join("bnet-client")
 }
 
 pub(crate) fn human_bytes(b: f64) -> String {
@@ -243,9 +267,9 @@ fn play_message_sound() {
 /// A desktop notification for a new message, through the system's `notify-send` when there is one.
 fn desktop_notice(from: &str, text: &str) {
     let body: String = text.chars().take(200).collect();
-    let icon = crate::desktop::icon_path().map_or_else(|| "bnr".to_string(), |p| p.display().to_string());
+    let icon = crate::desktop::icon_path().map_or_else(|| "bnet-client".to_string(), |p| p.display().to_string());
     let _ = std::process::Command::new("notify-send")
-        .args(["--app-name=Battle.net", "--hint=string:desktop-entry:bnr", &format!("--icon={icon}"), "--category=im.received", "--", from, &body])
+        .args(["--app-name=Battle.net", "--hint=string:desktop-entry:bnet-client", &format!("--icon={icon}"), "--category=im.received", "--", from, &body])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -289,10 +313,20 @@ impl App {
         let (tray_tx, tray_rx) = channel();
         let tray = if live { crate::tray::spawn(tray_tx) } else { None };
         let cfg_path = config_path();
-        let (cfg, error) = match Config::load(&cfg_path) {
+        let (mut cfg, error) = match Config::load(&cfg_path) {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(format!("{e:#}"))),
         };
+        // After an update the changes are shown once; a config that could not be read is not written over.
+        let (mut whats_new, mut version_changed) = (None, false);
+        let current = crate::selfupdate::VERSION;
+        if error.is_none() && cfg.settings.last_seen_version != current {
+            let previous = std::mem::replace(&mut cfg.settings.last_seen_version, current.to_string());
+            if cfg.settings.show_whats_new && !previous.is_empty() && crate::selfupdate::newer(current, &previous) {
+                whats_new = Some(previous);
+            }
+            version_changed = true;
+        }
         let mut app = Self {
             selected: None,
             limiter: RateLimiter::new(cfg.settings.effective_limit(false)),
@@ -302,7 +336,7 @@ impl App {
             tx: Arc::new(Mutex::new(tx)),
             rx,
             win,
-            runtimes: bnr_proton::discover_runtimes(),
+            runtimes: bnet_proton::discover_runtimes(),
             add: None,
             login: None,
             settings: None,
@@ -349,7 +383,14 @@ impl App {
             gifts: None,
             gifts_due: None,
             gifts_busy: false,
+            app_update: AppUpdate::Idle,
+            contributors: crate::selfupdate::CONTRIBUTORS.iter().map(|s| s.to_string()).collect(),
+            contributors_asked: false,
+            whats_new,
         };
+        if version_changed {
+            app.save();
+        }
         let send = app.sender();
         app.avatar_tx = Some(crate::avatars::spawn(move |id, icon| send(Msg::Avatar(id, icon))));
         app.selected = app.ordered_games().first().cloned();
@@ -428,7 +469,7 @@ impl App {
         // second sign-in (that is what the service asks security checks of).
         let online = game.uses_launcher_login() && matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some();
         if let (true, Ok(key)) = (online, login::launch_key(&game)) {
-            let title = bnr_core::bgs::program_code(&key);
+            let title = bnet_core::bgs::program_code(&key);
             self.token_wait.push((name.to_string(), title, Instant::now(), Wanted::Play));
             self.chat_send(social::Command::GameToken { title });
             return;
@@ -476,7 +517,7 @@ impl App {
             }
         }
         // Pictures of the games that are not installed, for the friends playing them.
-        let missing: Vec<&'static str> = bnr_core::catalog::ICON_PRODUCTS.iter().copied().filter(|p| self.avatar_tx.is_some() && self.icon_requested.insert(format!("web:{p}"))).collect();
+        let missing: Vec<&'static str> = bnet_core::catalog::ICON_PRODUCTS.iter().copied().filter(|p| self.avatar_tx.is_some() && self.icon_requested.insert(format!("web:{p}"))).collect();
         if !missing.is_empty() {
             let send = self.sender();
             std::thread::spawn(move || {
@@ -672,7 +713,7 @@ impl App {
             return true;
         }
         self.ticket_wants.push_back(why);
-        social.send(social::Command::GameToken { title: bnr_core::bgs::program_code("App") });
+        social.send(social::Command::GameToken { title: bnet_core::bgs::program_code("App") });
         true
     }
 
@@ -694,6 +735,52 @@ impl App {
             }
             None => {}
         }
+    }
+
+    /// Asks GitHub for the newest release of the launcher.
+    pub(crate) fn check_app_update(&mut self) {
+        if matches!(self.app_update, AppUpdate::Checking | AppUpdate::Downloading(..)) {
+            return;
+        }
+        self.app_update = AppUpdate::Checking;
+        let send = self.sender();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            send(Msg::AppRelease(rt.block_on(crate::selfupdate::latest()).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// Replaces the running AppImage with the release on offer.
+    pub(crate) fn install_app_update(&mut self) {
+        let (AppUpdate::Available(release), Some(dest)) = (&self.app_update, crate::selfupdate::running_appimage()) else { return };
+        let release = release.clone();
+        self.app_update = AppUpdate::Downloading(release.version.clone(), 0);
+        let send = self.sender();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            let last = std::cell::Cell::new(0u8);
+            let r = rt.block_on(crate::selfupdate::install(&release, &dest, |done, total| {
+                let pct = (done * 100).checked_div(total).map_or(0, |p| p.min(100) as u8);
+                if pct != last.replace(pct) {
+                    send(Msg::AppProgress(pct));
+                }
+            }));
+            send(Msg::AppInstalled(r.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// Looks up the contributors once, when the About page is first shown.
+    pub(crate) fn want_contributors(&mut self) {
+        if std::mem::replace(&mut self.contributors_asked, true) {
+            return;
+        }
+        let send = self.sender();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            if let Ok(names) = rt.block_on(crate::selfupdate::contributors()) {
+                send(Msg::Contributors(names));
+            }
+        });
     }
 
     /// Looks at the gift inventory in the background.
@@ -867,7 +954,7 @@ impl App {
         let mut v: Vec<&String> = self.cfg.games.keys().collect();
         let rank = |n: &String| {
             let p = &self.cfg.games[n].product;
-            (bnr_core::catalog::product_order(bnr_core::catalog::family_id(p)), bnr_core::catalog::product_order(p), n.clone())
+            (bnet_core::catalog::product_order(bnet_core::catalog::family_id(p)), bnet_core::catalog::product_order(p), n.clone())
         };
         v.sort_by_key(|n| rank(n));
         v.into_iter().cloned().collect()
@@ -900,7 +987,7 @@ impl App {
         // A second app sign-in would push the chat connection off; ask it for the game login instead.
         let online = matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some();
         if let (true, Ok(key)) = (online, login::launch_key(&game)) {
-            let title = bnr_core::bgs::program_code(&key);
+            let title = bnet_core::bgs::program_code(&key);
             self.token_wait.push((name.to_string(), title, Instant::now(), Wanted::Lookup));
             self.chat_send(social::Command::GameToken { title });
             return;
@@ -1100,6 +1187,26 @@ impl App {
                         self.chat.dirty = true;
                     }
                 }
+                Msg::AppRelease(r) => {
+                    self.app_update = match r {
+                        Ok(Some(rel)) if crate::selfupdate::newer(&rel.version, crate::selfupdate::VERSION) => AppUpdate::Available(rel),
+                        Ok(_) => AppUpdate::Current,
+                        Err(e) => AppUpdate::Failed(format!("Could not check for updates: {e}")),
+                    };
+                }
+                Msg::AppProgress(p) => {
+                    if let AppUpdate::Downloading(_, d) = &mut self.app_update {
+                        *d = p;
+                    }
+                }
+                Msg::AppInstalled(r) => {
+                    let version = if let AppUpdate::Downloading(v, _) = &self.app_update { v.clone() } else { String::new() };
+                    self.app_update = match r {
+                        Ok(()) => AppUpdate::Installed(version),
+                        Err(e) => AppUpdate::Failed(format!("The update failed: {e}")),
+                    };
+                }
+                Msg::Contributors(names) => self.contributors = names,
                 Msg::Gifts(r) => {
                     self.gifts_busy = false;
                     self.gifts_due = Some(Instant::now() + Duration::from_secs(600));
@@ -1171,7 +1278,7 @@ impl App {
                     }
                     // A fresh app login from the service replaces the saved one; a game login starts the game waiting for it.
                     if let social::Event::GameToken { title, token } = &e {
-                        if *title == bnr_core::bgs::program_code("App") {
+                        if *title == bnet_core::bgs::program_code("App") {
                             // Asked for as a sign-in ticket, it is used up by that; otherwise it is the saved login.
                             if !self.ticket_wants.is_empty() {
                                 if let Ok(t) = token {
@@ -1330,11 +1437,11 @@ impl App {
         let send = self.sender();
         let (product, region) = (product.to_string(), region.to_string());
         std::thread::spawn(move || {
-            let r = (|| -> anyhow::Result<bnr_core::fresh::ProductInfo> {
+            let r = (|| -> anyhow::Result<bnet_core::fresh::ProductInfo> {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
                 rt.block_on(async {
-                    let remote = bnr_core::fresh::fetch_remote(&region, &product).await?;
-                    bnr_core::fresh::product_info(&remote).await
+                    let remote = bnet_core::fresh::fetch_remote(&region, &product).await?;
+                    bnet_core::fresh::product_info(&remote).await
                 })
             })();
             send(Msg::InstallInfo(product, r.map_err(|e| format!("{e:#}"))));
@@ -1347,7 +1454,7 @@ impl App {
             self.error = Some("still reading the game's details, try again in a moment".into());
             return false;
         };
-        let Some(entry) = bnr_core::catalog::find(&req.product) else { return false };
+        let Some(entry) = bnet_core::catalog::find(&req.product) else { return false };
         if req.root.trim().is_empty() {
             self.error = Some("choose an install folder".into());
             return false;
@@ -1359,23 +1466,23 @@ impl App {
             return false;
         }
         let prefix = if req.prefix.trim().is_empty() {
-            self.cfg.settings_of(bnr_core::catalog::family_id(&req.product)).prefix.unwrap_or_else(|| {
+            self.cfg.settings_of(bnet_core::catalog::family_id(&req.product)).prefix.unwrap_or_else(|| {
                 let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-                home.join(".local/share/bnr/prefix")
+                home.join(".local/share/bnet-client/prefix")
             })
         } else {
             PathBuf::from(req.prefix.trim())
         };
         let _ = std::fs::create_dir_all(&prefix);
-        let base = bnr_core::catalog::slug(entry.name);
+        let base = bnet_core::catalog::slug(entry.name);
         let mut name = base.clone();
         let mut n = 2;
         while self.cfg.games.contains_key(&name) {
             name = format!("{base}-{n}");
             n += 1;
         }
-        let choice = bnr_core::config::InstallChoice { locale: req.locale, skip: req.skip };
-        let game = bnr_core::fresh::new_game(&req.product, &root, &req.region, Some(prefix), &info, choice);
+        let choice = bnet_core::config::InstallChoice { locale: req.locale, skip: req.skip };
+        let game = bnet_core::fresh::new_game(&req.product, &root, &req.region, Some(prefix), &info, choice);
         self.cfg.games.insert(name.clone(), game);
         self.selected = Some(name.clone());
         self.save();
@@ -1386,7 +1493,7 @@ impl App {
     /// Downloads a game that is not (fully) installed; an interrupted install resumes from what was committed.
     pub(crate) fn start_install(&mut self, name: &str) {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
-        let choice = game.install.clone().unwrap_or(bnr_core::config::InstallChoice { locale: "enUS".into(), skip: vec![] });
+        let choice = game.install.clone().unwrap_or(bnet_core::config::InstallChoice { locale: "enUS".into(), skip: vec![] });
         let st = self.states.entry(name.into()).or_default();
         st.check = Check::NotInstalled;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1405,7 +1512,7 @@ impl App {
                     Event::Log(_) => {}
                     Event::Progress { done, total, bytes_done, bytes_total } => s(Msg::Progress(n.clone(), done, total, bytes_done, bytes_total)),
                 };
-                rt.block_on(bnr_core::fresh::install(&game, &choice.locale, &choice.skip, &opts, &rep))
+                rt.block_on(bnet_core::fresh::install(&game, &choice.locale, &choice.skip, &opts, &rep))
             });
             send(Msg::UpdateDone(name, r.map_err(|e| format!("{e:#}"))));
         });

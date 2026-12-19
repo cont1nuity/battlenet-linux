@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Windows-side helper (DPAPI + registry); empty when the build had no mingw.
-const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bnr-token.exe"));
+const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bnet-token.exe"));
 
 /// Non-secret record of the last login, for display.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,7 +40,7 @@ fn state_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("bnr")
+    base.join("bnet-client")
 }
 
 /// The state directory, owner-only: the helper may leave a token here for a moment.
@@ -142,7 +142,7 @@ fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String>
     }
     let _turn = HELPER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = private_state_dir()?;
-    let exe = dir.join("bnr-token.exe");
+    let exe = dir.join("bnet-token.exe");
     if std::fs::read(&exe).map(|b| b != HELPER).unwrap_or(true) {
         std::fs::write(&exe, HELPER)?;
     }
@@ -150,9 +150,9 @@ fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String>
     let _ = std::fs::remove_file(&out);
     let mut cmd = launch::build(game, exe.clone(), Some(dir.clone()), args.iter().map(|s| s.to_string()).collect())?;
     // Proton drops the console; the helper writes its result here instead.
-    cmd.env("BNR_OUT", format!("Z:{}", out.display().to_string().replace('/', "\\")));
+    cmd.env("BNET_CLIENT_OUT", format!("Z:{}", out.display().to_string().replace('/', "\\")));
     if let Some(t) = token {
-        cmd.env("BNR_TOKEN", t);
+        cmd.env("BNET_CLIENT_TOKEN", t);
     }
     cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().context("starting the token helper through Proton")?;
@@ -479,10 +479,10 @@ pub fn check_login(game: &Game) -> Result<String> {
     run_helper(game, &["check", &launch_key(game)?], None)
 }
 
-/// The helper that draws web pages for the launcher's own news and shop pages (`bnr-web`).
+/// The helper that draws web pages for the launcher's own news and shop pages (`bnet-client-web`).
 pub fn web_helper() -> Option<PathBuf> {
-    let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("bnr-web")));
-    sibling.filter(|p| p.is_file()).or_else(|| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("bnr-web")).find(|c| c.is_file())))
+    let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("bnet-client-web")));
+    sibling.filter(|p| p.is_file()).or_else(|| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("bnet-client-web")).find(|c| c.is_file())))
 }
 
 /// The folder holding the web profile (cookies) shared by the login window and the launcher's web pages.
@@ -490,13 +490,13 @@ pub fn web_profile() -> Result<PathBuf> {
     webview_profile_dir()
 }
 
-/// The login-window helper: `BNR_LOGIN_BIN`, else next to this executable, else on PATH.
+/// The login-window helper: `BNET_CLIENT_LOGIN_BIN`, else next to this executable, else on PATH.
 pub fn webview_helper() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("BNR_LOGIN_BIN").map(PathBuf::from).filter(|p| p.is_file()) {
+    if let Some(p) = std::env::var_os("BNET_CLIENT_LOGIN_BIN").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
     }
-    let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("bnr-login")));
-    sibling.filter(|p| p.is_file()).or_else(|| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("bnr-login")).find(|c| c.is_file())))
+    let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("bnet-client-login")));
+    sibling.filter(|p| p.is_file()).or_else(|| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("bnet-client-login")).find(|c| c.is_file())))
 }
 
 /// The login window's browser profile (owner-only). It keeps the Battle.net web session, as the official client does,
@@ -526,7 +526,7 @@ pub fn web_check(url: &str) -> Result<String> {
 }
 
 fn run_login_window(url: &str, silent: bool) -> Result<String> {
-    let helper = webview_helper().context("login window helper (bnr-login) not found")?;
+    let helper = webview_helper().context("login window helper (bnet-client-login) not found")?;
     private_state_dir()?;
     let mut cmd = std::process::Command::new(helper);
     if silent {
@@ -534,8 +534,8 @@ fn run_login_window(url: &str, silent: bool) -> Result<String> {
     }
     let out = cmd
         .arg(url)
-        .env("BNR_LOGIN_LOG", webview_log_path())
-        .env("BNR_LOGIN_DATA", webview_profile_dir()?)
+        .env("BNET_CLIENT_LOGIN_LOG", webview_log_path())
+        .env("BNET_CLIENT_LOGIN_DATA", webview_profile_dir()?)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -549,11 +549,11 @@ fn run_login_window(url: &str, silent: bool) -> Result<String> {
 
 /// Opens a site in a window of its own that keeps the login window's cookies, so Battle.net sites know who is logged in.
 pub fn open_web_window(url: &str, title: &str) -> Result<()> {
-    let helper = webview_helper().context("window helper (bnr-login) not found")?;
+    let helper = webview_helper().context("window helper (bnet-client-login) not found")?;
     private_state_dir()?;
     std::process::Command::new(helper)
         .args(["--browse", "--title", title, url])
-        .env("BNR_LOGIN_DATA", webview_profile_dir()?)
+        .env("BNET_CLIENT_LOGIN_DATA", webview_profile_dir()?)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -562,9 +562,9 @@ pub fn open_web_window(url: &str, title: &str) -> Result<()> {
     Ok(())
 }
 
-/// Opens the login page in the default browser (any browser works); `BNR_BROWSER` overrides the command.
+/// Opens the login page in the default browser (any browser works); `BNET_CLIENT_BROWSER` overrides the command.
 pub fn open_browser(url: &str) {
-    let bin = std::env::var("BNR_BROWSER").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "xdg-open".into());
+    let bin = std::env::var("BNET_CLIENT_BROWSER").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "xdg-open".into());
     let _ = std::process::Command::new(bin).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
@@ -593,11 +593,11 @@ mod tests {
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         // The env var is process-wide, so both cases share one test.
-        unsafe { std::env::set_var("BNR_LOGIN_BIN", &ok) };
+        unsafe { std::env::set_var("BNET_CLIENT_LOGIN_BIN", &ok) };
         assert_eq!(web_login("https://x").unwrap(), TOKEN);
-        unsafe { std::env::set_var("BNR_LOGIN_BIN", &closed) };
+        unsafe { std::env::set_var("BNET_CLIENT_LOGIN_BIN", &closed) };
         assert!(web_login("https://x").unwrap_err().to_string().contains("without a login"));
-        unsafe { std::env::remove_var("BNR_LOGIN_BIN") };
+        unsafe { std::env::remove_var("BNET_CLIENT_LOGIN_BIN") };
     }
 
     #[test]

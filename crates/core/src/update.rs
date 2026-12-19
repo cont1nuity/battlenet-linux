@@ -4,17 +4,17 @@ use crate::install::Install;
 use crate::select::Wanted;
 use crate::throttle::RateLimiter;
 use anyhow::{Context, Result, bail};
-use bnr_casc::Storage;
-use bnr_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
-use bnr_ngdp::cdn::{CdnClient, Kind};
-use bnr_ngdp::patch::{CdnEntry, PatchClient, VersionEntry};
-use bnr_tact::archive_index::ArchiveIndex;
-use bnr_tact::blte;
-use bnr_tact::config::{BuildConfig, CdnConfig};
-use bnr_tact::download::DownloadManifest;
-use bnr_tact::encoding::EncodingFile;
-use bnr_tact::install::InstallManifest;
-use bnr_tact::{Key, hex_key};
+use bnet_casc::Storage;
+use bnet_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
+use bnet_ngdp::cdn::{CdnClient, Kind};
+use bnet_ngdp::patch::{CdnEntry, PatchClient, VersionEntry};
+use bnet_tact::archive_index::ArchiveIndex;
+use bnet_tact::blte;
+use bnet_tact::config::{BuildConfig, CdnConfig};
+use bnet_tact::download::DownloadManifest;
+use bnet_tact::encoding::EncodingFile;
+use bnet_tact::install::InstallManifest;
+use bnet_tact::{Key, hex_key};
 use futures_util::{StreamExt, stream};
 use md5::{Digest, Md5};
 use std::collections::HashMap;
@@ -96,7 +96,7 @@ fn requested_tags(row: &BuildInfoRow) -> Vec<String> {
     row.tag_set()
 }
 
-fn manifest_tag_list(tags: &[bnr_tact::download::Tag]) -> Vec<(String, u16)> {
+fn manifest_tag_list(tags: &[bnet_tact::download::Tag]) -> Vec<(String, u16)> {
     tags.iter().map(|t| (t.name.clone(), t.kind)).collect()
 }
 
@@ -125,7 +125,7 @@ fn meta_keys(bc: &BuildConfig) -> Vec<Key> {
     keys.extend(bc.patch);
     for n in 1.. {
         let v = bc.raw.get_list(&format!("vfs-{n}"));
-        match v.get(1).and_then(|h| bnr_tact::parse_hex_key(h).ok()) {
+        match v.get(1).and_then(|h| bnet_tact::parse_hex_key(h).ok()) {
             Some(k) => keys.push(k),
             None => break,
         }
@@ -301,7 +301,7 @@ async fn fetch_work(w: Work, cdn: &CdnClient, missing: &HashMap<Key, u64>, opts:
 }
 
 /// Downloads one batch into `upd`. Returns true when it stopped early because of a cancel.
-async fn fetch_batch(works: Vec<Work>, cdn: &CdnClient, plan: &Plan, opts: &Options, upd: &mut bnr_casc::Update, prog: &mut Prog, rep: Reporter<'_>) -> Result<bool> {
+async fn fetch_batch(works: Vec<Work>, cdn: &CdnClient, plan: &Plan, opts: &Options, upd: &mut bnet_casc::Update, prog: &mut Prog, rep: Reporter<'_>) -> Result<bool> {
     let mut s = stream::iter(works).map(|w| fetch_work(w, cdn, &plan.missing, opts)).buffer_unordered(opts.concurrency);
     while let Some(r) = s.next().await {
         if opts.cancel.load(Ordering::Relaxed) {

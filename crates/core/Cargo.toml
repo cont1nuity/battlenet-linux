@@ -1,5 +1,5 @@
 [package]
-name = "bnr"
+name = "bnet-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,19 +7,19 @@ repository.workspace = true
 rust-version.workspace = true
 
 [lib]
-name = "bnr_core"
+name = "bnet_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "bnr"
+name = "bnet-client"
 path = "src/main.rs"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-bnr-ngdp = { path = "../ngdp" }
-bnr-tact = { path = "../tact" }
-bnr-casc = { path = "../casc" }
-bnr-proton = { path = "../proton" }
+bnet-ngdp = { path = "../ngdp" }
+bnet-tact = { path = "../tact" }
+bnet-casc = { path = "../casc" }
+bnet-proton = { path = "../proton" }
 anyhow.workspace = true
 tokio.workspace = true
 futures-util.workspace = true

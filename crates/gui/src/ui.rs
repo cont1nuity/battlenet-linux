@@ -1,11 +1,11 @@
 //! Maps the controller's state onto the Slint window and routes the window's callbacks back to it.
 use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, progress_line, PRODUCTS};
 use crate::chat::{Link, RowKind};
-use crate::{Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, News, AvatarChoice, PackageRow, Social};
-use bnr_core::config::{AfterLaunch, Launcher};
-use bnr_core::install::Install;
-use bnr_core::login;
-use bnr_core::social::{Command, Status};
+use crate::{ChangeLine, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, News, AvatarChoice, PackageRow, Social};
+use bnet_core::config::{AfterLaunch, Launcher};
+use bnet_core::install::Install;
+use bnet_core::login;
+use bnet_core::social::{Command, Status};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -31,6 +31,7 @@ struct Models {
     pop: RefCell<Option<ChatsWindow>>,
     pop_msgs: Rc<VecModel<ChatMsg>>,
     choices: Rc<VecModel<AvatarChoice>>,
+    changes: Rc<VecModel<ChangeLine>>,
     groups: Rc<VecModel<SharedString>>,
     chat: Rc<VecModel<ChatMsg>>,
     inst_games: Rc<VecModel<SharedString>>,
@@ -44,7 +45,7 @@ pub(crate) fn game_title(app: &App, name: &str, product: &str) -> String {
         Some(Check::Done(c)) => Some(c.local_version.as_str()),
         _ => None,
     };
-    bnr_core::catalog::game_title(product, version)
+    bnet_core::catalog::game_title(product, version)
 }
 
 fn initials(name: &str) -> String {
@@ -87,14 +88,52 @@ fn sync_install(app: &App, w: &MainWindow, m: &Models) {
     m.inst_locales.set_vec(info.locales.iter().map(|l| SharedString::from(l.as_str())).collect::<Vec<_>>());
     w.set_inst_locale_index(info.locales.iter().position(|l| l == "enUS").unwrap_or(0) as i32);
     m.inst_packages.set_vec(info.packages.iter().map(|p| PackageRow { id: ss(p.id.as_str()), title: ss(p.title.as_str()), checked: p.default_checked }).collect::<Vec<_>>());
-    let name = if info.dirname.is_empty() { bnr_core::catalog::display_name(&f.product).to_string() } else { info.dirname.clone() };
+    let name = if info.dirname.is_empty() { bnet_core::catalog::display_name(&f.product).to_string() } else { info.dirname.clone() };
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
     w.set_inst_dir(ss(home.join("Games").join(name).display().to_string()));
 }
 
 /// Pushes the controller state into the window.
+/// Opens the window with the changes of `sections`.
+fn show_changes(w: &MainWindow, m: &Models, sections: &[crate::changelog::Section], heading: &str, offer_setting: bool) {
+    use crate::changelog::Kind;
+    let mut rows = Vec::new();
+    for s in sections {
+        rows.push(ChangeLine { kind: 0, text: ss(format!("Version {}", s.version)) });
+        for l in &s.lines {
+            rows.push(ChangeLine { kind: if l.kind == Kind::Item { 1 } else { 2 }, text: ss(l.text.as_str()) });
+        }
+    }
+    m.changes.set_vec(rows);
+    w.set_changes_heading(ss(heading));
+    w.set_changes_setting(offer_setting);
+    w.set_changes_open(true);
+}
+
+/// The About page: where the launcher's own update stands, and who contributed.
+fn sync_about(app: &App, w: &MainWindow) {
+    use crate::controller::AppUpdate;
+    let can_install = crate::selfupdate::running_appimage().is_some();
+    let (status, busy, available) = match &app.app_update {
+        AppUpdate::Idle => (String::new(), false, false),
+        AppUpdate::Checking => ("Checking for updates...".into(), true, false),
+        AppUpdate::Current => (format!("You have the latest version ({}).", crate::selfupdate::VERSION), false, false),
+        AppUpdate::Available(r) if can_install && r.appimage.is_some() => (format!("Version {} is available.", r.version), false, true),
+        AppUpdate::Available(r) => (format!("Version {} is available. Update it the way you installed it, or download it from the release page.", r.version), false, true),
+        AppUpdate::Downloading(v, p) => (format!("Downloading version {v}... {p}%"), true, false),
+        AppUpdate::Installed(v) => (format!("Version {v} is installed. Restart bnet-client to use it."), false, false),
+        AppUpdate::Failed(e) => (e.clone(), false, false),
+    };
+    w.set_update_status(ss(status));
+    w.set_update_busy(busy);
+    w.set_update_available(available);
+    w.set_update_can_install(can_install && matches!(&app.app_update, AppUpdate::Available(r) if r.appimage.is_some()));
+    w.set_contributors(ss(app.contributors.join(", ")));
+}
+
 fn sync(app: &App, w: &MainWindow, m: &Models) {
     sync_install(app, w, m);
+    sync_about(app, w);
     w.set_tray_available(app.tray.is_some());
     match &app.picker {
         Some((cat, g)) => {
@@ -140,8 +179,8 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     let ordered = app.ordered_games();
     let mut i = 0;
     while i < ordered.len() {
-        let family = bnr_core::catalog::family_id(&app.cfg.games[&ordered[i]].product).to_string();
-        let end = ordered[i..].iter().position(|n| bnr_core::catalog::family_id(&app.cfg.games[n].product) != family).map_or(ordered.len(), |p| i + p);
+        let family = bnet_core::catalog::family_id(&app.cfg.games[&ordered[i]].product).to_string();
+        let end = ordered[i..].iter().position(|n| bnet_core::catalog::family_id(&app.cfg.games[n].product) != family).map_or(ordered.len(), |p| i + p);
         let members = &ordered[i..end];
         let grouped = members.len() > 1;
         let expanded = !app.collapsed.contains(&family);
@@ -149,7 +188,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             rows.push(GameRow {
                 kind: 0,
                 name: ss(family.as_str()),
-                title: ss(bnr_core::catalog::family_name(&family)),
+                title: ss(bnet_core::catalog::family_name(&family)),
                 status: ss(members.len().to_string()),
                 expanded,
                 ..Default::default()
@@ -317,14 +356,14 @@ fn status_text(s: Status) -> &'static str {
 /// How to draw a program code from a friend's presence: the icon of that game when it is installed here, else letters.
 fn game_look(app: &App, program: Option<&str>, activity: &str) -> (Option<slint::Image>, String, Color) {
     let Some(code) = program else { return (None, String::new(), Color::default()) };
-    let entry = bnr_core::catalog::CATALOG.iter().find(|e| e.program.eq_ignore_ascii_case(code));
+    let entry = bnet_core::catalog::CATALOG.iter().find(|e| e.program.eq_ignore_ascii_case(code));
     // Every WoW reports the same program; the activity tells which one it is, and the icon is that game's own.
-    let product = entry.map(|e| if bnr_core::catalog::family_id(e.product) == "wow" { bnr_core::catalog::wow_product_of(activity) } else { e.product });
+    let product = entry.map(|e| if bnet_core::catalog::family_id(e.product) == "wow" { bnet_core::catalog::wow_product_of(activity) } else { e.product });
     let installed = product.and_then(|p| app.cfg.games.iter().find(|(_, g)| g.product == p)).and_then(|(n, _)| app.icons.get(&format!("game:{n}")));
     let icon = installed.or_else(|| product.and_then(|p| app.icons.get(&format!("web:{p}"))));
     let title = match product {
-        Some("wow" | "wowf") => bnr_core::catalog::game_title(product.unwrap_or("wow"), None),
-        Some(p) => bnr_core::catalog::display_name(p).to_string(),
+        Some("wow" | "wowf") => bnet_core::catalog::game_title(product.unwrap_or("wow"), None),
+        Some(p) => bnet_core::catalog::display_name(p).to_string(),
         None => code.to_string(),
     };
     (icon.cloned(), initials(&title), tint(&title))
@@ -427,7 +466,7 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
     soc.set_own_name(ss(c.me.as_deref().map(crate::chat::base_name).unwrap_or_default()));
     soc.set_own_tag(ss(c.me.as_deref().and_then(|m| m.find('#').map(|i| &m[i..])).unwrap_or_default()));
     let region = app.cfg.settings_of("wow").region;
-    let region_name = bnr_core::catalog::REGIONS.iter().find(|r| r.0.eq_ignore_ascii_case(&region)).map_or(region.as_str(), |r| r.1);
+    let region_name = bnet_core::catalog::REGIONS.iter().find(|r| r.0.eq_ignore_ascii_case(&region)).map_or(region.as_str(), |r| r.1);
     soc.set_own_region(ss(region_name.split(" (").next().unwrap_or(region_name)));
 
     match c.open {
@@ -636,9 +675,9 @@ fn show_popout(app: &Rc<RefCell<App>>, main: &slint::Weak<MainWindow>, m: &Rc<Mo
 
 /// The games listed in the settings: every known game, then any installed product of an unknown one.
 fn settings_games(app: &App) -> Vec<String> {
-    let mut v: Vec<String> = bnr_core::catalog::families().into_iter().map(String::from).collect();
+    let mut v: Vec<String> = bnet_core::catalog::families().into_iter().map(String::from).collect();
     for g in app.cfg.games.values() {
-        let f = bnr_core::catalog::family_id(&g.product);
+        let f = bnet_core::catalog::family_id(&g.product);
         if !v.iter().any(|x| x == f) {
             v.push(f.to_string());
         }
@@ -650,23 +689,23 @@ fn family_rows(app: &App) -> Vec<FamilyRow> {
     settings_games(app)
         .iter()
         .map(|f| {
-            let n = app.cfg.games.values().filter(|g| bnr_core::catalog::family_id(&g.product) == f).count();
+            let n = app.cfg.games.values().filter(|g| bnet_core::catalog::family_id(&g.product) == f).count();
             let detail = match n {
                 0 => "Not added".to_string(),
                 1 => "1 version".to_string(),
                 n => format!("{n} versions"),
             };
-            FamilyRow { title: ss(bnr_core::catalog::family_name(f)), detail: ss(detail) }
+            FamilyRow { title: ss(bnet_core::catalog::family_name(f)), detail: ss(detail) }
         })
         .collect()
 }
 
 fn region_index(code: &str) -> i32 {
-    bnr_core::catalog::REGIONS.iter().position(|(c, _)| c.eq_ignore_ascii_case(code)).unwrap_or(1) as i32
+    bnet_core::catalog::REGIONS.iter().position(|(c, _)| c.eq_ignore_ascii_case(code)).unwrap_or(1) as i32
 }
 
 fn region_code(index: i32) -> String {
-    bnr_core::catalog::REGIONS.get(index.max(0) as usize).map_or("eu", |r| r.0).to_string()
+    bnet_core::catalog::REGIONS.get(index.max(0) as usize).map_or("eu", |r| r.0).to_string()
 }
 
 fn help_items(list: &[crate::help::Entry]) -> ModelRc<HelpItem> {
@@ -713,7 +752,9 @@ fn load_settings(app: &App, w: &MainWindow, m: &Models) {
     w.set_notify_messages(s.notify_messages);
     w.set_message_sound(s.message_sound);
     w.set_close_to_tray(s.close_to_tray);
-    w.set_about_version(ss(env!("CARGO_PKG_VERSION")));
+    w.set_show_whats_new(s.show_whats_new);
+    w.set_about_version(ss(crate::selfupdate::VERSION));
+    w.set_repo_url(ss(crate::selfupdate::REPOSITORY));
     let mut rts = vec![SharedString::from("Newest")];
     rts.extend(app.runtimes.iter().map(|r| SharedString::from(r.name.as_str())));
     m.runtimes.set_vec(rts);
@@ -757,6 +798,7 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     s.notify_messages = w.get_notify_messages();
     s.message_sound = w.get_message_sound();
     s.close_to_tray = w.get_close_to_tray();
+    s.show_whats_new = w.get_show_whats_new();
     s.show_shop = w.get_show_shop();
     s.show_news = w.get_show_news();
     s.show_gifts = w.get_show_gifts();
@@ -829,16 +871,18 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         pop: RefCell::new(None),
         pop_msgs: Rc::new(VecModel::default()),
         choices: Rc::new(VecModel::default()),
+        changes: Rc::new(VecModel::default()),
         groups: Rc::new(VecModel::default()),
         chat: Rc::new(VecModel::default()),
         inst_games: Rc::new(VecModel::default()),
         inst_locales: Rc::new(VecModel::default()),
         inst_packages: Rc::new(VecModel::default()),
     });
-    w.set_regions(ModelRc::new(VecModel::from(bnr_core::catalog::REGIONS.iter().map(|r| ss(r.1)).collect::<Vec<_>>())));
+    w.set_regions(ModelRc::new(VecModel::from(bnet_core::catalog::REGIONS.iter().map(|r| ss(r.1)).collect::<Vec<_>>())));
     apply_interface(&app.borrow(), w);
     w.set_gs_families(ModelRc::from(m.families.clone()));
     w.set_avatar_choices(ModelRc::from(m.choices.clone()));
+    w.set_changes(ModelRc::from(m.changes.clone()));
     w.set_avatar_groups(ModelRc::from(m.groups.clone()));
     {
         let soc = w.global::<Social>();
@@ -902,6 +946,34 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             a.check(&n);
         }
     });
+    {
+        let (m, weak) = (m.clone(), w.as_weak());
+        w.on_show_changelog(move || {
+            if let Some(win) = weak.upgrade() {
+                show_changes(&win, &m, &crate::changelog::all(), "Changelog", false);
+            }
+        });
+    }
+    on!(on_check_app_update, |a, win| {
+        a.check_app_update();
+    });
+    on!(on_install_app_update, |a, win| {
+        a.install_app_update();
+    });
+    on!(on_about_opened, |a, win| {
+        a.want_contributors();
+    });
+    on!(on_open_release, |a, win| {
+        if let crate::controller::AppUpdate::Available(r) = &a.app_update {
+            let _ = std::process::Command::new("xdg-open").arg(&r.page).spawn();
+        }
+    });
+    on!(on_open_link, |_a, win, url| {
+        // Only the project's own pages: the address comes from the window.
+        if url.starts_with(crate::selfupdate::REPOSITORY) {
+            let _ = std::process::Command::new("xdg-open").arg(url.as_str()).spawn();
+        }
+    });
     on!(on_show_files, |a, win| {
         if let Some(g) = a.selected.as_ref().and_then(|n| a.cfg.games.get(n)) {
             let _ = std::process::Command::new("xdg-open").arg(&g.root).spawn();
@@ -939,7 +1011,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let Some(win) = weak.upgrade() else { return };
             if tab == 2 {
                 let mut a = app.borrow_mut();
-                a.gs_open = a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).map(|g| bnr_core::catalog::family_id(&g.product).to_string());
+                a.gs_open = a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).map(|g| bnet_core::catalog::family_id(&g.product).to_string());
             }
             app.borrow_mut().settings = Some(match tab {
                 1 => Tab::Downloads,
@@ -1060,14 +1132,14 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             win.set_add_product(ss("wow"));
             refresh_products(&win, &m);
             // Installing is the first choice; the first game of the list is looked up right away.
-            m.inst_games.set_vec(bnr_core::catalog::CATALOG.iter().map(|e| SharedString::from(e.name)).collect::<Vec<_>>());
+            m.inst_games.set_vec(bnet_core::catalog::CATALOG.iter().map(|e| SharedString::from(e.name)).collect::<Vec<_>>());
             win.set_inst_game_index(0);
             win.set_add_mode(0);
             win.set_inst_dir(ss(""));
             m.inst_locales.set_vec(vec![]);
             m.inst_packages.set_vec(vec![]);
             drop(a);
-            app.borrow_mut().fetch_install_info(bnr_core::catalog::CATALOG[0].product, &region);
+            app.borrow_mut().fetch_install_info(bnet_core::catalog::CATALOG[0].product, &region);
             win.set_inst_busy(true);
             win.set_add_open(true);
         });
@@ -1124,7 +1196,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     {
         let (app, weak) = (app.clone(), w.as_weak());
         w.on_inst_game_picked(move |i| {
-            let (Some(win), Some(e)) = (weak.upgrade(), bnr_core::catalog::CATALOG.get(i as usize)) else { return };
+            let (Some(win), Some(e)) = (weak.upgrade(), bnet_core::catalog::CATALOG.get(i as usize)) else { return };
             let region = region_code(win.get_add_region_index());
             app.borrow_mut().fetch_install_info(e.product, &region);
             win.set_inst_busy(true);
@@ -1143,7 +1215,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_inst_confirm(move || {
             let Some(win) = weak.upgrade() else { return };
-            let Some(e) = bnr_core::catalog::CATALOG.get(win.get_inst_game_index().max(0) as usize) else { return };
+            let Some(e) = bnet_core::catalog::CATALOG.get(win.get_inst_game_index().max(0) as usize) else { return };
             let locale = m.inst_locales.row_data(win.get_inst_locale_index().max(0) as usize).map(|s| s.to_string()).unwrap_or_default();
             let skip = m.inst_packages.iter().filter(|p| !p.checked).map(|p| p.id.to_string()).collect();
             let req = InstallRequest { product: e.product.to_string(), locale, root: win.get_inst_dir().to_string(), region: region_code(win.get_add_region_index()), prefix: win.get_add_prefix().to_string(), skip };
@@ -1476,6 +1548,12 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     }
 
     // Background results arrive as messages; refresh when any did, and while a download runs (speed/ETA).
+    // The first start after an update: what changed.
+    let previous = app.borrow_mut().whats_new.take();
+    if let Some(previous) = previous {
+        let sections = crate::changelog::since(crate::changelog::all(), &previous, crate::selfupdate::VERSION);
+        show_changes(w, &m, &sections, "What's new", true);
+    }
     let timer = slint::Timer::default();
     {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());

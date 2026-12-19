@@ -645,14 +645,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "bnr"
+name = "bnet-casc"
+version = "0.1.0"
+dependencies = [
+ "md-5",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "bnet-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bnr-casc",
- "bnr-ngdp",
- "bnr-proton",
- "bnr-tact",
+ "bnet-casc",
+ "bnet-ngdp",
+ "bnet-proton",
+ "bnet-tact",
  "bytes",
  "chrono",
  "clap",
@@ -669,27 +678,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "bnr-casc"
-version = "0.1.0"
-dependencies = [
- "md-5",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "bnr-gui"
+name = "bnet-client-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bnr",
- "bnr-proton",
+ "bnet-client",
+ "bnet-proton",
  "chrono",
+ "hex",
  "image",
  "ksni",
  "pelite",
  "reqwest",
  "serde_json",
+ "sha2",
  "slint",
  "slint-build",
  "tokio",
@@ -697,7 +699,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "bnr-login"
+name = "bnet-client-login"
 version = "0.1.0"
 dependencies = [
  "cairo-rs",
@@ -713,7 +715,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "bnr-ngdp"
+name = "bnet-ngdp"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -725,14 +727,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "bnr-proton"
+name = "bnet-proton"
 version = "0.1.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
-name = "bnr-tact"
+name = "bnet-tact"
 version = "0.1.0"
 dependencies = [
  "flate2",

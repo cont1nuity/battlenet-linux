@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="packaging/linux/bnr.svg" alt="" width="120" height="120">
+<img src="docs/logo.svg" alt="Battle.net logo" width="120" height="120">
 
-# Battlenet Linux
+# Battle.net Linux Client
 
 **An unofficial Battle.net launcher for Linux, written in Rust.**<br>
 Install, update and start Blizzard games through Proton, with friends, chat, shop and news in one window.
@@ -11,6 +11,7 @@ Install, update and start Blizzard games through Proton, with friends, chat, sho
 [![Release](https://img.shields.io/github/v/release/muleyo/battlenet-linux?color=148eff)](https://github.com/muleyo/battlenet-linux/releases/latest)
 [![AUR](https://img.shields.io/aur/version/battlenet-linux?color=1793d1&logo=archlinux&logoColor=white)](https://aur.archlinux.org/packages/battlenet-linux)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-informational)](#license)
+[![Website](https://img.shields.io/badge/website-muleyo.github.io-148eff)](https://muleyo.github.io/battlenet-linux/)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa)](https://github.com/sponsors/muleyo)
 
 <img src="docs/screenshots/main.png" alt="The launcher with the friends list" width="820">
@@ -40,7 +41,10 @@ launcher does.
   and a separate "Chats and Groups" window.
 - **Shop, gifts and news** inside the launcher, signed in with your account.
 - **Tray icon**, favorite games, per-game settings, download limits: the options the official launcher has.
-- **Command line** (`bnr`) for scripting: `install`, `update`, `status`, `launch`, `login` and more.
+- **Updates for the launcher itself.** Settings, About, Check for updates looks for a new GitHub release. An AppImage
+  can replace itself; other installs get a link to the release. After an update a What's new window shows the changes
+  (it can be switched off), and Settings, About has the whole changelog.
+- **Command line** (`bnet-client`) for scripting: `install`, `update`, `status`, `launch`, `login` and more.
 
 <table>
   <tr>
@@ -92,15 +96,15 @@ You need Rust 1.96 or newer, and:
 git clone git@github.com:muleyo/battlenet-linux.git
 cd battlenet-linux
 cargo build --release
-target/release/bnr-gui
+target/release/bnet-client-gui
 ```
 
-Without the MinGW compiler everything builds, but `bnr login` and starting games with the saved login are unavailable.
-Keep `bnr-gui`, `bnr-web` and `bnr-login` in the same directory: the launcher starts the other two.
+Without the MinGW compiler everything builds, but `bnet-client login` and starting games with the saved login are unavailable.
+Keep `bnet-client-gui`, `bnet-client-web` and `bnet-client-login` in the same directory: the launcher starts the other two.
 
 ## Getting started
 
-1. Start the launcher (`bnr-gui`, or "Battle.net" in your application menu).
+1. Start the launcher (`bnet-client-gui`, or "Battle.net" in your application menu).
 2. **Add a game**: pick an existing install folder, or install one from Blizzard's servers.
 3. **Log in** with the button in the top bar. Do it once; the launcher renews the game login itself.
 4. Press **Play**.
@@ -108,33 +112,33 @@ Keep `bnr-gui`, `bnr-web` and `bnr-login` in the same directory: the launcher st
 The same from a terminal:
 
 ```sh
-bnr runtimes                                   # Proton runtimes found on this machine
-bnr add wow --root ~/Games/wow --prefix ~/Games/prefix
-bnr login                                      # opens the login window once
-bnr update wow                                 # bring the install up to date
-bnr launch wow
-bnr games                                      # everything that can be installed
-bnr install d3 --region eu --locale enUS
+bnet-client runtimes                                   # Proton runtimes found on this machine
+bnet-client add wow --root ~/Games/wow --prefix ~/Games/prefix
+bnet-client login                                      # opens the login window once
+bnet-client update wow                                 # bring the install up to date
+bnet-client launch wow
+bnet-client games                                      # everything that can be installed
+bnet-client install d3 --region eu --locale enUS
 ```
 
-Settings live in `~/.config/bnr/config.toml`, state (login, logs) in `~/.local/state/bnr/`.
+Settings live in `~/.config/bnet-client/config.toml`, state (login, logs) in `~/.local/state/bnet-client/`.
 
 ## How it works
 
 | Crate | What it does |
 |---|---|
-| `bnr-ngdp` | Blizzard's patch service: versions, CDN list, build info. |
-| `bnr-tact` | TACT file formats: BLTE, encoding, install and download manifests, archive indexes. |
-| `bnr-casc` | The local game storage (`Data/data`): indexes, archives and the shared-memory file. |
-| `bnr` | The game manager: install and update, login, the Battle.net social connection, launching. |
-| `bnr-proton` | Finds Proton runtimes and builds the environment to start a game with. |
-| `bnr-gui` | The launcher, built with [Slint](https://slint.dev). |
-| `bnr-login`, `bnr-web` | WebKitGTK helpers: the login window and the page view for shop, gifts and news. |
+| `bnet-ngdp` | Blizzard's patch service: versions, CDN list, build info. |
+| `bnet-tact` | TACT file formats: BLTE, encoding, install and download manifests, archive indexes. |
+| `bnet-casc` | The local game storage (`Data/data`): indexes, archives and the shared-memory file. |
+| `bnet-client` | The game manager: install and update, login, the Battle.net social connection, launching. |
+| `bnet-proton` | Finds Proton runtimes and builds the environment to start a game with. |
+| `bnet-client-gui` | The launcher, built with [Slint](https://slint.dev). |
+| `bnet-client-login`, `bnet-client-web` | WebKitGTK helpers: the login window and the page view for shop, gifts and news. |
 
 ## Notes
 
 - **Wayland and X11.** The launcher runs as an X11 window (through Xwayland on a Wayland desktop) so the web pages can
-  live inside it and scroll smoothly. Resizing the window can flicker on some compositors. Setting `BNR_WAYLAND=1`
+  live inside it and scroll smoothly. Resizing the window can flicker on some compositors. Setting `BNET_CLIENT_WAYLAND=1`
   starts it as a native Wayland window instead; the pages are then streamed as pictures and feel slower.
 - **Groups** in the chat window are not implemented yet; whispers and friends are.
 - The first version has only been used with World of Warcraft in daily life. Other games install and launch through
@@ -157,6 +161,11 @@ cargo test --workspace
 ```
 
 Releasing is described in [docs/RELEASING.md](docs/RELEASING.md).
+
+## Contributors
+
+The people who have contributed are listed in the launcher (Settings, About) and on the
+[contributors page](https://github.com/muleyo/battlenet-linux/graphs/contributors).
 
 ## Sponsor
 

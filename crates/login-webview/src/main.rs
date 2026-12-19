@@ -87,31 +87,31 @@ const GRIP: f64 = 6.0;
 fn chrome(window: &std::rc::Rc<tao::window::Window>, vbox: &gtk::Box, title: &str) -> gtk::Label {
     let css = gtk::CssProvider::new();
     let _ = css.load_from_data(
-        b"window, #bnr-root { background: #0b0e14; }
-          #bnr-head { background: #0b0e14; padding: 4px 4px 6px 6px; }
-          #bnr-head label { color: #e6e9ef; font-weight: 700; }
-          #bnr-head #bnr-url { background: #151a24; color: #cfd6e4; font-weight: 400; border: 1px solid #232a38; border-radius: 4px; padding: 5px 8px; min-height: 0; }
-          #bnr-head button { background: transparent; border: none; border-radius: 0; box-shadow: none; padding: 0; min-width: 46px; min-height: 32px; color: #e6e9ef; }
-          #bnr-head button:hover { background: rgba(255,255,255,0.08); }
-          #bnr-head button#bnr-close:hover { background: #c42b1c; }",
+        b"window, #bnet-client-root { background: #0b0e14; }
+          #bnet-client-head { background: #0b0e14; padding: 4px 4px 6px 6px; }
+          #bnet-client-head label { color: #e6e9ef; font-weight: 700; }
+          #bnet-client-head #bnet-client-url { background: #151a24; color: #cfd6e4; font-weight: 400; border: 1px solid #232a38; border-radius: 4px; padding: 5px 8px; min-height: 0; }
+          #bnet-client-head button { background: transparent; border: none; border-radius: 0; box-shadow: none; padding: 0; min-width: 46px; min-height: 32px; color: #e6e9ef; }
+          #bnet-client-head button:hover { background: rgba(255,255,255,0.08); }
+          #bnet-client-head button#bnet-client-close:hover { background: #c42b1c; }",
     );
     if let Some(screen) = gtk::gdk::Screen::default() {
         gtk::StyleContext::add_provider_for_screen(&screen, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
-    vbox.set_widget_name("bnr-root");
+    vbox.set_widget_name("bnet-client-root");
     vbox.set_border_width(GRIP as u32);
 
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    header.set_widget_name("bnr-head");
+    header.set_widget_name("bnet-client-head");
     let name = gtk::Label::new(Some(title));
     // A label, not an entry: the address is only there to be read, it must not take focus or a click.
     let url = gtk::Label::new(None);
-    url.set_widget_name("bnr-url");
+    url.set_widget_name("bnet-client-url");
     url.set_xalign(0.0);
     url.set_ellipsize(gtk::pango::EllipsizeMode::End);
     url.set_hexpand(true);
     let lock = gtk::Image::from_icon_name(Some("channel-secure-symbolic"), gtk::IconSize::Menu);
-    lock.set_widget_name("bnr-lock");
+    lock.set_widget_name("bnet-client-lock");
     let button = |icon: &str, id: &str| {
         let b = gtk::Button::new();
         b.set_widget_name(id);
@@ -120,7 +120,7 @@ fn chrome(window: &std::rc::Rc<tao::window::Window>, vbox: &gtk::Box, title: &st
         b.set_image(Some(&gtk::Image::from_icon_name(Some(icon), gtk::IconSize::Menu)));
         b
     };
-    let (min, max, close) = (button("window-minimize-symbolic", "bnr-min"), button("window-maximize-symbolic", "bnr-max"), button("window-close-symbolic", "bnr-close"));
+    let (min, max, close) = (button("window-minimize-symbolic", "bnet-client-min"), button("window-maximize-symbolic", "bnet-client-max"), button("window-close-symbolic", "bnet-client-close"));
     let w = window.clone();
     min.connect_clicked(move |_| w.set_minimized(true));
     let w = window.clone();
@@ -211,10 +211,10 @@ fn main() {
         !a.starts_with("--")
     });
     let Some(url) = url.cloned() else {
-        eprintln!("usage: bnr-login [--silent] [--browse [--title <text>]] <url>");
+        eprintln!("usage: bnet-client-login [--silent] [--browse [--title <text>]] <url>");
         std::process::exit(2);
     };
-    if let Some(p) = std::env::var_os("BNR_LOGIN_LOG").map(std::path::PathBuf::from) {
+    if let Some(p) = std::env::var_os("BNET_CLIENT_LOGIN_LOG").map(std::path::PathBuf::from) {
         let _ = std::fs::write(&p, "");
         let _ = LOG.set(p);
     }
@@ -243,7 +243,7 @@ fn main() {
     let (r1, r2, r3) = (report.clone(), report.clone(), report);
     // With a profile directory the browser session persists, so later security checks can pass on their own;
     // without one nothing from the login stays on disk.
-    let profile = std::env::var_os("BNR_LOGIN_DATA").map(std::path::PathBuf::from);
+    let profile = std::env::var_os("BNET_CLIENT_LOGIN_DATA").map(std::path::PathBuf::from);
     let mut context = wry::WebContext::new(profile.clone());
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(&url)

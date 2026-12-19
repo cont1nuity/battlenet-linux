@@ -1,7 +1,7 @@
 //! Synthetic BLTE tests (no fixtures).
 
-use bnr_tact::blte::{decode, encode_single_chunk_raw, header_len};
-use bnr_tact::Error;
+use bnet_tact::blte::{decode, encode_single_chunk_raw, header_len};
+use bnet_tact::Error;
 use md5::Digest;
 
 fn zlib(data: &[u8]) -> Vec<u8> {

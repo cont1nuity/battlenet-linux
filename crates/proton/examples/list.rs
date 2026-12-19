@@ -1,4 +1,4 @@
-use bnr_proton::discover_runtimes;
+use bnet_proton::discover_runtimes;
 
 fn main() {
     for runtime in discover_runtimes() {

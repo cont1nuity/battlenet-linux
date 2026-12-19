@@ -32,7 +32,7 @@ pub fn default_roots() -> Vec<PathBuf> {
     if let Some(home) = &home {
         roots.push(home.join(".local/share/Steam/steamapps/common"));
     }
-    if let Some(dirs) = env::var_os("BNR_PROTON_DIRS") {
+    if let Some(dirs) = env::var_os("BNET_CLIENT_PROTON_DIRS") {
         roots.extend(env::split_paths(&dirs).filter(|p| !p.as_os_str().is_empty()));
     }
     roots

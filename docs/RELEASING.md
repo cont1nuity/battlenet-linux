@@ -12,6 +12,9 @@ x86_64 AppImage and `SHA256SUMS`, and can update the AUR package.
 2. *Settings → Sponsors* is on your profile, not the repository: enable GitHub Sponsors at
    <https://github.com/sponsors/muleyo>. `.github/FUNDING.yml` then shows the Sponsor button.
 3. *Settings → Actions → General → Workflow permissions*: "Read and write permissions" (the release job uploads files).
+4. *Settings → Pages → Build and deployment → Source*: "GitHub Actions". The [pages workflow](../.github/workflows/pages.yml)
+   then publishes `site/` (with the screenshots and the logo) to <https://muleyo.github.io/battlenet-linux/> whenever those
+   files change on `main`. Put the address in the repository's "Website" field too.
 
 ### AUR
 

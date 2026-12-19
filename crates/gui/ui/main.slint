@@ -1,5 +1,5 @@
 import { CheckBox, SpinBox, ComboBox, LineEdit, TextEdit, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
-import { P, Fonts, Motion, Menu, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
+import { P, Fonts, Motion, Menu, Link, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
 import { FriendsPanel, Social, FriendRow, ChatMsg, MenuLayer } from "social.slint";
 import { ChatsWindow } from "chats.slint";
 export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion, Menu }
@@ -8,6 +8,12 @@ export struct PackageRow {
     id: string,
     title: string,
     checked: bool,
+}
+
+/// A line of the changelog: 0 a version, 1 a change, 2 a remark.
+export struct ChangeLine {
+    kind: int,
+    text: string,
 }
 
 export struct AvatarChoice {
@@ -171,7 +177,7 @@ component ShopPage inherits Rectangle {
         VerticalLayout {
             alignment: center; spacing: 16px; padding: 40px;
             Text { text: "Battle.net Shop"; color: white; font-size: 36px * Fonts.scale; horizontal-alignment: center; }
-            Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px * Fonts.scale; horizontal-alignment: center; }
+            Text { text: "The web page helper (bnet-client-web) was not found next to the launcher."; color: P.weak; font-size: 14px * Fonts.scale; horizontal-alignment: center; }
             HorizontalLayout { alignment: center; Btn { text: "Open the Shop in a window"; primary: true; font-size: 16px * Fonts.scale; width: 260px * Fonts.scale; height: 46px; clicked => { News.open-shop(); } } }
         }
     }
@@ -181,7 +187,7 @@ component GiftsPage inherits Rectangle {
     horizontal-stretch: 1;
     callback close();
     if Web.available: WebPane { back-label: "Back"; close => { root.close(); } }
-    if !Web.available: Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+    if !Web.available: Text { text: "The web page helper (bnet-client-web) was not found next to the launcher."; color: P.weak; font-size: 14px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
 }
 
 component NewsPage inherits Rectangle {
@@ -191,7 +197,7 @@ component NewsPage inherits Rectangle {
         VerticalLayout {
             alignment: center; spacing: 16px; padding: 40px;
             Text { text: "Blizzard News"; color: white; font-size: 36px * Fonts.scale; horizontal-alignment: center; }
-            Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px * Fonts.scale; horizontal-alignment: center; }
+            Text { text: "The web page helper (bnet-client-web) was not found next to the launcher."; color: P.weak; font-size: 14px * Fonts.scale; horizontal-alignment: center; }
             HorizontalLayout { alignment: center; Btn { text: "Open the news in your browser"; primary: true; font-size: 16px * Fonts.scale; width: 280px * Fonts.scale; height: 46px; clicked => { News.open-news(); } } }
         }
     }
@@ -340,6 +346,25 @@ export component MainWindow inherits Window {
     callback start-login();
     callback logout();
     in property <string> about-version;
+    in property <string> repo-url;
+    // the launcher's own updates: what to tell, whether to wait, and what can be done about it
+    in property <string> update-status;
+    in property <bool> update-busy;
+    in property <bool> update-available;
+    in property <bool> update-can-install;
+    in property <string> contributors;
+    in-out property <bool> show-whats-new: true;
+    in-out property <bool> changes-open;
+    in property <string> changes-heading;
+    // the window offers to switch itself off
+    in property <bool> changes-setting;
+    in property <[ChangeLine]> changes;
+    callback show-changelog();
+    callback check-app-update();
+    callback install-app-update();
+    callback open-release();
+    callback open-link(string);
+    callback about-opened();
 
     // ---- add-game dialog
     in-out property <bool> add-open;
@@ -375,11 +400,13 @@ export component MainWindow inherits Window {
     property <bool> settings-live;
     property <bool> add-live;
     property <bool> login-live;
+    property <bool> changes-live;
     changed avatar-open => { if root.avatar-open { root.avatar-live = true; } }
     changed settings-open => { if root.settings-open { root.settings-live = true; } }
     changed add-open => { if root.add-open { root.add-live = true; } }
     changed login-open => { if root.login-open { root.login-live = true; } }
-    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live;
+    changed changes-open => { if root.changes-open { root.changes-live = true; } }
+    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live || root.changes-live;
     in property <bool> login-window-mode;
     in property <string> login-url;
     in-out property <string> login-paste;
@@ -405,7 +432,7 @@ export component MainWindow inherits Window {
                 padding-left: 14px;
                 spacing: 10px;
                 if root.has-app-icon: Image { source: root.app-icon; width: 26px; height: 26px; y: (parent.height - self.height) / 2; }
-                Text { text: root.has-app-icon ? "BATTLE.NET" : "BNR"; color: root.has-app-icon ? P.text : P.accent; font-size: (root.has-app-icon ? 15px : 20px) * Fonts.scale; font-weight: 700; vertical-alignment: center; }
+                Text { text: root.has-app-icon ? "BATTLE.NET" : "BNET"; color: root.has-app-icon ? P.text : P.accent; font-size: (root.has-app-icon ? 15px : 20px) * Fonts.scale; font-weight: 700; vertical-alignment: center; }
                 Rectangle { width: 16px; }
                 NavTab { text: "Games"; active: root.nav-page == 0; clicked => { root.nav-page = 0; } }
                 if root.show-shop: NavTab { text: "Shop"; active: root.nav-page == 1; clicked => { if root.nav-page == 1 { News.shop-home(); } root.nav-page = 1; } }
@@ -588,7 +615,7 @@ export component MainWindow inherits Window {
                     background: i == root.settings-tab ? P.row-selected : tab-ta.has-hover ? P.row-hover : transparent;
                     animate background { duration: Motion.quick; }
                     Text { text: t; color: i == root.settings-tab ? white : P.weak; font-size: 14px * Fonts.scale; font-weight: 600; x: 14px; vertical-alignment: center; }
-                    tab-ta := TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.settings-tab = i; } }
+                    tab-ta := TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.settings-tab = i; if i == 4 { root.about-opened(); } } }
                 }
             }
             Rectangle { width: 1px; background: P.line; }
@@ -687,11 +714,68 @@ export component MainWindow inherits Window {
                 }
                 if root.settings-tab == 4: VerticalLayout {
                     spacing: 10px;
-                    Text { text: "bnr"; color: P.accent; font-size: 24px * Fonts.scale; font-weight: 700; }
+                    Rectangle { height: 56px; Image { x: 0px; width: 56px; height: 56px; source: @image-url("../../../docs/logo.svg"); image-fit: contain; } }
                     Text { text: "Version " + root.about-version; color: P.text; font-size: 14px * Fonts.scale; }
                     Text { text: "An unofficial Battle.net game launcher for Linux. Downloads come straight from Blizzard's CDN; games run through Proton."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
-                    AboutSlint { }
+                    HorizontalLayout {
+                        spacing: 6px; alignment: start;
+                        Text { text: "Source code:"; color: P.weak; font-size: 13px * Fonts.scale; vertical-alignment: center; }
+                        Link { text: root.repo-url; clicked => { root.open-link(root.repo-url); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px; alignment: start;
+                        Text { text: "Found a bug?"; color: P.weak; font-size: 13px * Fonts.scale; vertical-alignment: center; }
+                        Link { text: "Open an issue"; clicked => { root.open-link(root.repo-url + "/issues"); } }
+                    }
+                    Text { text: "Updates"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 10px; alignment: start;
+                        Btn { text: "Check for updates"; width: 170px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; enabled: !root.update-busy; clicked => { root.check-app-update(); } }
+                        Btn { text: "Changelog"; width: 110px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.show-changelog(); } }
+                        if root.update-can-install: Btn { text: "Update now"; primary: true; width: 120px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.install-app-update(); } }
+                        if root.update-available: Btn { text: "View release"; width: 120px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.open-release(); } }
+                    }
+                    if root.update-status != "": Text { text: root.update-status; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+                    CheckBox { text: "Show what's new after an update"; checked <=> root.show-whats-new; toggled => { root.settings-changed(); } }
+                    Text { text: "Contributors"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                    Text { text: root.contributors; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+                    Rectangle {
+                        height: 96px;
+                        AboutSlint { x: 0px; width: 230px; height: parent.height; }
+                    }
                 }
+            }
+        }
+    }
+
+    // ===== what's new, and the whole changelog =====
+    if root.changes-live: Dialog {
+        open: root.changes-open; faded-out => { root.changes-live = false; }
+        heading: root.changes-heading; dialog-width: 640px; dialog-height: 520px;
+        closed => { root.changes-open = false; }
+        VerticalLayout {
+            padding: 20px; spacing: 12px;
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 6px; alignment: start;
+                    for l in root.changes: HorizontalLayout {
+                        spacing: 8px; padding-top: l.kind == 0 ? 10px : 0px; padding-left: l.kind == 1 ? 6px : 0px;
+                        if l.kind == 1: Text { text: "•"; color: P.weak; font-size: 14px * Fonts.scale; width: 10px; vertical-alignment: top; }
+                        Text {
+                            horizontal-stretch: 1; text: l.text; wrap: word-wrap;
+                            color: l.kind == 0 ? P.accent : l.kind == 1 ? P.text : P.weak;
+                            font-size: (l.kind == 0 ? 17px : l.kind == 1 ? 14px : 13px) * Fonts.scale;
+                            font-weight: l.kind == 0 ? 700 : 400;
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                if root.changes-setting: CheckBox { text: "Show this window after an update"; checked <=> root.show-whats-new; toggled => { root.settings-changed(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Btn { text: "Close"; primary: true; width: 100px * Fonts.scale; height: 32px; clicked => { root.changes-open = false; } }
             }
         }
     }

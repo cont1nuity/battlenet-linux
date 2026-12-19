@@ -1,18 +1,21 @@
-//! Shows the friends panel with made-up data and no network: `cargo run -p bnr-gui --example social_preview`.
-use bnr_core::config::{Config, Game, Launcher};
-use bnr_core::social::{Chat, Event, Friend, Invite, Status};
+//! Shows the friends panel with made-up data and no network: `cargo run -p bnet-client-gui --example social_preview`.
+use bnet_core::config::{Config, Game, Launcher};
+use bnet_core::social::{Chat, Event, Friend, Invite, Status};
 
 fn main() -> Result<(), slint::PlatformError> {
     // The game and Battle.net icons come out of the real files, so the preview uses the installed game when there is one.
-    let real = Config::load(&bnr_core::config::config_path()).ok().and_then(|c| c.games.get("wow").cloned());
-    let dir = std::env::temp_dir().join(format!("bnr-preview-{}", std::process::id()));
+    // (a config from before the rename is found too: the preview does not move anyone's folders)
+    let path = bnet_core::config::config_path();
+    let old = path.with_file_name("config.toml").parent().and_then(|d| d.parent()).map(|b| b.join("bnr/config.toml"));
+    let real = [Some(path), old].into_iter().flatten().find_map(|p| Config::load(&p).ok().filter(|c| c.games.contains_key("wow"))).and_then(|c| c.games.get("wow").cloned());
+    let dir = std::env::temp_dir().join(format!("bnet-client-preview-{}", std::process::id()));
     let (cfg, state) = (dir.join("config"), dir.join("state"));
-    std::fs::create_dir_all(cfg.join("bnr")).unwrap();
-    std::fs::create_dir_all(state.join("bnr")).unwrap();
+    std::fs::create_dir_all(cfg.join("bnet-client")).unwrap();
+    std::fs::create_dir_all(state.join("bnet-client")).unwrap();
     // A saved chat login makes the panel show the list instead of the login prompt.
-    std::fs::write(state.join("bnr/chat-eu.token"), "EU-0123456789abcdef0123456789abcdef-1").unwrap();
+    std::fs::write(state.join("bnet-client/chat-eu.token"), "EU-0123456789abcdef0123456789abcdef-1").unwrap();
     // A saved game login with a license, so the license list is filled and nothing is looked up.
-    std::fs::write(state.join("bnr/login-wow.json"), r#"{"saved_at":0,"account_id":"1","region":"EU","licenses":[{"id":1,"name":"World of Warcraft"}],"key":"WoW"}"#).unwrap();
+    std::fs::write(state.join("bnet-client/login-wow.json"), r#"{"saved_at":0,"account_id":"1","region":"EU","licenses":[{"id":1,"name":"World of Warcraft"}],"key":"WoW"}"#).unwrap();
     // SAFETY: nothing else is running yet.
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", &cfg);
@@ -23,7 +26,11 @@ fn main() -> Result<(), slint::PlatformError> {
         "wow".into(),
         Game { product: "wow".into(), root: real.as_ref().map_or_else(|| dir.clone(), |g| g.root.clone()), region: "eu".into(), prefix: real.and_then(|g| g.prefix), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None },
     );
-    c.save(&cfg.join("bnr/config.toml")).unwrap();
+    // `BNET_CLIENT_PREVIEW_SINCE=0.0.1` pretends the launcher was just updated from that version.
+    if let Ok(v) = std::env::var("BNET_CLIENT_PREVIEW_SINCE") {
+        c.settings.last_seen_version = v;
+    }
+    c.save(&cfg.join("bnet-client/config.toml")).unwrap();
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
     let f = |id, tag: &str| Friend { id, battletag: tag.into(), name: None, note: None, favorite: id % 2 == 0, real_id: false };
@@ -51,5 +58,5 @@ fn main() -> Result<(), slint::PlatformError> {
     for i in 0..40u64 {
         events.push(Event::Whisper(m(12, if i % 3 == 0 { 1 } else { 12 }, &format!("message number {i} in a long conversation"), now - (60 - i) * 1_000_000, i + 1)));
     }
-    bnr_gui::run_preview(events)
+    bnet_client_gui::run_preview(events)
 }

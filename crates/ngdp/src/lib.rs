@@ -17,7 +17,7 @@ pub(crate) fn build_client() -> reqwest::Client {
     reqwest::Client::builder()
         .read_timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
-        .user_agent(format!("bnr/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("bnet-client/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("static client configuration is valid")
 }

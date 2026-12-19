@@ -363,7 +363,7 @@ struct Conn<W> {
 
 fn trace(line: std::fmt::Arguments) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("BNR_SOCIAL_TRACE").is_some()) {
+    if *ON.get_or_init(|| std::env::var_os("BNET_CLIENT_SOCIAL_TRACE").is_some()) {
         eprintln!("social: {line}");
     }
 }

@@ -1,4 +1,4 @@
-//! bnr-casc: read, append, and rewrite the local CASC storage under a
+//! bnet-casc: read, append, and rewrite the local CASC storage under a
 //! Blizzard game's `Data/data` directory (journal `.idx` + `data.NNN` archives
 //! + `shmem`). No game shared-memory locking is performed (see report).
 //!

@@ -9,7 +9,7 @@ fn cache_file(exe: &Path) -> Option<PathBuf> {
     let key = format!("{}|{}|{}", exe.display(), meta.len(), mtime);
     let h = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("bnr").join("icons").join(format!("{h:016x}.png")))
+    Some(base.join("bnet-client").join("icons").join(format!("{h:016x}.png")))
 }
 
 /// The main icon of a Windows executable; the decoded result is cached as a PNG.
@@ -90,11 +90,11 @@ fn ico_bytes(data: &[u8]) -> Option<Vec<u8>> {
 /// The picture (SVG) of a game that is not installed, from the cache or else from Blizzard's site.
 pub(crate) async fn game_svg(client: &reqwest::Client, product: &str) -> Option<Vec<u8>> {
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    let file = base.join("bnr").join("gameicons").join(format!("{product}.svg"));
+    let file = base.join("bnet-client").join("gameicons").join(format!("{product}.svg"));
     if let Ok(bytes) = std::fs::read(&file) {
         return Some(bytes);
     }
-    let bytes = client.get(bnr_core::catalog::icon_url(product)?).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    let bytes = client.get(bnet_core::catalog::icon_url(product)?).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
     // Only vector pictures: anything else is not what was asked for.
     if !bytes.starts_with(b"<") || bytes.len() > 2_000_000 {
         return None;
@@ -129,14 +129,14 @@ mod tests {
         assert_eq!(RawIcon { w: 8, h: 8, rgba: vec![9; 256] }.fit(16).w, 8, "small icons are left alone");
     }
 
-    // Needs real Windows executables, so it only runs when BNR_TEST_EXES lists some (colon separated).
+    // Needs real Windows executables, so it only runs when BNET_CLIENT_TEST_EXES lists some (colon separated).
     #[test]
     fn extracts_and_caches_icons_from_real_exes() {
-        let Some(list) = std::env::var_os("BNR_TEST_EXES") else {
-            eprintln!("skipping: BNR_TEST_EXES not set");
+        let Some(list) = std::env::var_os("BNET_CLIENT_TEST_EXES") else {
+            eprintln!("skipping: BNET_CLIENT_TEST_EXES not set");
             return;
         };
-        let cache = std::env::temp_dir().join(format!("bnr-icon-test-{}", std::process::id()));
+        let cache = std::env::temp_dir().join(format!("bnet-client-icon-test-{}", std::process::id()));
         // SAFETY: this is the only test touching the environment.
         unsafe { std::env::set_var("XDG_CACHE_HOME", &cache) };
         for exe in std::env::split_paths(&list) {

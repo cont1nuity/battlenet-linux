@@ -8,4 +8,4 @@ for hook in "$APPDIR"/apprun-hooks/*.sh; do
 done
 # WebKit's https support is a GIO module that has to come from the image, not the host.
 export GIO_EXTRA_MODULES="$APPDIR/usr/lib/gio/modules"
-exec "$APPDIR/usr/libexec/bnr/@NAME@" "$@"
+exec "$APPDIR/usr/libexec/bnet-client/@NAME@" "$@"

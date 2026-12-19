@@ -104,6 +104,12 @@ pub struct Settings {
     /// Fades and slides between states.
     #[serde(default = "yes")]
     pub animations: bool,
+    /// A window with the changes shows up the first time after an update.
+    #[serde(default = "yes")]
+    pub show_whats_new: bool,
+    /// The version that ran last, to notice an update.
+    #[serde(default)]
+    pub last_seen_version: String,
     /// Text size in percent: the whole interface, and the chat messages on top of that.
     #[serde(default = "hundred")]
     pub interface_text_percent: u32,
@@ -145,6 +151,8 @@ impl Default for Settings {
             show_gifts: true,
             show_friends: true,
             animations: true,
+            show_whats_new: true,
+            last_seen_version: String::new(),
             interface_text_percent: 100,
             chat_text_percent: 100,
         }
@@ -187,7 +195,7 @@ pub struct Game {
     pub runtime: Option<String>,
     #[serde(default)]
     pub launcher: Launcher,
-    /// Launch with `-launcherlogin -uid <product>` so the game logs in with the token saved by `bnr login`.
+    /// Launch with `-launcherlogin -uid <product>` so the game logs in with the token saved by `bnet-client login`.
     #[serde(default)]
     pub launcher_login: bool,
     /// Registry key under `Launch Options` that holds the login (default derived from the product, e.g. WoW).
@@ -229,7 +237,24 @@ pub fn config_path() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("bnr").join("config.toml")
+    base.join("bnet-client").join("config.toml")
+}
+
+/// The program was called `bnr` before; moves its folders to the new name so settings, logins and caches carry over.
+pub fn migrate_legacy_dirs() {
+    for (var, rel) in [("XDG_CONFIG_HOME", ".config"), ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache")] {
+        let base = std::env::var_os(var).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rel)));
+        if let Some(base) = base {
+            migrate_dir(&base);
+        }
+    }
+}
+
+fn migrate_dir(base: &Path) {
+    let (old, new) = (base.join("bnr"), base.join("bnet-client"));
+    if old.is_dir() && !new.exists() {
+        let _ = std::fs::rename(old, new);
+    }
 }
 
 impl Config {
@@ -299,18 +324,33 @@ impl Config {
                 .games
                 .get_key_value(n)
                 .map(|(k, v)| (k.as_str(), v))
-                .with_context(|| format!("no game named '{n}' (see `bnr list`)")),
+                .with_context(|| format!("no game named '{n}' (see `bnet-client list`)")),
             None if self.games.len() == 1 => {
                 let (k, v) = self.games.iter().next().unwrap();
                 Ok((k.as_str(), v))
             }
-            None => anyhow::bail!("several games configured, name one (see `bnr list`)"),
+            None => anyhow::bail!("several games configured, name one (see `bnet-client list`)"),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_folder_moves_to_the_new_name_once() {
+        let base = std::env::temp_dir().join(format!("bnet-client-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("bnr")).unwrap();
+        std::fs::write(base.join("bnr/config.toml"), "x").unwrap();
+        migrate_dir(&base);
+        assert_eq!(std::fs::read_to_string(base.join("bnet-client/config.toml")).unwrap(), "x");
+        assert!(!base.join("bnr").exists());
+        // a folder that already exists is not touched
+        std::fs::create_dir_all(base.join("bnr")).unwrap();
+        migrate_dir(&base);
+        assert!(base.join("bnr").exists() && base.join("bnet-client/config.toml").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use super::*;
 
     #[test]

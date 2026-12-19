@@ -1,5 +1,5 @@
 //! What the friends panel shows: the social connection's events folded into state the window can render.
-use bnr_core::social::{Chat, Command, Event, Friend, Invite, Status};
+use bnet_core::social::{Chat, Command, Event, Friend, Invite, Status};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) enum Link {

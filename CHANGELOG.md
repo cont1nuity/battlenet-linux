@@ -10,5 +10,7 @@ First public release.
 - Launcher with friends list, favorites, chat, notifications, a Chats and Groups window and an account menu.
 - Shop, gift inventory and news inside the launcher.
 - Tray icon, favorite games, per-game settings.
-- `bnr` command line tool.
+- Check for updates in Settings, About: finds a newer GitHub release; an AppImage can update itself.
+- A window with what changed after an update (can be switched off), and a Changelog button in Settings, About.
+- `bnet-client` command line tool.
 - Packages: tarball, x86_64 AppImage, AUR (`battlenet-linux`).

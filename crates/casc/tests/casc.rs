@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use bnr_casc::{bucket_of, IdxFile, Shmem, Storage, EKey};
+use bnet_casc::{bucket_of, IdxFile, Shmem, Storage, EKey};
 
 use md5::Digest as _;
 
@@ -13,7 +13,7 @@ use md5::Digest as _;
 // ---------------------------------------------------------------------------
 
 fn fixture_data_dir() -> Option<PathBuf> {
-    let p = std::env::var("BNR_CASC_FIXTURE").unwrap_or_else(|_| "/tmp/casc-fixture".into());
+    let p = std::env::var("BNET_CLIENT_CASC_FIXTURE").unwrap_or_else(|_| "/tmp/casc-fixture".into());
     let p = PathBuf::from(p).join("Data").join("data");
     if p.join("shmem").is_file() {
         Some(p)

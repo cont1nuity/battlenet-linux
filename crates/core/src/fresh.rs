@@ -4,11 +4,11 @@ use crate::config::Game;
 use crate::install::Install;
 use crate::update::{self, Event, Options, Reporter, fetch_manifest};
 use anyhow::{Context, Result, bail};
-use bnr_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
-use bnr_ngdp::cdn::CdnClient;
-use bnr_ngdp::patch::{CdnEntry, PatchClient, VersionEntry};
-use bnr_tact::config::{BuildConfig, CdnConfig};
-use bnr_tact::download::DownloadManifest;
+use bnet_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
+use bnet_ngdp::cdn::CdnClient;
+use bnet_ngdp::patch::{CdnEntry, PatchClient, VersionEntry};
+use bnet_tact::config::{BuildConfig, CdnConfig};
+use bnet_tact::download::DownloadManifest;
 use std::path::Path;
 
 /// One product's current build as the patch server and CDN describe it.
@@ -164,7 +164,7 @@ pub async fn offer(remote: &Remote, region: &str, locale: &str, skip_packages: &
     let skip: Vec<String> = info.packages.iter().filter(|p| skip_packages.contains(&p.id)).flat_map(|p| p.tags.clone()).collect();
     if info.containerless {
         let key = remote.bc.install.1.context("build config has no install ekey")?;
-        let man = bnr_tact::install::InstallManifest::parse(&fetch_manifest(&remote.cdn, &key).await?)?;
+        let man = bnet_tact::install::InstallManifest::parse(&fetch_manifest(&remote.cdn, &key).await?)?;
         let mtags: Vec<(String, u16)> = man.tags.iter().map(|t| (t.name.clone(), t.kind)).collect();
         let tags = choose_tags(&mtags, &info.tags, &skip, region, locale)?;
         let wanted = crate::select::Wanted::new(&mtags, &tags);
@@ -203,7 +203,7 @@ fn render_row(game: &Game, remote: &Remote, tags: &[String], complete: bool) -> 
         active: true,
         build_key: if complete { remote.version.build_config.clone() } else { String::new() },
         cdn_key: if complete { remote.version.cdn_config.clone() } else { String::new() },
-        install_key: Some(bnr_tact::hex_key(&remote.bc.install.0)),
+        install_key: Some(bnet_tact::hex_key(&remote.bc.install.0)),
         cdn_path: remote.cdn_entry.path.clone(),
         cdn_hosts: remote.cdn_entry.hosts.clone(),
         cdn_servers: remote.cdn_entry.servers.clone(),
@@ -266,7 +266,7 @@ pub async fn install(game: &Game, locale: &str, skip_packages: &[String], opts: 
     } else {
         let data = game.root.join("Data").join("data");
         if !data.join("shmem").exists() {
-            bnr_casc::Storage::create(&data, &storage_key_path(&game.root))?;
+            bnet_casc::Storage::create(&data, &storage_key_path(&game.root))?;
         }
         let inst = Install::open(&game.root)?;
         let forced = Options { force: true, ..opts.clone_shallow() };

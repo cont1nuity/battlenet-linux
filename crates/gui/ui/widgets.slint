@@ -76,6 +76,15 @@ export global FocusCtl {
 }
 
 // Button; `primary` is the blue Play style, `flat` has no fill until hovered.
+/// A web address in the accent color.
+export component Link inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    width: t.preferred-width; height: t.preferred-height + 4px;
+    t := Text { text: root.text; color: ta.has-hover ? P.accent-hover : P.accent; font-size: 13px * Fonts.scale; vertical-alignment: center; }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+}
+
 export component Btn inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;

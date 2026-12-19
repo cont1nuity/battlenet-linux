@@ -4,6 +4,6 @@ HERE="$(dirname "$(readlink -f "$0")")"
 export APPDIR="${APPDIR:-$HERE}"
 if [ "${1:-}" = "cli" ]; then
     shift
-    exec "$HERE/usr/bin/bnr" "$@"
+    exec "$HERE/usr/bin/bnet-client" "$@"
 fi
-exec "$HERE/usr/bin/bnr-gui" "$@"
+exec "$HERE/usr/bin/bnet-client-gui" "$@"

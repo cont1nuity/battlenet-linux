@@ -1,5 +1,5 @@
 //! The launcher's web view: a helper process draws the page off screen and streams pictures, and this module
-//! talks to it (see `bnr-web`). Mouse and keyboard go back as one-line commands.
+//! talks to it (see `bnet-client-web`). Mouse and keyboard go back as one-line commands.
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -83,11 +83,11 @@ impl WebProc {
         let mut cmd = Command::new(helper);
         if embed {
             // The page window goes into the launcher's X11 window, so it must be one too.
-            cmd.env("BNR_WEB_EMBED", "1").env("GDK_BACKEND", "x11");
+            cmd.env("BNET_CLIENT_WEB_EMBED", "1").env("GDK_BACKEND", "x11");
         }
-        cmd.arg(url).env("BNR_LOGIN_DATA", profile).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.arg(url).env("BNET_CLIENT_LOGIN_DATA", profile).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         if let Some(t) = ticket {
-            cmd.env("BNR_WEB_ST", t);
+            cmd.env("BNET_CLIENT_WEB_ST", t);
         }
         let mut child = cmd.spawn()?;
         let (mut stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));

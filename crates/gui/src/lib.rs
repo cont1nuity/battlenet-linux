@@ -1,4 +1,5 @@
 mod avatars;
+mod changelog;
 mod chat;
 mod controller;
 mod desktop;
@@ -6,6 +7,7 @@ mod embed;
 mod gifts;
 mod help;
 mod icons;
+mod selfupdate;
 mod tray;
 mod ui;
 mod web;
@@ -22,7 +24,7 @@ pub(crate) fn x11_embed() -> bool {
 
 /// Makes the toolkit open an X11 window even on a Wayland desktop; returns what to put back once it has.
 fn prefer_x11() -> Option<Option<std::ffi::OsString>> {
-    if std::env::var_os("DISPLAY").is_none() || std::env::var_os("BNR_WAYLAND").is_some() {
+    if std::env::var_os("DISPLAY").is_none() || std::env::var_os("BNET_CLIENT_WAYLAND").is_some() {
         return None;
     }
     let saved = std::env::var_os("WAYLAND_DISPLAY");
@@ -32,8 +34,9 @@ fn prefer_x11() -> Option<Option<std::ffi::OsString>> {
 }
 
 pub fn run() -> Result<(), slint::PlatformError> {
+    bnet_core::config::migrate_legacy_dirs();
     log_panics();
-    let _ = slint::set_xdg_app_id("bnr");
+    let _ = slint::set_xdg_app_id("bnet-client");
     let wayland = prefer_x11();
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), true)));
@@ -55,7 +58,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
 }
 
 /// Opens the window with chat events already applied and no network, for previews and screenshots.
-pub fn run_preview(events: Vec<bnr_core::social::Event>) -> Result<(), slint::PlatformError> {
+pub fn run_preview(events: Vec<bnet_core::social::Event>) -> Result<(), slint::PlatformError> {
     let embed = prefer_x11().is_some();
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), false)));
@@ -67,9 +70,9 @@ pub fn run_preview(events: Vec<bnr_core::social::Event>) -> Result<(), slint::Pl
     }
     let _timer = ui::wire(&win, &app);
     win.global::<Social>().set_open(true);
-    // For screenshots: `BNR_PREVIEW_POPOUT=1` opens the Chats and Groups window, `BNR_PREVIEW_TABS=<page>` visits that tab (1 shop, 2 news) and comes back.
+    // For screenshots: `BNET_CLIENT_PREVIEW_POPOUT=1` opens the Chats and Groups window, `BNET_CLIENT_PREVIEW_TABS=<page>` visits that tab (1 shop, 2 news) and comes back.
     let weak = win.as_weak();
-    if std::env::var_os("BNR_PREVIEW_POPOUT").is_some() {
+    if std::env::var_os("BNET_CLIENT_PREVIEW_POPOUT").is_some() {
         slint::Timer::single_shot(std::time::Duration::from_secs(2), move || {
             if let Some(w) = weak.upgrade() {
                 w.global::<Social>().invoke_toggle_chats();
@@ -77,7 +80,7 @@ pub fn run_preview(events: Vec<bnr_core::social::Event>) -> Result<(), slint::Pl
         });
     }
     let weak = win.as_weak();
-    if let Some(page) = std::env::var("BNR_PREVIEW_TABS").ok().and_then(|v| v.parse::<i32>().ok()) {
+    if let Some(page) = std::env::var("BNET_CLIENT_PREVIEW_TABS").ok().and_then(|v| v.parse::<i32>().ok()) {
         slint::Timer::single_shot(std::time::Duration::from_secs(2), {
             let weak = weak.clone();
             move || weak.upgrade().iter().for_each(|w| w.set_nav_page(page))

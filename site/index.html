@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Battle.net Linux Client</title>
+<meta name="description" content="An unofficial Battle.net launcher for Linux, written in Rust. Install, update and start Blizzard games through Proton, with friends, chat, shop and news in one window.">
+<meta property="og:title" content="Battle.net Linux Client">
+<meta property="og:description" content="Install, update and start Blizzard games on Linux, without the official app.">
+<meta property="og:image" content="screenshots/main.png">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<style>
+  :root {
+    --bg: #0b0e14;
+    --card: #151a24;
+    --line: #232a38;
+    --text: #e6e9ef;
+    --weak: #9aa3b5;
+    --accent: #148eff;
+    --accent-hover: #3da3ff;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { color: var(--accent-hover); }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+  header { position: sticky; top: 0; z-index: 10; background: #0b0e14ee; backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+  header .wrap { display: flex; align-items: center; gap: 28px; height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; }
+  .brand img { width: 28px; height: 28px; }
+  nav { display: flex; gap: 22px; margin-left: auto; }
+  nav a { color: var(--weak); font-size: 15px; }
+  nav a:hover { color: var(--text); }
+
+  .hero { text-align: center; padding: 72px 0 40px; background: radial-gradient(ellipse at 50% -10%, #12315c 0%, transparent 60%); }
+  .hero img.logo { width: 96px; height: 96px; }
+  h1 { font-size: clamp(34px, 6vw, 56px); line-height: 1.1; margin: 18px 0 14px; letter-spacing: -0.02em; }
+  .lead { max-width: 640px; margin: 0 auto 28px; color: var(--weak); font-size: 19px; }
+  .buttons { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+  .btn { display: inline-block; padding: 12px 26px; border-radius: 4px; font-weight: 600; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  .btn:hover { background: #1b2230; color: var(--text); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .shot { margin: 48px auto 0; max-width: 960px; }
+  .shot img, .gallery img { display: block; width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--line); box-shadow: 0 24px 60px #000a; }
+
+  section { padding: 64px 0; }
+  h2 { font-size: 30px; margin: 0 0 8px; letter-spacing: -0.01em; }
+  .sub { color: var(--weak); margin: 0 0 32px; }
+
+  .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 22px; }
+  .card h3 { margin: 0 0 6px; font-size: 18px; }
+  .card p { margin: 0; color: var(--weak); font-size: 15px; }
+
+  .gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 24px; }
+  .gallery figure { margin: 0; }
+  .gallery figcaption { margin-top: 10px; color: var(--weak); font-size: 14px; text-align: center; }
+
+  .install { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  pre { margin: 12px 0 0; padding: 14px; overflow-x: auto; background: #0b0e14; border: 1px solid var(--line); border-radius: 6px; font: 13px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: #cfd6e4; }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.92em; }
+
+  .notice { color: var(--weak); font-size: 14px; max-width: 760px; }
+  footer { border-top: 1px solid var(--line); padding: 32px 0 48px; color: var(--weak); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
+
+  @media (max-width: 560px) {
+    nav { display: none; }
+    .gallery { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="logo.svg" alt="">Battle.net Linux Client</a>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#screenshots">Screenshots</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/muleyo/battlenet-linux">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero">
+    <div class="wrap">
+      <img class="logo" src="logo.svg" alt="Battle.net logo">
+      <h1>Battle.net Linux Client</h1>
+      <p class="lead">Install, update and start Blizzard games on Linux without the official app. Friends, chat, shop and news included, in one window.</p>
+      <div class="buttons">
+        <a class="btn primary" href="https://github.com/muleyo/battlenet-linux/releases/latest">Download</a>
+        <a class="btn" href="https://github.com/muleyo/battlenet-linux">View on GitHub</a>
+      </div>
+      <div class="shot"><img src="screenshots/main.png" alt="The launcher with the friends list" width="1120" height="720"></div>
+    </div>
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <h2>What it does</h2>
+      <p class="sub">The official Battle.net app does not run well under Wine. This one does not use it, or its Agent.</p>
+      <div class="features">
+        <div class="card"><h3>Install and update</h3><p>Games come straight from Blizzard's CDN: resumable, verified, with download limits. Existing installs, also from the official client, are picked up.</p></div>
+        <div class="card"><h3>Launch through Proton</h3><p>Your own prefix, runtime, environment variables and arguments, per game. Proton and Proton-GE are found automatically.</p></div>
+        <div class="card"><h3>Log in once</h3><p>Your Battle.net account, 2FA included, in a built-in window. The game starts logged in. No password is stored.</p></div>
+        <div class="card"><h3>Friends and chat</h3><p>Online status, what your friends play, favorites, whispers, unread counts, desktop notifications and a separate Chats and Groups window.</p></div>
+        <div class="card"><h3>Shop, gifts and news</h3><p>Inside the launcher and signed in with your account, like the official one.</p></div>
+        <div class="card"><h3>Looks like home</h3><p>Smooth animations, adjustable text size, a tray icon, favorite games and the options the official launcher has. Every part of the window can be switched off.</p></div>
+        <div class="card"><h3>Updates itself</h3><p>Checks GitHub for a new release. An AppImage can replace itself, and a What's new window shows what changed.</p></div>
+        <div class="card"><h3>Command line</h3><p><code>bnet-client</code> does everything the launcher does, for scripts: <code>install</code>, <code>update</code>, <code>status</code>, <code>launch</code>, <code>login</code> and more.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="screenshots" style="background:#0d1119">
+    <div class="wrap">
+      <h2>Screenshots</h2>
+      <p class="sub">Friends and names in these pictures are made up.</p>
+      <div class="gallery">
+        <figure><img src="screenshots/menu.png" alt="The account menu"><figcaption>Account menu and status</figcaption></figure>
+        <figure><img src="screenshots/chats.png" alt="The Chats and Groups window"><figcaption>Chats and Groups window</figcaption></figure>
+        <figure><img src="screenshots/whatsnew.png" alt="The What's new window"><figcaption>What's new, after an update</figcaption></figure>
+        <figure><img src="screenshots/about.png" alt="Settings, About"><figcaption>Settings, About: updates and changelog</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="install">
+    <div class="wrap">
+      <h2>Install</h2>
+      <p class="sub">Pick what fits your system.</p>
+      <div class="install">
+        <div class="card"><h3>Arch Linux (AUR)</h3><pre>yay -S battlenet-linux</pre></div>
+        <div class="card"><h3>AppImage</h3><p>From the <a href="https://github.com/muleyo/battlenet-linux/releases/latest">latest release</a>:</p><pre>chmod +x battlenet-linux-*-x86_64.AppImage
+./battlenet-linux-*-x86_64.AppImage</pre></div>
+        <div class="card"><h3>From source</h3><pre>git clone https://github.com/muleyo/battlenet-linux.git
+cd battlenet-linux
+cargo build --release
+target/release/bnet-client-gui</pre></div>
+      </div>
+      <p class="notice" style="margin-top:28px">The login window and the shop need GTK 3 and WebKitGTK 4.1 on the system; the AppImage brings what it needs. The <a href="https://github.com/muleyo/battlenet-linux#readme">README</a> has the details and the command line examples.</p>
+    </div>
+  </section>
+
+  <section style="padding-top:0">
+    <div class="wrap">
+      <p class="notice">This is an unofficial project, not made, endorsed or supported by Blizzard Entertainment. Battle.net and the Battle.net logo are trademarks of Blizzard Entertainment, Inc. Check Blizzard's terms of service before you use it.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>MIT or Apache-2.0 licensed. Built with Rust and <a href="https://slint.dev">Slint</a>.</span>
+    <span><a href="https://github.com/muleyo/battlenet-linux">Source</a> · <a href="https://github.com/muleyo/battlenet-linux/issues">Issues</a> · <a href="https://github.com/muleyo/battlenet-linux/blob/main/CHANGELOG.md">Changelog</a> · <a href="https://github.com/sponsors/muleyo">Sponsor</a></span>
+  </div>
+</footer>
+
+</body>
+</html>
