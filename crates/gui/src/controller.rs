@@ -20,6 +20,8 @@ pub(crate) enum Msg {
     Progress(String, usize, usize, u64, u64),
     UpdateDone(String, Result<(), String>),
     Started,
+    /// Another start of the launcher asked for this one's window.
+    ShowWindow,
     Exited(String, Result<String, String>),
     LoginDone(String, Result<(), String>),
     WindowFailed(String),
@@ -531,6 +533,20 @@ impl App {
                             send(Msg::GameSvg(format!("web:{p}"), svg));
                         }
                     }
+                });
+            });
+        }
+        // The key art behind the page of the selected game, fetched once per game.
+        if let Some(product) = self.selected.as_ref().and_then(|n| self.cfg.games.get(n)).map(|g| g.product.clone())
+            && bnet_core::catalog::background_url(&product).is_some()
+            && self.icon_requested.insert(format!("bg:{product}"))
+        {
+            let send = self.sender();
+            std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                rt.block_on(async move {
+                    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                    send(Msg::Icon(format!("bg:{product}"), crate::icons::background(&client, &product).await));
                 });
             });
         }
@@ -1082,6 +1098,7 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             any = true;
             match m {
+                Msg::ShowWindow => self.show_window(),
                 Msg::Status(n, r) => {
                     let outdated = matches!(&r, Ok(s) if !s.up_to_date);
                     self.states.entry(n.clone()).or_default().check = match r {

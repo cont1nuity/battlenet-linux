@@ -7,6 +7,7 @@ mod embed;
 mod gifts;
 mod help;
 mod icons;
+mod instance;
 mod selfupdate;
 mod tray;
 mod ui;
@@ -34,6 +35,10 @@ fn prefer_x11() -> Option<Option<std::ffi::OsString>> {
 }
 
 pub fn run() -> Result<(), slint::PlatformError> {
+    let listener = match instance::claim() {
+        instance::Claim::Running => return Ok(()),
+        instance::Claim::Mine(l) => l,
+    };
     bnet_core::config::migrate_legacy_dirs();
     log_panics();
     let _ = slint::set_xdg_app_id("bnet-client");
@@ -41,6 +46,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), true)));
     app.borrow_mut().start_social();
+    if let Some(l) = listener {
+        let send = app.borrow().sender();
+        instance::serve(l, move || send(controller::Msg::ShowWindow));
+    }
     let _timer = ui::wire(&win, &app);
     win.global::<Social>().set_open(true);
     win.show()?;
@@ -54,6 +63,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     }
     // Closing the window may only hide it (tray); the app ends when something asks the loop to quit.
     slint::run_event_loop_until_quit()?;
+    instance::release();
     win.hide()
 }
 

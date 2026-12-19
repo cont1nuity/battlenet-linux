@@ -111,6 +111,27 @@ pub(crate) async fn game_svg(client: &reqwest::Client, product: &str) -> Option<
     Some(bytes.to_vec())
 }
 
+/// A game's key art, from the cache or else from Blizzard's CDN (scaled to 1280 px wide there), decoded.
+pub(crate) async fn background(client: &reqwest::Client, product: &str) -> Option<RawIcon> {
+    let url = bnet_core::catalog::background_url(product)?;
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    // The address is part of the name, so a new picture in a later version is fetched instead of the old one.
+    let tag = url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let file = base.join("bnet-client").join("backgrounds").join(format!("{product}-{tag:08x}.img"));
+    let decode = |bytes: &[u8]| image::load_from_memory(bytes).ok().map(|i| to_color_image(&i).fit(1280));
+    if let Some(art) = std::fs::read(&file).ok().and_then(|b| decode(&b)) {
+        return Some(art);
+    }
+    let bytes = client.get(format!("{url}?imwidth=1280")).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    if bytes.len() > 8_000_000 {
+        return None;
+    }
+    let art = decode(&bytes)?;
+    let _ = std::fs::create_dir_all(file.parent()?);
+    let _ = std::fs::write(&file, &bytes);
+    Some(art)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

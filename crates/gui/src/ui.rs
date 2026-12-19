@@ -280,6 +280,12 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             Some(Check::Failed(e)) => (format!("Could not check for updates: {e}"), false, false),
         };
         w.set_page_title(ss(game_title(app, name, &game.product)));
+        let icon = app.icons.get(&format!("game:{name}")).or_else(|| app.icons.get(&format!("web:{}", game.product)));
+        w.set_has_page_icon(icon.is_some());
+        w.set_page_icon(icon.cloned().unwrap_or_default());
+        let art = app.icons.get(&format!("bg:{}", game.product));
+        w.set_has_page_bg(art.is_some());
+        w.set_page_bg(art.cloned().unwrap_or_default());
         w.set_page_name(ss(name));
         w.set_page_favorite(app.cfg.settings.favorites.iter().any(|f| f == name));
         w.set_version_text(ss(version));

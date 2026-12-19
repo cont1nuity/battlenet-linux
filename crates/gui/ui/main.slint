@@ -316,6 +316,10 @@ export component MainWindow inherits Window {
 
     // ---- selected game's page
     in property <string> page-title;
+    in property <image> page-icon;
+    in property <bool> has-page-icon;
+    in property <image> page-bg;
+    in property <bool> has-page-bg;
     in property <string> page-name;
     in property <bool> page-favorite;
     in property <string> page-subtitle;
@@ -592,9 +596,39 @@ export component MainWindow inherits Window {
                 if root.selected >= 0: VerticalLayout {
                     alignment: start;
                     Rectangle {
-                        height: 250px;
+                        height: 260px;
+                        clip: true;
                         background: @linear-gradient(180deg, #14487a 0%, #0e1117 100%);
-                        Text { x: 40px; y: 130px; text: root.page-title; color: white; font-size: 40px * Fonts.scale; font-weight: 400; }
+                        // The art keeps about the same size whatever the window width: it fills a narrow page, and on a wide one
+                        // it stays this wide in the middle with its sides faded into the page.
+                        property <length> art-w: min(max(self.width, self.height * 16 / 9), 720px);
+                        property <length> side: (self.width - self.art-w) / 2;
+                        Image {
+                            x: parent.side; width: parent.art-w; height: parent.height;
+                            source: root.page-bg; image-fit: cover;
+                            opacity: root.has-page-bg ? 1 : 0;
+                            animate opacity { duration: Motion.medium; easing: ease-out; }
+                        }
+                        Rectangle { x: 0px; width: parent.side; background: #0e1117; opacity: root.has-page-bg ? 1 : 0; }
+                        Rectangle {
+                            x: parent.side; width: parent.side > 0px ? 90px : 0px;
+                            background: @linear-gradient(90deg, #0e1117 0%, #0e111700 100%);
+                            opacity: root.has-page-bg ? 1 : 0;
+                        }
+                        Rectangle { x: parent.width - parent.side; width: parent.side; background: #0e1117; opacity: root.has-page-bg ? 1 : 0; }
+                        Rectangle {
+                            x: parent.width - parent.side - self.width; width: parent.side > 0px ? 90px : 0px;
+                            background: @linear-gradient(90deg, #0e111700 0%, #0e1117 100%);
+                            opacity: root.has-page-bg ? 1 : 0;
+                        }
+                        // Darkens the art toward the bottom so the title reads and the page blends into the controls.
+                        Rectangle {
+                            opacity: root.has-page-bg ? 1 : 0;
+                            animate opacity { duration: Motion.medium; easing: ease-out; }
+                            background: @linear-gradient(180deg, #0e111700 0%, #0e1117b0 65%, #0e1117 100%);
+                        }
+                        if root.has-page-icon: Image { x: 40px; y: parent.height - 70px; source: root.page-icon; width: 52px; height: 52px; image-fit: contain; }
+                        Text { x: root.has-page-icon ? 106px : 40px; y: parent.height - 68px; text: root.page-title; color: white; font-size: 40px * Fonts.scale; font-weight: 400; }
                     }
                     Rectangle {
                         height: 420px;

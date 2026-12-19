@@ -88,6 +88,25 @@ pub fn icon_url(product: &str) -> Option<&'static str> {
     })
 }
 
+/// Blizzard's key art for a game's page, as the shop shows it (textless where there is one): the same public CDN as the
+/// icons. None for a game without a picture here; its page keeps the plain gradient.
+pub fn background_url(product: &str) -> Option<&'static str> {
+    Some(match product {
+        // Every WoW version shares one picture.
+        p if family_id(p) == "wow" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/bltb5a24e5ab1e2cfb0/6a88e3589b942efdb6f74110/wow-thumbnail-homepage.jpg",
+        "fenris" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt8de255bf153ad1e2/63d0275cd791066264c678f4/en_D4_pre-purchase_blog_1920x1080_Primary_TS01.jpg",
+        "d3" => "https://catalog.blzstatic.com/f96/8d92f4d8bd316d3787f02d8a86935d6a-Store_Product_960x540_D3.jpg",
+        "w3" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt66c211421d2c5495/6a7e66d8dee8846a67cba6fa/WC_Rebirth_Announce_BnetShop_ComparsionCard_Reforged_1920x1080.png",
+        "w1r" => "https://catalog.blzstatic.com/7d/405b3c58ecc70c495dcf4b333cdd9e01-WC01_keyArt_finalcopy.png",
+        "s2" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt4b6d6857f147a6de/61254804841f180993fedb61/6885-32192.png",
+        "s1" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt03d69a4563a6ae63/6a34b50f799ece2cb2da248c/9458-28298.jpg",
+        "pro" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt2477dcaf4ebd440c/blt45586c965db08717/6823abc24dee72d806fff5e2/OpenGraph.jpg",
+        "hero" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt73de967d17ca81ca/67db7dea931b380b4c76239a/Hanamura_Loading_Screen7.png",
+        "hsb" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt5a3d84e1d0b2bbcf/662aea9f842cecfd4fd95327/HS_Key_Art_SG2.png",
+        _ => return None,
+    })
+}
+
 /// The products that have a picture to download.
 pub const ICON_PRODUCTS: [&str; 14] = ["wow", "wowf", "wow_classic", "wow_classic_era", "hsb", "fenris", "d3", "osi", "hero", "pro", "s2", "s1", "w3", "w1r"];
 
@@ -161,6 +180,8 @@ mod tests {
     fn slugs_and_names() {
         assert_eq!(slug("Diablo II: Resurrected"), "diablo-ii-resurrected");
         assert_eq!(display_name("fenris"), "Diablo IV");
+        assert!(["wowt", "wow_classic", "wow_classic_era", "wowf", "wow_beta"].iter().all(|p| background_url(p) == background_url("wow") && background_url(p).is_some()), "every WoW shares the art");
+        assert!(CATALOG.iter().filter(|e| e.product != "osi").all(|e| background_url(e.product).is_some_and(|u| u.starts_with("https://"))));
         assert_eq!(display_name("nope"), "nope");
         assert_eq!((product_label("wow").as_str(), product_label("wowf").as_str(), product_label("fenris").as_str(), product_label("nope").as_str()), ("Retail", "Forever", "Diablo IV", "nope"));
         assert_eq!(game_title("wow", Some("12.1.7.71586")), "WoW: Midnight");
