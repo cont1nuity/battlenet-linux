@@ -67,6 +67,17 @@ fn faugus_base(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join("Faugus"))
 }
 
+/// Where Faugus keeps its game list: newer versions in the data folder, older ones in the config folder; the Flatpak has both too.
+pub fn faugus_games_files(home: &Path) -> Vec<PathBuf> {
+    let flatpak = home.join(".var/app/io.github.Faugus.faugus-launcher");
+    vec![
+        home.join(".local/share/faugus-launcher/games.json"),
+        home.join(".config/faugus-launcher/games.json"),
+        flatpak.join("data/faugus-launcher/games.json"),
+        flatpak.join("config/faugus-launcher/games.json"),
+    ]
+}
+
 /// The wine prefix Faugus uses for Battle.net, if it has one: the prefix of its Battle.net entry, else a prefix with the
 /// official client inside, else one named "battlenet".
 pub fn faugus_battlenet_prefix() -> Option<PathBuf> {
@@ -76,8 +87,7 @@ pub fn faugus_battlenet_prefix() -> Option<PathBuf> {
 fn faugus_battlenet_prefix_in(home: &Path) -> Option<PathBuf> {
     let base = faugus_base(home);
     let is_prefix = |p: &Path| p.join("drive_c").is_dir();
-    let games = [home.join(".config/faugus-launcher/games.json"), home.join(".var/app/io.github.Faugus.faugus-launcher/config/faugus-launcher/games.json")];
-    let listed = games.iter().find_map(|g| std::fs::read_to_string(g).ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| {
+    let listed = faugus_games_files(home).iter().find_map(|g| std::fs::read_to_string(g).ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| {
         v.as_array()?.iter().find_map(|e| {
             let field = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_lowercase();
             let is_battlenet = field("path").ends_with("battle.net.exe") || field("title").replace(['.', ' ', '-'], "").contains("battlenet");

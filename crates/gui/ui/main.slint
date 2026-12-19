@@ -4,6 +4,12 @@ import { FriendsPanel, Social, FriendRow, ChatMsg, MenuLayer } from "social.slin
 import { ChatsWindow } from "chats.slint";
 export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion, Menu }
 
+/// An install found in Faugus or Lutris.
+export struct ImportRow {
+    title: string,
+    detail: string,
+}
+
 export struct PackageRow {
     id: string,
     title: string,
@@ -458,7 +464,10 @@ export component MainWindow inherits Window {
     // what the folder holds: every version found, to add them all at once
     in property <string> add-found;
     in property <int> add-found-count;
+    in property <[ImportRow]> import-rows;
     callback add-all();
+    callback import-pick(int);
+    callback import-all();
     in-out property <string> add-name;
     in-out property <string> add-root;
     in-out property <int> add-region-index: 1;
@@ -902,7 +911,7 @@ export component MainWindow inherits Window {
     // ===== add-game dialog =====
     if root.add-live: Dialog {
         open: root.add-open; faded-out => { root.add-live = false; }
-        heading: root.add-mode == 0 ? "Install a game" : "Add an existing install"; dialog-width: 640px; dialog-height: 580px;
+        heading: root.add-mode == 0 ? "Install a game" : root.add-mode == 1 ? "Add an existing install" : "Import from Faugus or Lutris"; dialog-width: 640px; dialog-height: 580px;
         closed => { root.add-cancel(); }
         VerticalLayout {
             padding: 22px; spacing: 10px; alignment: start;
@@ -910,6 +919,7 @@ export component MainWindow inherits Window {
                 spacing: 8px; height: 34px;
                 Btn { text: "Install a game"; primary: root.add-mode == 0; flat: root.add-mode != 0; font-size: 14px * Fonts.scale; clicked => { root.add-mode = 0; } }
                 Btn { text: "Add existing install"; primary: root.add-mode == 1; flat: root.add-mode != 1; font-size: 14px * Fonts.scale; clicked => { root.add-mode = 1; } }
+                Btn { text: "Import"; primary: root.add-mode == 2; flat: root.add-mode != 2; font-size: 14px * Fonts.scale; clicked => { root.add-mode = 2; } }
             }
             if root.add-mode == 0: VerticalLayout {
                 spacing: 10px;
@@ -955,6 +965,33 @@ export component MainWindow inherits Window {
                     if root.add-found-count > 1: Btn { text: "Add all " + root.add-found-count; width: 130px * Fonts.scale; clicked => { root.add-all(); } }
                     Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }
                     Btn { text: "Add"; primary: true; width: 100px * Fonts.scale; enabled: root.add-name != "" && root.add-root != ""; clicked => { root.add-confirm(); } }
+                }
+            }
+            if root.add-mode == 2: VerticalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.import-rows.length > 0 ? "Blizzard games found in your Faugus and Lutris libraries. They keep their folder and Wine prefix; the Proton build, environment and arguments come along." : "No Blizzard game was found in Faugus or Lutris. Games that are in the list already are left out.";
+                    color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap;
+                }
+                ScrollView {
+                    height: min(root.import-rows.length * 56px, 280px);
+                    VerticalLayout {
+                        spacing: 6px; alignment: start;
+                        for r[i] in root.import-rows: Rectangle {
+                            height: 50px; border-radius: 3px; background: #1b2029;
+                            VerticalLayout {
+                                x: 12px; y: 0px; width: parent.width - 130px * Fonts.scale; alignment: center; spacing: 2px;
+                                Text { text: r.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 700; overflow: elide; }
+                                Text { text: r.detail; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+                            }
+                            Btn { x: parent.width - 110px * Fonts.scale - 8px; y: 9px; width: 110px * Fonts.scale; height: 32px; text: "Import"; font-size: 13px * Fonts.scale; clicked => { root.import-pick(i); } }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px; alignment: end;
+                    Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }
+                    Btn { text: "Import all"; primary: true; width: 130px * Fonts.scale; enabled: root.import-rows.length > 0; clicked => { root.import-all(); } }
                 }
             }
         }

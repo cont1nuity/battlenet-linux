@@ -95,6 +95,8 @@ pub(crate) struct AddForm {
     pub(crate) detected: Vec<PathBuf>,
     /// The wine prefix Faugus uses for Battle.net, offered as the place to install to.
     pub(crate) faugus: Option<PathBuf>,
+    /// Installs found in the libraries of Faugus and Lutris that are not in the list yet.
+    pub(crate) imports: Vec<bnet_core::import::Imported>,
     /// The product's own configuration, once fetched (install mode).
     pub(crate) info: Option<bnet_core::fresh::ProductInfo>,
     pub(crate) info_busy: bool,
@@ -1455,7 +1457,16 @@ impl App {
     }
 
     pub(crate) fn add_open(&mut self) {
-        self.add = Some(AddForm { product: "wow".into(), region: "eu".into(), detected: find_installs(), faugus: bnet_core::install::faugus_battlenet_prefix(), ..Default::default() });
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let imports = bnet_core::import::discover(&home).into_iter().filter(|i| !self.fully_added(&i.root)).collect();
+        self.add = Some(AddForm { product: "wow".into(), region: "eu".into(), detected: find_installs(), faugus: bnet_core::install::faugus_battlenet_prefix(), imports, ..Default::default() });
+    }
+
+    /// Every version in the install folder is in the list already.
+    fn fully_added(&self, root: &Path) -> bool {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let products = bnet_core::install::products_of(&root);
+        !products.is_empty() && products.iter().all(|p| self.has_game(&root, p))
     }
 
     fn has_game(&self, root: &Path, product: &str) -> bool {
@@ -1463,8 +1474,9 @@ impl App {
     }
 
     /// Adds every version found in the install folders, each as a game of its own, in the region of its `.build.info`.
-    /// A folder's prefix is `prefix`, else the one it sits in, else ours. Returns the names added.
-    pub(crate) fn add_folder(&mut self, found: &[bnet_core::install::Found], prefix: Option<&Path>, region: &str) -> Vec<String> {
+    /// A folder's prefix is `prefix`, else the one of `from` (the other launcher), else the one it sits in, else ours.
+    /// The first game of a kind also takes the settings of `from`. Returns the names added.
+    pub(crate) fn add_folder(&mut self, found: &[bnet_core::install::Found], prefix: Option<&Path>, region: &str, from: Option<&bnet_core::import::Imported>) -> Vec<String> {
         let mut added = Vec::new();
         for f in found {
             let root = f.root.canonicalize().unwrap_or_else(|_| f.root.clone());
@@ -1473,8 +1485,10 @@ impl App {
                 if self.has_game(&root, product) {
                     continue;
                 }
-                let prefix = prefix.map(Path::to_path_buf).or_else(|| bnet_core::install::prefix_of(&root)).unwrap_or_else(|| self.default_prefix(product));
+                let prefix = prefix.map(Path::to_path_buf).or_else(|| from.and_then(|i| i.prefix.clone())).or_else(|| bnet_core::install::prefix_of(&root)).unwrap_or_else(|| self.default_prefix(product));
                 let _ = std::fs::create_dir_all(&prefix);
+                let family = bnet_core::catalog::family_id(product).to_string();
+                let first_of_kind = !self.cfg.games.values().any(|g| bnet_core::catalog::family_id(&g.product) == family);
                 let own_region = install.row(product).map(|r| r.branch.to_lowercase()).ok().filter(|b| bnet_core::catalog::REGIONS.iter().any(|(c, _)| c == b));
                 let region = own_region.unwrap_or_else(|| region.to_string());
                 let name = self.free_name(&Self::game_name(product));
@@ -1483,6 +1497,17 @@ impl App {
                     Game { product: product.clone(), root: root.clone(), region: region.clone(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None },
                 );
                 self.cfg.apply_settings();
+                if let (true, Some(i)) = (first_of_kind, from) {
+                    let mut s = self.cfg.settings_of(&family);
+                    s.region = region;
+                    s.prefix = Some(prefix);
+                    s.runtime = i.runner.as_deref().and_then(bnet_proton::find_runtime).map(|r| r.name).or(s.runtime);
+                    s.env.extend(i.env.clone());
+                    if !i.args.is_empty() {
+                        s.args = i.args.clone();
+                    }
+                    self.cfg.set_settings(&family, s);
+                }
                 added.push(name);
             }
         }
@@ -1524,11 +1549,34 @@ impl App {
             return false;
         }
         let prefix = Some(f.prefix.trim()).filter(|p| !p.is_empty()).map(PathBuf::from);
-        if self.add_folder(&found, prefix.as_deref(), &f.region).is_empty() {
+        if self.add_folder(&found, prefix.as_deref(), &f.region, None).is_empty() {
             self.error = Some("everything in that folder is in the list already".into());
             return false;
         }
         true
+    }
+
+    /// Adds one install found in another launcher, with the settings it ran with there.
+    pub(crate) fn import_one(&mut self, index: usize) -> bool {
+        let Some(item) = self.add.as_ref().and_then(|f| f.imports.get(index)).cloned() else { return false };
+        let found = bnet_core::install::scan_folder(&item.root);
+        let added = self.add_folder(&found, None, "eu", Some(&item));
+        if added.is_empty() {
+            self.error = Some(format!("{} is in the list already", item.title));
+        }
+        if let Some(f) = &mut self.add {
+            f.imports.retain(|i| i.root != item.root);
+        }
+        !added.is_empty()
+    }
+
+    pub(crate) fn import_all(&mut self) -> bool {
+        let n = self.add.as_ref().map_or(0, |f| f.imports.len());
+        let mut any = false;
+        for _ in 0..n {
+            any |= self.import_one(0);
+        }
+        any
     }
 
     /// The Wine prefix a game gets when none is chosen: the one the other games of it share, else a new one of our own

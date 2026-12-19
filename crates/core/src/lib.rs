@@ -4,6 +4,7 @@ pub mod bgs;
 pub mod catalog;
 pub mod config;
 pub mod fresh;
+pub mod import;
 pub mod install;
 pub mod launch;
 pub mod login;

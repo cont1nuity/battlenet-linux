@@ -1,7 +1,7 @@
 //! Maps the controller's state onto the Slint window and routes the window's callbacks back to it.
 use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, progress_line, PRODUCTS};
 use crate::chat::{Link, RowKind};
-use crate::{ChangeLine, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, News, AvatarChoice, PackageRow, Social};
+use crate::{ChangeLine, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, ImportRow, MainWindow, News, AvatarChoice, PackageRow, Social};
 use bnet_core::config::{AfterLaunch, Launcher};
 use bnet_core::install::Install;
 use bnet_core::login;
@@ -26,6 +26,7 @@ struct Models {
     runtimes: Rc<VecModel<SharedString>>,
     families: Rc<VecModel<FamilyRow>>,
     detected: Rc<VecModel<SharedString>>,
+    imports: Rc<VecModel<ImportRow>>,
     products: Rc<VecModel<SharedString>>,
     /// The product ids behind `products`, which shows their names.
     product_ids: RefCell<Vec<String>>,
@@ -886,6 +887,12 @@ fn refresh_products(w: &MainWindow, m: &Models, prefer: Option<&str>) {
     w.set_add_found(ss(if all.len() > 1 { format!("Found: {}", all.join(", ")) } else { String::new() }));
 }
 
+/// The rows of the import list.
+fn import_rows(app: &App) -> Vec<ImportRow> {
+    let Some(f) = app.add.as_ref() else { return vec![] };
+    f.imports.iter().map(|i| ImportRow { title: ss(&i.title), detail: ss(format!("{}  ·  {}", i.source.name(), i.root.display())) }).collect()
+}
+
 /// Fills the add-existing form from an install folder: its name, the wine prefix around it and the products in it.
 fn fill_existing(win: &MainWindow, m: &Models, p: &std::path::Path) {
     win.set_add_root(ss(p.display().to_string()));
@@ -933,6 +940,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         runtimes: Rc::new(VecModel::default()),
         families: Rc::new(VecModel::default()),
         detected: Rc::new(VecModel::default()),
+        imports: Rc::new(VecModel::default()),
         products: Rc::new(VecModel::default()),
         product_ids: RefCell::new(Vec::new()),
         friends: Rc::new(VecModel::default()),
@@ -964,6 +972,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     w.set_licenses(ModelRc::from(m.licenses.clone()));
     w.set_gs_runtimes(ModelRc::from(m.runtimes.clone()));
     w.set_add_detected(ModelRc::from(m.detected.clone()));
+    w.set_import_rows(ModelRc::from(m.imports.clone()));
     w.set_add_products(ModelRc::from(m.products.clone()));
     w.set_inst_games(ModelRc::from(m.inst_games.clone()));
     w.set_inst_locales(ModelRc::from(m.inst_locales.clone()));
@@ -1198,6 +1207,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let a = app.borrow();
             let form = a.add.as_ref().expect("just opened");
             set_vec(&m.detected, form.detected.iter().map(|p| SharedString::from(p.display().to_string())).collect());
+            set_vec(&m.imports, import_rows(&a));
             win.set_add_name(ss(""));
             win.set_add_root(ss(""));
             let region = a.cfg.settings_of("wow").region;
@@ -1307,6 +1317,31 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 app.borrow_mut().add = None;
                 win.set_add_open(false);
             }
+            sync(&app.borrow(), &win, &m);
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_import_pick(move |i| {
+            let Some(win) = weak.upgrade() else { return };
+            app.borrow_mut().import_one(i.max(0) as usize);
+            set_vec(&m.imports, import_rows(&app.borrow()));
+            // Nothing left to import: the dialog has done its job.
+            if m.imports.row_count() == 0 {
+                app.borrow_mut().add = None;
+                win.set_add_open(false);
+            }
+            sync(&app.borrow(), &win, &m);
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_import_all(move || {
+            let Some(win) = weak.upgrade() else { return };
+            app.borrow_mut().import_all();
+            app.borrow_mut().add = None;
+            set_vec(&m.imports, vec![]);
+            win.set_add_open(false);
             sync(&app.borrow(), &win, &m);
         });
     }
