@@ -1,0 +1,88 @@
+name: Release
+
+# Runs when a release is published on GitHub. It builds the launcher, attaches a tarball and an x86_64 AppImage to the
+# release, and (if enabled) updates the AUR package.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Check the tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "tag $TAG does not match version $version in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config patchelf curl file gcc-mingw-w64-x86-64 \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+            librsvg2-dev librsvg2-common libgdk-pixbuf2.0-dev libgdk-pixbuf2.0-bin
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked --workspace
+
+      - name: Tarball
+        run: packaging/package-tarball.sh
+
+      - name: AppImage
+        run: packaging/appimage/build.sh
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum *.tar.gz *.AppImage > SHA256SUMS
+
+      - name: Upload to the release
+        run: gh release upload "$TAG" dist/*.tar.gz dist/*.AppImage dist/SHA256SUMS --clobber
+
+  aur:
+    # Set the repository variable AUR_PUBLISH to "true" and add the secret AUR_SSH_PRIVATE_KEY to turn this on.
+    if: ${{ vars.AUR_PUBLISH == 'true' }}
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Set the package version
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          sed -i -e "s/^pkgver=.*/pkgver=$version/" -e "s/^pkgrel=.*/pkgrel=1/" packaging/aur/PKGBUILD
+
+      - name: Publish to the AUR
+        uses: KSXGitHub/github-actions-deploy-aur@v4
+        with:
+          pkgname: battlenet-linux
+          pkgbuild: packaging/aur/PKGBUILD
+          updpkgsums: true
+          test: true
+          commit_username: ${{ github.repository_owner }}
+          commit_email: ${{ github.repository_owner }}@users.noreply.github.com
+          commit_message: Update to ${{ github.event.release.tag_name }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
