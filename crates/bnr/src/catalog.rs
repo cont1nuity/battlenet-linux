@@ -60,6 +60,37 @@ pub fn display_name(product: &str) -> &str {
     find(product).map_or(product, |e| e.name)
 }
 
+/// Which WoW a friend plays, from the activity text: every WoW reports the same program, but Forever puts its name first
+/// ("Forever - PvP - Orgrimmar") and retail starts with the zone.
+pub fn wow_product_of(activity: &str) -> &'static str {
+    if activity.split(" - ").next().is_some_and(|first| first.trim().eq_ignore_ascii_case("forever")) { "wowf" } else { "wow" }
+}
+
+/// Blizzard's own picture of a game, for games that are not installed here (an installed game's icon comes from its
+/// executable). Public pictures from the same place the news site gets them.
+pub fn icon_url(product: &str) -> Option<&'static str> {
+    Some(match product {
+        "wow" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt637a995645d7e161/5d48a388a58fc57f3dafd9f1/world-of-warcraft.svg",
+        "wowf" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blta54e633734a412c2/6aac55f2ad9209d649562a67/WOW_Forever_Icon_Vector_Infinity.svg",
+        "wow_classic" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt37571e754188d3a5/690cf74294299f52ee853e97/WOW_2.0_Classic_Icon_Vector.svg",
+        "wow_classic_era" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt37571e754188d3a5/690cf74294299f52ee853e97/WOW_2.0_Classic_Icon_Vector.svg",
+        "hsb" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt05905fb295358316/5d48a37efbf0e17fc6dafd3c/hearthstone.svg",
+        "fenris" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt95aebf4d119210f5/5e543f7e8dc1e51c53168b7a/games-d4-colored.svg",
+        "d3" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt698e0e08ea20d402/5d48a37e50ff33032597c101/diablo-iii.svg",
+        "osi" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/bltf882f8af9e033fe4/60300f72c6713d4e7a4d4b59/diablo2.svg",
+        "hero" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt338ef9c751599624/5d48a37e0927f67fc054705f/heroes-of-the-storm.svg",
+        "pro" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt648969725f01df34/622a3969f2c2644f956a8934/Overwatch2.svg",
+        "s2" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt9651ec7eb6d443ff/5d48a3880927f67fc0547065/starcraft-ii.svg",
+        "s1" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blte2114932bc6a3b4b/60db86c94ff91563ab257a00/starcraft-remastered.svg",
+        "w3" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt750d7977de72501b/6722c7987e4dc1f0272fcd85/game_icon_w3r.svg",
+        "w1r" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt48638c7680ef18e5/6722c0891dee47f43a0cdd08/game_icon_w1r.svg",
+        _ => return None,
+    })
+}
+
+/// The products that have a picture to download.
+pub const ICON_PRODUCTS: [&str; 14] = ["wow", "wowf", "wow_classic", "wow_classic_era", "hsb", "fenris", "d3", "osi", "hero", "pro", "s2", "s1", "w3", "w1r"];
+
 /// The name a game is listed under. WoW flavors are named for what they play, which follows the installed version.
 pub fn game_title(product: &str, version: Option<&str>) -> String {
     let major = version.and_then(|v| v.split('.').next()).and_then(|m| m.parse::<u32>().ok());
@@ -127,5 +158,12 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), CATALOG.len());
+    }
+
+    #[test]
+    fn the_wow_a_friend_plays_follows_the_activity() {
+        assert_eq!(wow_product_of("Forever - PvP - Orgrimmar"), "wowf");
+        assert_eq!(wow_product_of("Silvermoon City - Blackrock"), "wow");
+        assert_eq!(wow_product_of(""), "wow");
     }
 }

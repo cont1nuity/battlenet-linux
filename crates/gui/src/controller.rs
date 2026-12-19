@@ -25,6 +25,7 @@ pub(crate) enum Msg {
     WindowFailed(String),
     Account(String, Result<Option<String>, String>),
     Icon(String, Option<crate::icons::RawIcon>),
+    GameSvg(String, Vec<u8>),
     Avatar(u32, Option<crate::icons::RawIcon>),
     Web(crate::web::WebEvent),
     Gifts(Result<usize, String>),
@@ -472,6 +473,22 @@ impl App {
             if let Some(exe) = g.prefix.as_deref().and_then(launch::battlenet_exe) {
                 wanted.push(("app".into(), exe));
             }
+        }
+        // Pictures of the games that are not installed, for the friends playing them.
+        let missing: Vec<&'static str> = bnr_core::catalog::ICON_PRODUCTS.iter().copied().filter(|p| self.avatar_tx.is_some() && self.icon_requested.insert(format!("web:{p}"))).collect();
+        if !missing.is_empty() {
+            let send = self.sender();
+            std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                rt.block_on(async move {
+                    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                    for p in missing {
+                        if let Some(svg) = crate::icons::game_svg(&client, p).await {
+                            send(Msg::GameSvg(format!("web:{p}"), svg));
+                        }
+                    }
+                });
+            });
         }
         for (key, exe) in wanted {
             if self.icon_requested.insert(key.clone()) {
@@ -1093,6 +1110,12 @@ impl App {
                             self.gifts = Some(n);
                         }
                         Err(e) => login::note_chat(&format!("gifts: {e}")),
+                    }
+                }
+                Msg::GameSvg(key, svg) => {
+                    if let Ok(image) = slint::Image::load_from_svg_data(&svg) {
+                        self.icons.insert(key, image);
+                        self.chat.dirty = true;
                     }
                 }
                 Msg::Icon(key, img) => {

@@ -307,12 +307,18 @@ fn status_text(s: Status) -> &'static str {
 
 /// Today's messages show the time alone, older ones the date too.
 /// How to draw a program code from a friend's presence: the icon of that game when it is installed here, else letters.
-fn game_look(app: &App, program: Option<&str>) -> (Option<slint::Image>, String, Color) {
+fn game_look(app: &App, program: Option<&str>, activity: &str) -> (Option<slint::Image>, String, Color) {
     let Some(code) = program else { return (None, String::new(), Color::default()) };
     let entry = bnr_core::catalog::CATALOG.iter().find(|e| e.program.eq_ignore_ascii_case(code));
-    let family = entry.map(|e| bnr_core::catalog::family_id(e.product));
-    let icon = family.and_then(|f| app.cfg.games.iter().find(|(_, g)| bnr_core::catalog::family_id(&g.product) == f)).and_then(|(n, _)| app.icons.get(&format!("game:{n}")));
-    let title = entry.map_or_else(|| code.to_string(), |e| bnr_core::catalog::family_name(bnr_core::catalog::family_id(e.product)).to_string());
+    // Every WoW reports the same program; the activity tells which one it is, and the icon is that game's own.
+    let product = entry.map(|e| if bnr_core::catalog::family_id(e.product) == "wow" { bnr_core::catalog::wow_product_of(activity) } else { e.product });
+    let installed = product.and_then(|p| app.cfg.games.iter().find(|(_, g)| g.product == p)).and_then(|(n, _)| app.icons.get(&format!("game:{n}")));
+    let icon = installed.or_else(|| product.and_then(|p| app.icons.get(&format!("web:{p}"))));
+    let title = match product {
+        Some("wow" | "wowf") => bnr_core::catalog::game_title(product.unwrap_or("wow"), None),
+        Some(p) => bnr_core::catalog::display_name(p).to_string(),
+        None => code.to_string(),
+    };
     (icon.cloned(), initials(&title), tint(&title))
 }
 
@@ -373,6 +379,7 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
     let now = now_us();
     let to_row = |r: crate::chat::Row| {
         let avatar = r.avatar.and_then(|a| app.avatar_images.get(&a));
+        let look = game_look(app, r.game.as_deref(), &r.sub);
         FriendRow {
             kind: match r.kind {
                 RowKind::Header => 0,
@@ -391,10 +398,10 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
             avatar: avatar.cloned().unwrap_or_default(),
             has_avatar: avatar.is_some(),
             has_game: r.game.is_some(),
-            game_icon: game_look(app, r.game.as_deref()).0.unwrap_or_default(),
-            has_game_icon: game_look(app, r.game.as_deref()).0.is_some(),
-            game_initials: ss(game_look(app, r.game.as_deref()).1),
-            game_tint: game_look(app, r.game.as_deref()).2,
+            game_icon: look.0.clone().unwrap_or_default(),
+            has_game_icon: look.0.is_some(),
+            game_initials: ss(look.1),
+            game_tint: look.2,
             key: ss(r.key),
             expanded: r.expanded,
         }

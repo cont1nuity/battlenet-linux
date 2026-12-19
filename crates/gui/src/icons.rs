@@ -1,4 +1,5 @@
-//! Game and launcher icons, taken from the executables already on this machine, so nothing is bundled or downloaded.
+//! Game and launcher icons: taken from the executables already on this machine, and for the games that are not installed
+//! downloaded once from Blizzard's site (nothing is bundled).
 use std::path::{Path, PathBuf};
 
 fn cache_file(exe: &Path) -> Option<PathBuf> {
@@ -84,6 +85,23 @@ fn ico_bytes(data: &[u8]) -> Option<Vec<u8>> {
         pelite::PeFile::T64(f) => first_icon!(pe64, f),
         pelite::PeFile::T32(f) => first_icon!(pe32, f),
     }
+}
+
+/// The picture (SVG) of a game that is not installed, from the cache or else from Blizzard's site.
+pub(crate) async fn game_svg(client: &reqwest::Client, product: &str) -> Option<Vec<u8>> {
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let file = base.join("bnr").join("gameicons").join(format!("{product}.svg"));
+    if let Ok(bytes) = std::fs::read(&file) {
+        return Some(bytes);
+    }
+    let bytes = client.get(bnr_core::catalog::icon_url(product)?).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    // Only vector pictures: anything else is not what was asked for.
+    if !bytes.starts_with(b"<") || bytes.len() > 2_000_000 {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(file.parent()?);
+    let _ = std::fs::write(&file, &bytes);
+    Some(bytes.to_vec())
 }
 
 #[cfg(test)]
