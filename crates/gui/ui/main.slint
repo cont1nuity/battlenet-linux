@@ -104,10 +104,12 @@ component FavoritesList inherits Rectangle {
             : i * 58px;
         height: 58px; width: parent.width;
         z: root.dragging && i == root.from ? 10 : 0;
-        animate y { duration: Motion.quick; easing: ease-out; }
+        // Only while dragging: on release the rows are already where they belong, and the new order must not slide again.
+        animate y { duration: root.dragging ? Motion.quick : 0ms; easing: ease-out; }
         inner := Rectangle {
             y: root.dragging && i == root.from ? Math.max(-i * 58px, Math.min(root.dy, (root.rows.length - 1 - i) * 58px)) : 0px;
             background: root.dragging && i == root.from ? #2a3040 : f.selected ? P.row-selected : ta.has-hover ? P.row-hover : transparent;
+            animate background { duration: Motion.quick; }
             if f.selected: Rectangle { x: 0; width: 3px; background: P.accent; }
             Tile { x: 14px; y: 9px; width: 40px; height: 40px; icon: f.icon; has-icon: f.has-icon; tint: f.tint; initials: f.initials; }
             Text { x: 64px; y: 11px; text: "★ " + f.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 600; width: parent.width - 74px; overflow: elide; }
