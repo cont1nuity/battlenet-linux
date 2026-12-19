@@ -47,16 +47,6 @@ impl Embedded {
     }
 }
 
-/// Makes the window's exposed-but-not-yet-drawn parts show the app's colour instead of black while it is being resized.
-pub(crate) fn set_background(window: u32, rgb: u32) -> Result<()> {
-    use x11rb::protocol::xproto::ChangeWindowAttributesAux;
-    let (conn, _) = x11rb::connect(None).context("no X11 connection")?;
-    conn.change_window_attributes(window, &ChangeWindowAttributesAux::new().background_pixel(rgb))?;
-    conn.clear_area(true, window, 0, 0, 0, 0)?;
-    conn.flush()?;
-    Ok(())
-}
-
 /// The X window of a winit window, when it is one.
 pub(crate) fn x11_window_of(w: &slint::winit_030::winit::window::Window) -> Option<u32> {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};

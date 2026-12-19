@@ -10,16 +10,6 @@ export struct PackageRow {
     checked: bool,
 }
 
-export struct NewsItem {
-    title: string,
-    game: string,
-    category: string,
-    date: string,
-    url: string,
-    image: image,
-    has-image: bool,
-}
-
 export struct AvatarChoice {
     id: int,
     name: string,
@@ -50,27 +40,11 @@ export global Web {
     in-out property <bool> flip;
 }
 
-export struct ArticleBlock {
-    // 0 text, 1 heading, 2 list item, 3 rule, 4 picture
-    kind: int,
-    text: string,
-    depth: int,
-    image: image,
-    has-image: bool,
-}
-
 export global News {
-    in property <[ArticleBlock]> article-blocks;
-    in property <string> article-title;
-    in property <string> article-note;
-    in property <[NewsItem]> items;
-    in property <string> note;
-    in property <bool> article-open;
-    callback open(string, string);
-    callback close-article();
     callback shop-home();
+    callback news-home();
     callback open-shop();
-    callback reload();
+    callback open-news();
 }
 
 export struct FamilyRow {
@@ -196,70 +170,15 @@ component GiftsPage inherits Rectangle {
     if !Web.available: Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
 }
 
-component ArticleView inherits Rectangle {
-    horizontal-stretch: 1;
-    VerticalLayout {
-        Rectangle {
-            height: 44px; background: #0b0e14;
-            Btn { x: 8px; y: 7px; text: "‹ News"; flat: true; font-size: 13px; width: 90px; height: 30px; clicked => { News.close-article(); } }
-            Text { x: 104px; width: parent.width - 120px; text: News.article-title; color: P.text; font-size: 14px; font-weight: 700; vertical-alignment: center; overflow: elide; }
-        }
-        if News.article-blocks.length == 0: Text {
-            text: News.article-note; color: P.weak; font-size: 16px; horizontal-alignment: center; vertical-alignment: center;
-        }
-        ListView {
-            for b in News.article-blocks: Rectangle {
-                property <length> column: min(760px, root.width - 48px);
-                property <length> pic-h: b.has-image && b.image.width > 0 ? column * b.image.height / b.image.width : 120px;
-                height: b.kind == 4 ? pic-h + 14px : txt.preferred-height + (b.kind == 1 ? 26px : b.kind == 3 ? 20px : 8px);
-                if b.kind == 3: Rectangle { x: (parent.width - column) / 2; y: 10px; width: column; height: 1px; background: P.line; }
-                if b.kind == 4 && b.has-image: Image {
-                    x: (parent.width - column) / 2; y: 7px; width: column; height: pic-h; source: b.image;
-                }
-                txt := Text {
-                    visible: b.kind <= 2;
-                    x: (parent.width - column) / 2 + (b.kind == 2 ? 18px + b.depth * 22px : 0px);
-                    y: b.kind == 1 ? 18px : 4px;
-                    width: column - (b.kind == 2 ? 18px + b.depth * 22px : 0px);
-                    text: (b.kind == 2 ? (b.depth == 0 ? "•  " : "–  ") : "") + b.text;
-                    color: b.kind == 1 ? P.text : #c9d1de;
-                    font-size: b.kind == 1 ? 22px : 15px;
-                    font-weight: b.kind == 1 ? 700 : 400;
-                    wrap: word-wrap;
-                }
-            }
-        }
-    }
-}
-
 component NewsPage inherits Rectangle {
     horizontal-stretch: 1;
-    property <length> card-w: 300px;
-    property <length> card-h: 280px;
-    property <length> gap: 16px;
-    property <int> cols: max(1, floor((self.width - 40px + root.gap) / (root.card-w + root.gap)));
-    if News.article-open: ArticleView { }
-    if !News.article-open && News.items.length == 0: Text {
-        text: News.note == "" ? "Loading the news..." : News.note; color: P.weak; font-size: 16px; horizontal-alignment: center; vertical-alignment: center;
-    }
-    if !News.article-open: Flickable {
-        content-width: parent.width;
-        content-height: 60px + ceil(News.items.length / root.cols) * (root.card-h + root.gap);
-        Text { x: 20px; y: 16px; text: "Latest news"; color: P.text; font-size: 22px; font-weight: 700; }
-        for n[i] in News.items: Rectangle {
-            x: 20px + mod(i, root.cols) * (root.card-w + root.gap);
-            y: 60px + floor(i / root.cols) * (root.card-h + root.gap);
-            width: root.card-w; height: root.card-h;
-            background: card-ta.has-hover ? #1d2330 : P.card; border-radius: 6px; clip: true;
-            Rectangle { x: 0; y: 0; width: parent.width; height: 169px; background: #0b0e14; }
-            if n.has-image: Image { x: 0; y: 0; width: parent.width; height: 169px; source: n.image; image-fit: cover; }
-            VerticalLayout {
-                y: 169px; height: parent.height - 169px; padding: 12px; spacing: 4px; alignment: start;
-                Text { text: (n.game != "" ? n.game + "  -  " : "") + n.category; color: P.accent-hover; font-size: 11px; font-weight: 700; overflow: elide; }
-                Text { text: n.title; color: P.text; font-size: 14px; font-weight: 700; wrap: word-wrap; max-height: 56px; overflow: elide; }
-                Text { text: n.date; color: P.weak; font-size: 11px; }
-            }
-            card-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { News.open(n.url, n.title); } }
+    if Web.available: WebPane { }
+    if !Web.available: Rectangle {
+        VerticalLayout {
+            alignment: center; spacing: 16px; padding: 40px;
+            Text { text: "Blizzard News"; color: white; font-size: 36px; horizontal-alignment: center; }
+            Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px; horizontal-alignment: center; }
+            HorizontalLayout { alignment: center; Btn { text: "Open the news in your browser"; primary: true; font-size: 16px; width: 280px; height: 46px; clicked => { News.open-news(); } } }
         }
     }
 }
@@ -271,11 +190,14 @@ export component MainWindow inherits Window {
     preferred-height: 720px;
     min-width: 900px;
     min-height: 560px;
-    background: P.bg;
+    // The flip changes the colour by one step, which repaints the whole window (see embed_place).
+    background: Web.flip ? P.bg : #0e1118;
 
     // Pressing anywhere that is not a text field takes the keyboard focus off the field that has it.
     property <int> focus-tick: FocusCtl.tick;
     changed focus-tick => { sink.focus(); }
+    // Bottom layer. Its colour moves by one step with the flip, which makes the renderer repaint the whole window.
+    Rectangle { width: parent.width; height: parent.height; background: Web.flip ? P.bg : #0e1118; }
     sink := FocusScope { }
     TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { sink.focus(); } } }
 
@@ -446,7 +368,7 @@ export component MainWindow inherits Window {
                 Rectangle { width: 16px; }
                 NavTab { text: "Games"; active: root.nav-page == 0; clicked => { root.nav-page = 0; } }
                 NavTab { text: "Shop"; active: root.nav-page == 1; clicked => { if root.nav-page == 1 { News.shop-home(); } root.nav-page = 1; } }
-                NavTab { text: "News"; active: root.nav-page == 2; clicked => { if root.nav-page == 2 { News.close-article(); } root.nav-page = 2; if News.items.length == 0 { News.reload(); } } }
+                NavTab { text: "News"; active: root.nav-page == 2; clicked => { if root.nav-page == 2 { News.news-home(); } root.nav-page = 2; } }
                 Rectangle { horizontal-stretch: 1; }
                 if root.account-text == "Log in": Btn {
                     text: "Log in"; primary: true; font-size: 14px; width: 96px; height: 32px;

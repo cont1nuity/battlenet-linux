@@ -1,7 +1,7 @@
 //! Maps the controller's state onto the Slint window and routes the window's callbacks back to it.
 use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, progress_line, PRODUCTS};
 use crate::chat::{Link, RowKind};
-use crate::{Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, NewsItem, News, AvatarChoice, PackageRow, Social};
+use crate::{Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, News, AvatarChoice, PackageRow, Social};
 use bnr_core::config::{AfterLaunch, Launcher};
 use bnr_core::install::Install;
 use bnr_core::login;
@@ -30,11 +30,8 @@ struct Models {
     chats: Rc<VecModel<FriendRow>>,
     pop: RefCell<Option<ChatsWindow>>,
     pop_msgs: Rc<VecModel<ChatMsg>>,
-    news: Rc<VecModel<NewsItem>>,
     choices: Rc<VecModel<AvatarChoice>>,
     groups: Rc<VecModel<SharedString>>,
-    news_seen: std::cell::Cell<u64>,
-    article_seen: std::cell::Cell<u64>,
     chat: Rc<VecModel<ChatMsg>>,
     inst_games: Rc<VecModel<SharedString>>,
     inst_locales: Rc<VecModel<SharedString>>,
@@ -119,52 +116,6 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     web.set_available(app.web_available());
     web.set_embedded(app.web_embedded);
     w.set_gift_count(app.gifts.map_or(0, |n| n as i32));
-    w.global::<News>().set_article_open(app.article_open);
-    if m.article_seen.replace(app.article_version) != app.article_version {
-        let news = w.global::<News>();
-        news.set_article_title(ss(app.article_title.as_str()));
-        news.set_article_note(ss(app.article_note.as_str()));
-        news.set_article_blocks(ModelRc::new(VecModel::from(
-            app.article_blocks
-                .iter()
-                .map(|e| {
-                    use crate::news::Block;
-                    let mut b = crate::ArticleBlock { kind: 0, text: "".into(), depth: 0, image: Default::default(), has_image: false };
-                    match &e.block {
-                        Block::Text(t) => b.text = ss(t.as_str()),
-                        Block::Heading(t) => (b.kind, b.text) = (1, ss(t.as_str())),
-                        Block::Item { depth, text } => (b.kind, b.depth, b.text) = (2, i32::from(*depth), ss(text.as_str())),
-                        Block::Rule => b.kind = 3,
-                        Block::Image(_) => {
-                            b.kind = 4;
-                            if let Some(img) = &e.image {
-                                (b.image, b.has_image) = (img.clone(), true);
-                            }
-                        }
-                    }
-                    b
-                })
-                .collect::<Vec<_>>(),
-        )));
-    }
-    if m.news_seen.replace(app.news_version) != app.news_version {
-        let news = w.global::<News>();
-        news.set_note(ss(app.news_note.as_str()));
-        m.news.set_vec(
-            app.news
-                .iter()
-                .map(|e| NewsItem {
-                    title: ss(e.article.title.as_str()),
-                    game: ss(e.article.game.as_str()),
-                    category: ss(e.article.category.as_str()),
-                    date: ss(e.article.date.as_str()),
-                    url: ss(e.article.url.as_str()),
-                    image: e.image.clone().unwrap_or_default(),
-                    has_image: e.image.is_some(),
-                })
-                .collect::<Vec<_>>(),
-        );
-    }
     let sel_saved = app.selected.as_ref().and_then(|n| app.account(n));
     w.set_account_text(ss(match &sel_saved {
         Some(s) => s.battletag.clone().unwrap_or_else(|| format!("Account {}", s.account_id)),
@@ -640,14 +591,6 @@ fn show_popout(app: &Rc<RefCell<App>>, main: &slint::Weak<MainWindow>, m: &Rc<Mo
     app.borrow_mut().chat.dirty = true;
     if let (Some(pw), Some(win)) = (m.pop.borrow().as_ref(), main.upgrade()) {
         let _ = pw.show();
-        // The window exists a moment after it is shown; give it the app colour then.
-        let weak = pw.as_weak();
-        slint::Timer::single_shot(Duration::from_millis(300), move || {
-            use slint::winit_030::WinitWindowAccessor;
-            if let Some(id) = weak.upgrade().and_then(|w| w.window().with_winit_window(crate::embed::x11_window_of).flatten()) {
-                let _ = crate::embed::set_background(id, 0xff0e1117);
-            }
-        });
         sync_chat(&app.borrow(), &win, m);
     }
 }
@@ -815,11 +758,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         chats: Rc::new(VecModel::default()),
         pop: RefCell::new(None),
         pop_msgs: Rc::new(VecModel::default()),
-        news: Rc::new(VecModel::default()),
         choices: Rc::new(VecModel::default()),
         groups: Rc::new(VecModel::default()),
-        news_seen: std::cell::Cell::new(u64::MAX),
-        article_seen: std::cell::Cell::new(u64::MAX),
         chat: Rc::new(VecModel::default()),
         inst_games: Rc::new(VecModel::default()),
         inst_locales: Rc::new(VecModel::default()),
@@ -827,7 +767,6 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     });
     w.set_regions(ModelRc::new(VecModel::from(bnr_core::catalog::REGIONS.iter().map(|r| ss(r.1)).collect::<Vec<_>>())));
     w.set_gs_families(ModelRc::from(m.families.clone()));
-    w.global::<News>().set_items(ModelRc::from(m.news.clone()));
     w.set_avatar_choices(ModelRc::from(m.choices.clone()));
     w.set_avatar_groups(ModelRc::from(m.groups.clone()));
     {
@@ -1352,15 +1291,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         });
     }
     {
-        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         let news = w.global::<News>();
-        let (a, wk, mm) = (app.clone(), w.as_weak(), m.clone());
-        news.on_open(move |url, title| {
-            a.borrow_mut().open_article(&url, &title);
-            if let Some(win) = wk.upgrade() {
-                sync(&a.borrow(), &win, &mm);
-            }
-        });
         let (a, wk, mm) = (app.clone(), w.as_weak(), m.clone());
         news.on_shop_home(move || {
             let mut ap = a.borrow_mut();
@@ -1371,21 +1302,16 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 sync(&a.borrow(), &win, &mm);
             }
         });
-        let (a, wk, mm) = (app.clone(), w.as_weak(), m.clone());
-        news.on_close_article(move || {
-            a.borrow_mut().article_open = false;
-            if let Some(win) = wk.upgrade() {
-                sync(&a.borrow(), &win, &mm);
-            }
+        let a = app.clone();
+        news.on_news_home(move || {
+            let mut ap = a.borrow_mut();
+            let home = ap.news_home();
+            ap.news_go(&home);
         });
         let a = app.clone();
         news.on_open_shop(move || a.borrow().open_shop());
-        news.on_reload(move || {
-            app.borrow_mut().load_news();
-            if let Some(win) = weak.upgrade() {
-                sync(&app.borrow(), &win, &m);
-            }
-        });
+        let a = app.clone();
+        news.on_open_news(move || login::open_browser(&a.borrow().news_home()));
     }
     {
         let (app, weak) = (app.clone(), w.as_weak());
@@ -1474,10 +1400,10 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 a.request_avatars();
                 let want = match win.get_nav_page() {
                     1 => Some(crate::controller::WebCtx::Shop),
+                    2 => Some(crate::controller::WebCtx::News),
                     3 => Some(crate::controller::WebCtx::Gifts),
                     _ => None,
                 };
-                a.tune_window();
                 a.web_wanted(want);
                 a.embed_tick(want.is_some() && !win.get_overlay_open());
                 a.poll_tray();

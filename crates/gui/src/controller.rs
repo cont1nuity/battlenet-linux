@@ -27,11 +27,7 @@ pub(crate) enum Msg {
     Icon(String, Option<crate::icons::RawIcon>),
     Avatar(u32, Option<crate::icons::RawIcon>),
     Web(crate::web::WebEvent),
-    News(Result<Vec<crate::news::Article>, String>),
-    NewsImage(String, Option<crate::icons::RawIcon>),
-    Article(String, Result<Vec<crate::news::Block>, String>),
     Gifts(Result<usize, String>),
-    ArticleImage(String, Option<crate::icons::RawIcon>),
     Lookup(String, Result<(), String>),
     NotInstalled(String),
     InstallInfo(String, Result<bnr_core::fresh::ProductInfo, String>),
@@ -143,9 +139,6 @@ pub(crate) struct App {
     avatar_tx: Option<tokio::sync::mpsc::UnboundedSender<u32>>,
     pub(crate) avatar_images: HashMap<u32, slint::Image>,
     avatar_asked: HashSet<u32>,
-    pub(crate) news: Vec<NewsEntry>,
-    pub(crate) news_note: String,
-    news_busy: bool,
     web: Option<crate::web::WebProc>,
     web_frames: crate::web::FrameSlot,
     /// Who is waiting for a login ticket the service was asked to make. Tickets work once, so each sign-in gets its own.
@@ -156,15 +149,8 @@ pub(crate) struct App {
     web_has_ticket: bool,
     /// What the web view shows now.
     web_ctx: Option<WebCtx>,
-    /// A news article is open in the web view.
-    pub(crate) article_open: bool,
-    /// The article being read, drawn natively.
-    article_url: Option<String>,
-    pub(crate) article_title: String,
-    pub(crate) article_note: String,
-    pub(crate) article_blocks: Vec<BlockEntry>,
-    pub(crate) article_version: u64,
     shop_url: Option<String>,
+    news_url: Option<String>,
     pub(crate) web_url: String,
     pub(crate) web_loading: bool,
     pub(crate) web_nav: (bool, bool),
@@ -179,7 +165,8 @@ pub(crate) struct App {
     /// Where the page area is, in the window's logical pixels.
     pub(crate) web_geom: Option<(f32, f32, f32, f32)>,
     embed_show: bool,
-    window_tuned: bool,
+    // Repaints still to come after the page window moved: the window system may not have settled at the first.
+    repaints: u8,
     /// The avatar picker, while it is open: the avatars on offer and the game shown.
     pub(crate) picker: Option<(crate::avatars::Catalog, usize)>,
     /// An avatar change waiting to show up in the account's own presence.
@@ -190,8 +177,6 @@ pub(crate) struct App {
     pub(crate) gifts: Option<usize>,
     gifts_due: Option<Instant>,
     gifts_busy: bool,
-    /// Bumped whenever the news list changes, so the window only rebuilds it then.
-    pub(crate) news_version: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,17 +190,8 @@ enum TicketFor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WebCtx {
     Shop,
+    News,
     Gifts,
-}
-
-pub(crate) struct BlockEntry {
-    pub(crate) block: crate::news::Block,
-    pub(crate) image: Option<slint::Image>,
-}
-
-pub(crate) struct NewsEntry {
-    pub(crate) article: crate::news::Article,
-    pub(crate) image: Option<slint::Image>,
 }
 
 pub(crate) fn state_dir() -> PathBuf {
@@ -345,22 +321,14 @@ impl App {
             avatar_tx: None,
             avatar_images: HashMap::new(),
             avatar_asked: HashSet::new(),
-            news: vec![],
-            news_note: String::new(),
-            news_busy: false,
             web: None,
             web_frames: Default::default(),
             ticket_wants: Default::default(),
             web_ticket: None,
             web_has_ticket: false,
             web_ctx: None,
-            article_open: false,
-            article_url: None,
-            article_title: String::new(),
-            article_note: String::new(),
-            article_blocks: vec![],
-            article_version: 0,
             shop_url: None,
+            news_url: None,
             web_url: String::new(),
             web_loading: false,
             web_nav: (false, false),
@@ -372,14 +340,13 @@ impl App {
             embed: None,
             web_geom: None,
             embed_show: false,
-            window_tuned: false,
+            repaints: 0,
             picker: None,
             avatar_wait: None,
             diag_due: None,
             gifts: None,
             gifts_due: None,
             gifts_busy: false,
-            news_version: 0,
         };
         let send = app.sender();
         app.avatar_tx = Some(crate::avatars::spawn(move |id, icon| send(Msg::Avatar(id, icon))));
@@ -632,50 +599,12 @@ impl App {
         self.avatar_wait = Some((id, Instant::now() + Duration::from_secs(8)));
     }
 
-    /// Reads the news in the language of the main game's region, then fetches the pictures.
-    pub(crate) fn load_news(&mut self) {
-        if self.news_busy || self.avatar_tx.is_none() {
-            return;
-        }
-        self.news_busy = true;
-        self.news_note = "Loading the news...".into();
-        self.news_version += 1;
-        let region = self.cfg.settings_of("wow").region;
-        let send = Arc::new(self.sender());
-        std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() else { return };
-            rt.block_on(async move {
-                let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
-                match crate::news::fetch(&client, &region).await {
-                    Err(e) => send(Msg::News(Err(format!("Could not load the news: {e:#}")))),
-                    Ok(list) => {
-                        let urls: Vec<String> = list.iter().map(|a| a.image.clone()).filter(|u| !u.is_empty()).collect();
-                        send(Msg::News(Ok(list)));
-                        let mut tasks = Vec::new();
-                        for url in urls {
-                            let (client, send) = (client.clone(), send.clone());
-                            tasks.push(tokio::spawn(async move {
-                                // The site resizes on request.
-                                let sized = format!("{url}?imwidth=456");
-                                let icon = async { crate::avatars::decode(&client.get(&sized).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?, 456) }.await;
-                                send(Msg::NewsImage(url, icon));
-                            }));
-                        }
-                        for t in tasks {
-                            let _ = t.await;
-                        }
-                    }
-                }
-            });
-        });
-    }
-
-    /// The web view follows the page the launcher is on: started when the shop or an article is shown, stopped a while
-    /// after both are left.
+    /// The web view follows the page the launcher is on: started when the shop, news or gifts are shown, and closed soon
+    /// after they are left, so a page nobody looks at costs no memory.
     pub(crate) fn web_wanted(&mut self, want: Option<WebCtx>) {
         let Some(ctx) = want else {
             let since = *self.web_idle_since.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_secs(30) {
+            if since.elapsed() > Duration::from_secs(2) {
                 self.forget_web();
                 self.web_started = false;
             }
@@ -684,6 +613,7 @@ impl App {
         self.web_idle_since = None;
         let url = match ctx {
             WebCtx::Shop => self.shop_url.clone().unwrap_or_else(|| self.shop_home()),
+            WebCtx::News => self.news_url.clone().unwrap_or_else(|| self.news_home()),
             WebCtx::Gifts => self.gifts_url(),
         };
         if url.is_empty() {
@@ -758,6 +688,25 @@ impl App {
         }
     }
 
+    /// Shows a news page: now when the news are on screen, otherwise when they next are.
+    pub(crate) fn news_go(&mut self, url: &str) {
+        self.news_url = Some(url.to_string());
+        if let (Some(p), Some(WebCtx::News)) = (&self.web, self.web_ctx) {
+            p.command(format!("go {url}"));
+        }
+    }
+
+    /// The news site in the language of the main game's region.
+    pub(crate) fn news_home(&self) -> String {
+        let locale = match self.cfg.settings_of("wow").region.to_lowercase().as_str() {
+            "us" => "en-us",
+            "kr" => "ko-kr",
+            "tw" => "zh-tw",
+            _ => "en-gb",
+        };
+        format!("https://news.blizzard.com/{locale}")
+    }
+
     pub(crate) fn shop_home(&self) -> String {
         let region = self.cfg.settings_of("wow").region.to_lowercase();
         // The sign-in is optional: the login window's cookies sign the shop in, and without them it stays open to everyone.
@@ -816,23 +765,13 @@ impl App {
                 }
             }
         }
+        if self.repaints > 0 {
+            self.repaints -= 1;
+            let web = win.global::<crate::Web>();
+            web.set_flip(!web.get_flip());
+        }
         self.embed_show = show;
         self.embed_place();
-    }
-
-    /// Once the window exists: its exposed parts take the app's colour while it is resized, instead of black.
-    pub(crate) fn tune_window(&mut self) {
-        if self.window_tuned || !crate::x11_embed() {
-            return;
-        }
-        use slint::winit_030::WinitWindowAccessor;
-        let Some(win) = self.win.upgrade() else { return };
-        if let Some(id) = win.window().with_winit_window(crate::embed::x11_window_of).flatten() {
-            self.window_tuned = true;
-            if let Err(e) = crate::embed::set_background(id, 0xff0e1117) {
-                login::note_chat(&format!("window: {e:#}"));
-            }
-        }
     }
 
     /// Moves the page window to the page area. Called as soon as the area changes, so the two never disagree for a frame.
@@ -846,9 +785,11 @@ impl App {
             login::note_chat(&format!("web view: {err:#}"));
         }
         if was != e.visible() {
-            // Whatever the page window covered was never repainted under it; changing the pane's colour makes the window redraw it.
+            // The window system draws nothing under the page window, so whatever it covered or uncovered is stale; the
+            // window background changes with the flip, which makes the whole window repaint.
             let web = win.global::<crate::Web>();
             web.set_flip(!web.get_flip());
+            self.repaints = 5;
         }
     }
 
@@ -868,45 +809,6 @@ impl App {
 
     pub(crate) fn web_available(&self) -> bool {
         self.web.is_some() || login::web_helper().is_some()
-    }
-
-    /// Shows an article of the news site, read and drawn by the launcher.
-    pub(crate) fn open_article(&mut self, url: &str, title: &str) {
-        if !url.starts_with("https://news.blizzard.com/") {
-            return;
-        }
-        self.article_url = Some(url.to_string());
-        self.article_open = true;
-        self.article_title = title.to_string();
-        self.article_note = "Loading the article...".into();
-        self.article_blocks.clear();
-        self.article_version += 1;
-        let (url, send) = (url.to_string(), Arc::new(self.sender()));
-        std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() else { return };
-            rt.block_on(async move {
-                let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
-                match crate::news::fetch_body(&client, &url).await {
-                    Err(e) => send(Msg::Article(url, Err(format!("Could not load the article: {e:#}")))),
-                    Ok(blocks) => {
-                        let pictures: Vec<String> = blocks.iter().filter_map(|b| if let crate::news::Block::Image(u) = b { Some(u.clone()) } else { None }).collect();
-                        send(Msg::Article(url.clone(), Ok(blocks)));
-                        let mut tasks = Vec::new();
-                        for pic in pictures {
-                            let (client, send, url) = (client.clone(), send.clone(), url.clone());
-                            tasks.push(tokio::spawn(async move {
-                                let sized = if pic.contains("akamaized.net") { format!("{pic}?imwidth=900") } else { pic.clone() };
-                                let icon = async { crate::avatars::decode(&client.get(&sized).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?, 900) }.await;
-                                send(Msg::ArticleImage(format!("{url}\n{pic}"), icon));
-                            }));
-                        }
-                        for t in tasks {
-                            let _ = t.await;
-                        }
-                    }
-                }
-            });
-        });
     }
 
     pub(crate) fn current_web_url(&self) -> Option<String> {
@@ -1160,6 +1062,7 @@ impl App {
                     crate::web::WebEvent::Url(u) => {
                         match self.web_ctx {
                             Some(WebCtx::Shop) => self.shop_url = Some(u.clone()).filter(|u| u.contains("shop.battle.net")),
+                            Some(WebCtx::News) => self.news_url = Some(u.clone()).filter(|u| u.starts_with("https://news.blizzard.com/")),
                             Some(WebCtx::Gifts) | None => {}
                         }
                         self.web_url = u;
@@ -1179,17 +1082,6 @@ impl App {
                         self.chat.dirty = true;
                     }
                 }
-                Msg::News(r) => {
-                    self.news_busy = false;
-                    self.news_version += 1;
-                    match r {
-                        Ok(list) => {
-                            self.news_note.clear();
-                            self.news = list.into_iter().map(|article| NewsEntry { article, image: None }).collect();
-                        }
-                        Err(e) => self.news_note = e,
-                    }
-                }
                 Msg::Gifts(r) => {
                     self.gifts_busy = false;
                     self.gifts_due = Some(Instant::now() + Duration::from_secs(600));
@@ -1201,40 +1093,6 @@ impl App {
                             self.gifts = Some(n);
                         }
                         Err(e) => login::note_chat(&format!("gifts: {e}")),
-                    }
-                }
-                Msg::Article(url, r) => {
-                    if self.article_url.as_deref() != Some(url.as_str()) {
-                        continue;
-                    }
-                    self.article_version += 1;
-                    match r {
-                        Ok(blocks) => {
-                            self.article_note.clear();
-                            self.article_blocks = blocks.into_iter().map(|block| BlockEntry { block, image: None }).collect();
-                        }
-                        Err(e) => self.article_note = e,
-                    }
-                }
-                Msg::ArticleImage(key, img) => {
-                    let Some((url, pic)) = key.split_once('\n') else { continue };
-                    if let (Some(img), true) = (img, self.article_url.as_deref() == Some(url)) {
-                        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.w, img.h);
-                        let image = slint::Image::from_rgba8(buf);
-                        for e in self.article_blocks.iter_mut().filter(|e| matches!(&e.block, crate::news::Block::Image(u) if u == pic)) {
-                            e.image = Some(image.clone());
-                        }
-                        self.article_version += 1;
-                    }
-                }
-                Msg::NewsImage(url, img) => {
-                    if let Some(img) = img {
-                        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.w, img.h);
-                        let image = slint::Image::from_rgba8(buf);
-                        for e in self.news.iter_mut().filter(|e| e.article.image == url) {
-                            e.image = Some(image.clone());
-                        }
-                        self.news_version += 1;
                     }
                 }
                 Msg::Icon(key, img) => {

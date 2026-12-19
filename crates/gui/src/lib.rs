@@ -6,7 +6,6 @@ mod embed;
 mod gifts;
 mod help;
 mod icons;
-mod news;
 mod tray;
 mod ui;
 mod web;
@@ -32,23 +31,10 @@ fn prefer_x11() -> Option<Option<std::ffi::OsString>> {
     Some(saved)
 }
 
-/// Opaque windows drawn by the software renderer. The GL renderer opens windows with an alpha channel on X11, and
-/// a window that is being resized then shows the desktop through the strip it has not drawn into yet; a plain
-/// 24-bit window shows its own background colour there instead (see `embed::set_background`).
-/// `SLINT_BACKEND` still wins, for anyone who wants another renderer.
-fn opaque_windows() -> Result<(), slint::PlatformError> {
-    let mut selector = slint::BackendSelector::new().with_winit_window_attributes_hook(|attrs| attrs.with_transparent(false));
-    if std::env::var_os("SLINT_BACKEND").is_none() {
-        selector = selector.backend_name("winit".into()).renderer_name("software".into());
-    }
-    selector.select()
-}
-
 pub fn run() -> Result<(), slint::PlatformError> {
     log_panics();
     let _ = slint::set_xdg_app_id("bnr");
     let wayland = prefer_x11();
-    opaque_windows()?;
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), true)));
     app.borrow_mut().start_social();
@@ -70,7 +56,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
 /// Opens the window with chat events already applied and no network, for previews and screenshots.
 pub fn run_preview(events: Vec<bnr_core::social::Event>) -> Result<(), slint::PlatformError> {
-    opaque_windows()?;
+    let embed = prefer_x11().is_some();
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), false)));
     {
@@ -81,7 +67,27 @@ pub fn run_preview(events: Vec<bnr_core::social::Event>) -> Result<(), slint::Pl
     }
     let _timer = ui::wire(&win, &app);
     win.global::<Social>().set_open(true);
-    win.run()
+    // For screenshots: `BNR_PREVIEW_POPOUT=1` opens the Chats and Groups window, `BNR_PREVIEW_TABS=<page>` visits that tab (1 shop, 2 news) and comes back.
+    let weak = win.as_weak();
+    if std::env::var_os("BNR_PREVIEW_POPOUT").is_some() {
+        slint::Timer::single_shot(std::time::Duration::from_secs(2), move || {
+            if let Some(w) = weak.upgrade() {
+                w.global::<Social>().invoke_toggle_chats();
+            }
+        });
+    }
+    let weak = win.as_weak();
+    if let Some(page) = std::env::var("BNR_PREVIEW_TABS").ok().and_then(|v| v.parse::<i32>().ok()) {
+        slint::Timer::single_shot(std::time::Duration::from_secs(2), {
+            let weak = weak.clone();
+            move || weak.upgrade().iter().for_each(|w| w.set_nav_page(page))
+        });
+        slint::Timer::single_shot(std::time::Duration::from_secs(14), move || weak.upgrade().iter().for_each(|w| w.set_nav_page(0)));
+    }
+    win.show()?;
+    X11_EMBED.store(embed, std::sync::atomic::Ordering::Relaxed);
+    slint::run_event_loop_until_quit()?;
+    win.hide()
 }
 
 /// Keeps a record of any crash next to the other state files, so it can be reported.

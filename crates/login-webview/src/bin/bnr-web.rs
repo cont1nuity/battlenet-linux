@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use webkit2gtk::{
     CookieManagerExt, CookiePersistentStorage, HardwareAccelerationPolicy, LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType, SettingsExt, URIRequest, URIRequestExt,
-    WebContext, WebView, WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
+    UserContentInjectedFrames, UserContentManagerExt, UserStyleLevel, UserStyleSheet, WebContext, WebView, WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
 };
 
 /// What the official launcher's browser calls itself; with it the shop starts the sign-in the launcher answers.
@@ -172,6 +172,19 @@ fn main() {
         if std::env::var_os("BNR_WEB_ST").is_some_and(|t| !t.is_empty()) {
             s.set_user_agent(Some(USER_AGENT));
         }
+    }
+
+    // The news site has its own top bar, which the launcher's tabs make redundant, and a row of featured cards that does not
+    // scale down with the launcher's window; the list below it does.
+    // No allow list: no other page has such an element.
+    if let Some(content) = view.user_content_manager() {
+        content.add_style_sheet(&UserStyleSheet::new(
+            "blz-nav, blz-news-featured-cards { display: none !important; }",
+            UserContentInjectedFrames::TopFrame,
+            UserStyleLevel::User,
+            &[],
+            &[],
+        ));
     }
 
     // Embedded, the page lives in a window the launcher moves into its own (see `embed` in the launcher).
