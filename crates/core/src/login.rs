@@ -313,6 +313,48 @@ pub fn finish_login(game: &Game, name: &str, input: &str) -> Result<Saved> {
     store_game_token(game, name, &game_token)
 }
 
+/// The region a login token belongs to: its prefix ("EU-...").
+fn region_of(token: &str) -> String {
+    token.split('-').next().unwrap_or("eu").to_lowercase()
+}
+
+/// Takes the token (or the address it ends up in) and keeps it as the app login, with no game involved: chat, the
+/// friends list and the shop need nothing else. A game's own login is made from it when the game starts.
+pub fn finish_app_login(input: &str) -> Result<()> {
+    let token = parse_token(input)?;
+    write_chat_token(&region_of(&token), &token)
+}
+
+/// The regions that have an app login saved (`chat-<region>.token`).
+fn chat_regions_in(dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut regions: Vec<String> = rd.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("chat-")?.strip_suffix(".token").map(String::from))).collect();
+    regions.sort();
+    regions
+}
+
+/// The region of the saved app login, if there is one.
+pub fn saved_chat_region() -> Option<String> {
+    chat_regions_in(&state_dir()).into_iter().next()
+}
+
+/// Forgets the app login and everything kept with it (the games' saved logins and the web session), with no game needed.
+pub fn clear_app_login() {
+    clear_app_login_in(&state_dir());
+}
+
+fn clear_app_login_in(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if (name.starts_with("chat-") && name.ends_with(".token")) || (name.starts_with("login-") && name.ends_with(".json")) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir.join("webview"));
+}
+
 pub fn chat_logout(region: &str) {
     let _ = std::fs::remove_file(chat_token_path(region));
 }
@@ -367,10 +409,9 @@ fn device_id() -> Result<String> {
     Ok(id)
 }
 
-/// One line in the chat log (`chat.log` in the logs folder), for finding out why a session ended.
-pub fn note_chat(line: &str) {
+fn append_log(file: &str, line: &str) {
     use std::io::Write;
-    let path = logs_dir().join("chat.log");
+    let path = logs_dir().join(file);
     // Start over when it gets long.
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
         let _ = std::fs::remove_file(&path);
@@ -378,6 +419,17 @@ pub fn note_chat(line: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
     }
+}
+
+/// One line in the chat log (`chat.log` in the logs folder), for finding out why a session ended.
+pub fn note_chat(line: &str) {
+    append_log("chat.log", line);
+}
+
+/// One line in `launcher.log`: how the launcher started and how a login went. It is written even when the login
+/// window never starts, so a report always has something to go on. Tokens are blanked.
+pub fn note_launcher(line: &str) {
+    append_log("launcher.log", &redact_tokens(line));
 }
 
 /// What the social connection needs to sign in. Chat is a session of its own, so it runs alongside the game.
@@ -652,6 +704,23 @@ mod tests {
         let clean = redact_tokens(&text);
         assert!(!clean.contains("0123456789abcdef"), "{clean}");
         assert!(clean.contains("x=1 failed") && clean.contains("exit 0: token captured"), "{clean}");
+    }
+
+    #[test]
+    fn a_token_names_its_region_and_saved_logins_are_found_by_file_name() {
+        assert_eq!(region_of(TOKEN), "eu");
+        assert_eq!(region_of("US-0123456789abcdef0123456789abcdef-1"), "us");
+        let d = tempfile::tempdir().unwrap();
+        for f in ["chat-us.token", "chat-eu.tmp", "login-wow.json", "chat.log"] {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        assert_eq!(chat_regions_in(d.path()), ["us"]);
+        assert!(chat_regions_in(&d.path().join("missing")).is_empty());
+        std::fs::create_dir_all(d.path().join("webview")).unwrap();
+        clear_app_login_in(d.path());
+        let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["chat-eu.tmp", "chat.log"], "tokens, saved logins and the web session go; logs stay");
     }
 
     #[test]
