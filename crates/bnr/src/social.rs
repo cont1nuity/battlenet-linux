@@ -1,0 +1,1549 @@
+//! Friends, presence and whispers over the game service, as the Battle.net app uses them.
+//!
+//! Service layouts come from the public v2 client protocol descriptions (TrinityCore's `Client/api`). Calls name
+//! their service by hash in the frame header and the server answers the same way, so no bind step is needed.
+use crate::bgs::{self, SVC_AUTH_LISTENER, SVC_AUTH_LISTENER_NAME, SVC_AUTHENTICATION};
+use crate::wire::{Header, MAX_BODY, MAX_HEADER, Msg, Writer, frame, frame_with};
+use anyhow::{Context, Result, anyhow, bail};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+const SVC_FRIENDS: u32 = 0x5869_be8c;
+const SVC_FRIENDS_LISTENER: [u32; 2] = [0xdbc0_1a89, 0xf36d_2a3c];
+const SVC_PRESENCE: u32 = 0x138d_200c;
+const SVC_PRESENCE_LISTENER: [u32; 2] = [0xf472_9709, 0x848f_5470];
+const SVC_WHISPER: u32 = 0xfee1_aa14;
+const SVC_SESSION: u32 = 0x7b37_d770;
+const SVC_WHISPER_LISTENER: [u32; 2] = [0x6261_5e21, 0x2a6f_55f4];
+
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
+const RENEW_EVERY: Duration = Duration::from_secs(15 * 60);
+const MAX_PAGES: usize = 50;
+const PRESENCE_CHUNK: usize = 200;
+const MAX_TEXT: usize = 2000;
+
+/// A login token; printing it shows nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Friend {
+    pub id: u64,
+    pub battletag: String,
+    pub name: Option<String>,
+    pub note: Option<String>,
+    /// In the Favorites group.
+    pub favorite: bool,
+    /// A Real ID friend (the full name is known), not only a BattleTag one.
+    pub real_id: bool,
+}
+
+impl Friend {
+    pub fn display(&self) -> &str {
+        self.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&self.battletag)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invite {
+    pub id: u64,
+    pub name: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Status {
+    #[default]
+    Offline,
+    Online,
+    Away,
+    Busy,
+}
+
+/// One presence field as the service reports it.
+#[derive(Debug, Clone, PartialEq)]
+struct Field {
+    title: u32,
+    group: u32,
+    field: u32,
+    /// Which game account of the account a field belongs to (group 2); 0 for the account itself.
+    unique: u64,
+    value: Value,
+    deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    None,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chat {
+    pub peer: u64,
+    pub from: u64,
+    pub text: String,
+    /// Server time of the message in microseconds; also its place in the conversation.
+    pub time_us: u64,
+    pub position: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// Signed in; the friends list follows.
+    Online { account: u64, battletag: Option<String> },
+    /// The service wants a web security check; a login window is open for it.
+    Verifying,
+    Friends(Vec<Friend>),
+    FriendAdded(Friend),
+    FriendRemoved(u64),
+    Received(Vec<Invite>),
+    Sent(Vec<Invite>),
+    ReceivedAdded(Invite),
+    ReceivedRemoved(u64),
+    SentAdded(Invite),
+    SentRemoved(u64),
+    /// What a friend is doing now; sent whenever it changes.
+    Presence { account: u64, status: Status, activity: Option<String>, avatar: Option<u32>, last_online: Option<u64>, game: Option<String> },
+    Whisper(Chat),
+    History { peer: u64, messages: Vec<Chat> },
+    /// Conversations the service already knows: peer account and BattleTag.
+    Conversations(Vec<(u64, String)>),
+    /// Conversations with messages not read yet, each with the time up to which the account has read them.
+    Unread(Vec<(u64, u64)>),
+    /// When each conversation last had a message, in microseconds.
+    LastMessages(Vec<(u64, u64)>),
+    Typing { peer: u64, typing: bool },
+    /// A request failed; the connection is still up.
+    Failed(String),
+    /// The connection is gone; it is retried unless the saved login was refused.
+    Offline { reason: String, retrying: bool },
+    /// The login token the service made for a game, answering `Command::GameToken`.
+    GameToken { title: u64, token: Result<Secret, String> },
+}
+
+#[derive(Debug, Clone)]
+pub enum Command {
+    Send { to: u64, text: String },
+    History { peer: u64 },
+    Typing { peer: u64, typing: bool },
+    MarkRead { peer: u64 },
+    /// Sets the account's own avatar, by its id in Blizzard's avatar list.
+    SetAvatar { id: u32 },
+    /// Puts a friend into the Favorites group or takes them out.
+    SetFavorite { id: u64, on: bool },
+    /// Asks a BattleTag friend to become a Real ID friend.
+    RealId { id: u64 },
+    AddFriend { battletag: String },
+    Accept { id: u64, level: u32 },
+    Decline { id: u64 },
+    Revoke { id: u64 },
+    Remove { account: u64 },
+    SetStatus(Status),
+    /// Ask for a login token for a game (its program code), as the app does before it starts one.
+    GameToken { title: u64 },
+    Stop,
+}
+
+/// Answers the service's web security check: opens the address, returns the token the page ends with.
+pub type Challenge = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
+
+/// What it takes to sign in; the token is the saved login and is never printed.
+#[derive(Clone)]
+pub struct Credentials {
+    pub token: String,
+    pub region: String,
+    pub build: u64,
+    pub program: u64,
+    pub platform: String,
+    pub locale: String,
+    pub challenge: Option<Challenge>,
+    /// Identifies this installation to the service, which remembers it once a security check was passed.
+    pub device_id: String,
+    /// Ask for a fresh login token now and then (answered by `Event::GameToken`), so the saved one never goes stale.
+    pub renew: bool,
+    /// Where the newest saved token is read from at every (re)connect, so a reconnect never uses an old one.
+    pub token_source: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials").field("region", &self.region).field("program", &self.program).finish_non_exhaustive()
+    }
+}
+
+/// A running connection; dropping it stops the thread.
+pub struct Social {
+    tx: UnboundedSender<Command>,
+}
+
+impl Social {
+    /// Starts the connection on its own thread. Events arrive through `emit`, from that thread.
+    pub fn start(creds: Credentials, emit: impl Fn(Event) + Send + Sync + 'static) -> Social {
+        let (tx, rx) = unbounded_channel();
+        let emit: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(emit);
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                emit(Event::Offline { reason: "could not start the network runtime".into(), retrying: false });
+                return;
+            };
+            rt.block_on(supervise(creds, rx, emit));
+        });
+        Social { tx }
+    }
+
+    pub fn send(&self, c: Command) {
+        let _ = self.tx.send(c);
+    }
+}
+
+impl Drop for Social {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Command::Stop);
+    }
+}
+
+/// Signs in as the app and asks for a game's login token, then disconnects. Blocks; call it off the UI thread.
+pub fn fetch_game_token(creds: Credentials, title: u64) -> Result<Secret> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let social = Social::start(creds, move |e| {
+        let _ = tx.send(e);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left).map_err(|_| anyhow!("the service took too long to answer"))? {
+            Event::Online { .. } => social.send(Command::GameToken { title }),
+            Event::GameToken { title: t, token } if t == title => return token.map_err(|e| anyhow!(e)),
+            Event::Offline { reason, retrying: false } => bail!(reason),
+            _ => {}
+        }
+    }
+}
+
+/// Why a session ended.
+enum End {
+    Stopped,
+    /// Worth another try after a pause.
+    Lost(anyhow::Error),
+    /// The service refused the saved login; retrying cannot help.
+    Refused(String),
+}
+
+async fn supervise(creds: Credentials, mut cmds: UnboundedReceiver<Command>, emit: Arc<dyn Fn(Event) + Send + Sync>) {
+    let mut wait = 3u64;
+    loop {
+        let started = std::time::Instant::now();
+        match connect_and_run(&creds, &mut cmds, &*emit).await {
+            End::Stopped => return,
+            End::Refused(reason) => {
+                emit(Event::Offline { reason, retrying: false });
+                return;
+            }
+            End::Lost(e) => {
+                emit(Event::Offline { reason: format!("{e:#}"), retrying: true });
+                if started.elapsed() > Duration::from_secs(120) {
+                    wait = 3;
+                }
+                // Commands sent while offline are dropped; a stop must still be honoured during the pause.
+                let sleep = tokio::time::sleep(Duration::from_secs(wait));
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        () = &mut sleep => break,
+                        c = cmds.recv() => match c {
+                            None | Some(Command::Stop) => return,
+                            Some(_) => emit(Event::Failed("not connected".into())),
+                        },
+                    }
+                }
+                wait = (wait * 2).min(60);
+            }
+        }
+    }
+}
+
+async fn connect_and_run(creds: &Credentials, cmds: &mut UnboundedReceiver<Command>, emit: &(dyn Fn(Event) + Send + Sync)) -> End {
+    let mut creds = creds.clone();
+    if let Some(t) = creds.token_source.as_ref().and_then(|f| f()) {
+        creds.token = t;
+    }
+    let creds = &creds;
+    let tls = match tokio::time::timeout(Duration::from_secs(30), bgs::connect_tls(&creds.region)).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return End::Lost(e),
+        Err(_) => return End::Lost(anyhow!("the service took too long to answer")),
+    };
+    run(tls, creds, cmds, emit).await
+}
+
+// ---------- frame reader ----------
+
+type Frame = Result<(Header, Vec<u8>)>;
+
+async fn read_frames<R: tokio::io::AsyncRead + Unpin>(mut r: R, out: UnboundedSender<Frame>) {
+    loop {
+        let one = async {
+            let mut len = [0u8; 2];
+            r.read_exact(&mut len).await.context("connection to the service closed")?;
+            let n = usize::from(len[0]) << 8 | usize::from(len[1]);
+            if n == 0 || n > MAX_HEADER {
+                bail!("bad header length {n}");
+            }
+            let mut hb = vec![0u8; n];
+            r.read_exact(&mut hb).await.context("connection to the service closed")?;
+            let h = Header::parse(&hb)?;
+            if h.size > MAX_BODY {
+                bail!("frame body too large");
+            }
+            let mut body = vec![0u8; h.size];
+            r.read_exact(&mut body).await.context("connection to the service closed")?;
+            Ok((h, body))
+        };
+        let frame = one.await;
+        let failed = frame.is_err();
+        if out.send(frame).is_err() || failed {
+            return;
+        }
+    }
+}
+
+// ---------- session ----------
+
+enum Pending {
+    Silent(&'static str),
+    Session,
+    Friends,
+    Received { first: bool },
+    Sent { first: bool },
+    WhisperSubscribe,
+    SendWhisper { peer: u64 },
+    History { peer: u64 },
+    GameToken { title: u64 },
+    Favorite { id: u64, on: bool },
+}
+
+struct Conn<W> {
+    w: W,
+    next_token: u64,
+    pending: HashMap<u64, Pending>,
+    friends: Vec<Friend>,
+    received: Vec<Invite>,
+    sent: Vec<Invite>,
+    me: u64,
+    /// Instance id the service gave this connection.
+    ciid: Option<String>,
+    presence: HashMap<u64, PresenceState>,
+    presence_seen: std::collections::HashSet<u64>,
+}
+
+fn trace(line: std::fmt::Arguments) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("BNR_SOCIAL_TRACE").is_some()) {
+        eprintln!("social: {line}");
+    }
+}
+
+impl<W: AsyncWrite + Unpin> Conn<W> {
+    async fn call(&mut self, hash: u32, method: u64, body: &[u8], p: Pending) -> Result<()> {
+        let token = self.next_token;
+        trace(format_args!("-> {hash:08x} method {method} token {token} ({} bytes)", body.len()));
+        self.next_token += 1;
+        self.pending.insert(token, p);
+        self.w.write_all(&frame_with(method, token, Some(hash), self.ciid.as_deref(), body)).await.context("sending to the service")?;
+        Ok(())
+    }
+}
+
+fn uid_body(field: u32, id: u64) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.varint(field, id);
+    w.0
+}
+
+fn continuation(field: u32, c: u64) -> Vec<u8> {
+    uid_body(field, c)
+}
+
+fn parse_friend(m: &Msg) -> Result<Friend> {
+    let battletag = m.opt_string(3)?.unwrap_or_default();
+    // Groups are a friend attribute; group 1 is Favorites (0 means it was left again).
+    let mut favorite = false;
+    for a in m.messages(5)? {
+        if a.opt_string(1)?.is_some_and(|n| n.eq_ignore_ascii_case("group_membership")) {
+            favorite |= a.opt_message(2)?.and_then(|v| v.opt_uint(6).ok().flatten()).is_some_and(|g| g & 1 == 1);
+        }
+    }
+    Ok(Friend { id: m.uint(1, None)?, battletag, name: m.opt_string(4)?, note: m.opt_string(7)?.filter(|n| !n.is_empty()), favorite, real_id: m.opt_uint(2)? == Some(2) })
+}
+
+fn user_name(m: &Msg) -> Result<String> {
+    Ok(m.opt_string(2)?.filter(|s| !s.is_empty()).or(m.opt_string(3)?).unwrap_or_default())
+}
+
+fn parse_received(m: &Msg) -> Result<Invite> {
+    let who = m.opt_message(2)?.map(|u| user_name(&u)).transpose()?.unwrap_or_default();
+    Ok(Invite { id: m.uint(1, None)?, name: who, note: None })
+}
+
+fn parse_sent(m: &Msg) -> Result<Invite> {
+    Ok(Invite { id: m.uint(1, None)?, name: m.opt_string(2)?.unwrap_or_default(), note: m.opt_string(7)?.filter(|n| !n.is_empty()) })
+}
+
+fn parse_value(m: &Msg) -> Result<Value> {
+    Ok(if let Some(v) = m.opt_uint(1)? {
+        Value::Bool(v != 0)
+    } else if let Some(v) = m.opt_uint(2)? {
+        Value::Int(v as i64)
+    } else if let Some(v) = m.opt_uint(3)? {
+        Value::Float(f64::from_bits(v))
+    } else if let Some(s) = m.opt_string(4).ok().flatten() {
+        Value::Text(s)
+    } else if let Some(b) = m.opt_bytes(5)? {
+        Value::Blob(b.to_vec())
+    } else if let Some(v) = m.opt_uint(6)? {
+        Value::Uint(v)
+    } else {
+        Value::None
+    })
+}
+
+fn parse_presence(state: &Msg) -> Result<(u64, Vec<Field>)> {
+    let account = state.uint(1, None)?;
+    let mut fields = Vec::new();
+    for f in state.messages(3)? {
+        let key = f.opt_message(1)?.unwrap_or_default();
+        let value = match f.opt_message(2)? {
+            Some(v) => parse_value(&v)?,
+            None => Value::None,
+        };
+        fields.push(Field {
+            title: key.opt_uint(1)?.unwrap_or(0) as u32,
+            group: key.opt_uint(2)?.unwrap_or(0) as u32,
+            field: key.opt_uint(3)?.unwrap_or(0) as u32,
+            unique: key.opt_uint(4)?.unwrap_or(0),
+            value,
+            deleted: f.opt_uint(3)?.unwrap_or(0) != 0,
+        });
+    }
+    Ok((account, fields))
+}
+
+fn parse_whisper(w: &Msg, peer_of: impl Fn(u64, u64) -> u64) -> Result<Chat> {
+    let id = w.opt_message(1)?.unwrap_or_default();
+    let (from, to) = (w.opt_uint(2)?.unwrap_or(0), w.opt_uint(3)?.unwrap_or(0));
+    let mut text = w.opt_string(5)?.unwrap_or_default();
+    if text.len() > MAX_TEXT * 4 {
+        text.truncate(text.floor_char_boundary(MAX_TEXT * 4));
+    }
+    Ok(Chat { peer: peer_of(from, to), from, text, time_us: id.opt_uint(1)?.unwrap_or(0), position: id.opt_uint(2)?.unwrap_or(0) })
+}
+
+async fn run<S>(stream: S, creds: &Credentials, cmds: &mut UnboundedReceiver<Command>, emit: &(dyn Fn(Event) + Send + Sync)) -> End
+where
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let me: u64 = match creds.token.rsplit('-').next().and_then(|s| s.parse().ok()).filter(|&o| o > 0) {
+        Some(m) => m,
+        None => return End::Refused("the saved login has no account number".into()),
+    };
+    let (r, w) = tokio::io::split(stream);
+    let (ftx, mut frx) = unbounded_channel::<Frame>();
+    let reader = tokio::spawn(read_frames(r, ftx));
+    let mut c = Conn { w, next_token: 1, pending: HashMap::new(), friends: vec![], received: vec![], sent: vec![], me, ciid: None, presence: HashMap::new(), presence_seen: Default::default() };
+    let end = session(&mut c, creds, cmds, &mut frx, emit).await;
+    reader.abort();
+    end
+}
+
+async fn next_frame(frx: &mut UnboundedReceiver<Frame>) -> Result<(Header, Vec<u8>)> {
+    frx.recv().await.unwrap_or_else(|| Err(anyhow!("connection to the service closed")))
+}
+
+async fn session<W: AsyncWrite + Unpin>(c: &mut Conn<W>, creds: &Credentials, cmds: &mut UnboundedReceiver<Command>, frx: &mut UnboundedReceiver<Frame>, emit: &(dyn Fn(Event) + Send + Sync)) -> End {
+    macro_rules! lost {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return End::Lost(e.into()),
+            }
+        };
+    }
+    // Connect, bindless.
+    let mut connect = Writer::default();
+    connect.varint(3, 1);
+    lost!(c.w.write_all(&frame(1, 0, None, &connect.0)).await);
+    let (h, reply) = lost!(tokio::time::timeout(Duration::from_secs(20), next_frame(frx)).await.map_err(|_| anyhow!("the service took too long to answer")).and_then(|r| r));
+    c.ciid = Msg::parse(&reply).ok().and_then(|m| m.opt_string(9).ok().flatten()).filter(|s| s.len() <= 128 && s.chars().all(|ch| ch.is_ascii_graphic()));
+    trace(format_args!("connected, instance id {}", if c.ciid.is_some() { "present" } else { "absent" }));
+    if h.status != 0 {
+        return End::Lost(anyhow!("the service refused the connection (status {})", h.status));
+    }
+
+    let mut logon = Writer::default();
+    logon.varint(1, creds.program);
+    logon.string(2, &creds.platform);
+    logon.string(3, &creds.locale);
+    logon.varint(4, creds.build);
+    logon.message(10, |w| {
+        w.string(1, &creds.token);
+        if !creds.device_id.is_empty() {
+            w.string(3, &creds.device_id);
+        }
+    });
+    lost!(c.call(SVC_AUTHENTICATION, 1, &logon.0, Pending::Silent("logon")).await);
+
+    let battletag;
+    let game_account: Option<Vec<u8>>;
+    let mut logon_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut keepalive = tokio::time::interval(KEEPALIVE_EVERY);
+    keepalive.tick().await;
+    loop {
+        let (h, body) = lost!(tokio::time::timeout_at(logon_deadline, next_frame(frx)).await.map_err(|_| anyhow!("the service took too long to log in")).and_then(|r| r));
+        trace(format_args!("<- (logon) service {} hash {:?} method {} token {} status {}", h.service, h.hash, h.method & 0x3fff_ffff, h.token, h.status));
+        // The service wants a web security check, which the login window answers; the connection waits meanwhile.
+        if !h.is_response() && h.method & 0x3fff_ffff == 4 && matches!(h.hash, Some(SVC_AUTH_LISTENER | SVC_AUTH_LISTENER_NAME)) {
+            let url = Msg::parse(&body).ok().and_then(|m| m.opt_bytes(3).ok().flatten().map(|b| String::from_utf8_lossy(b).into_owned())).unwrap_or_default();
+            let Some(solve) = creds.challenge.clone().filter(|_| trusted_challenge_url(&url)) else {
+                return End::Refused("the service wants a security check this client cannot do; log in again".into());
+            };
+            emit(Event::Verifying);
+            let mut window = tokio::task::spawn_blocking(move || solve(&url));
+            let token = loop {
+                tokio::select! {
+                    r = &mut window => break r,
+                    _ = keepalive.tick() => {
+                        let t = c.next_token;
+                        c.next_token += 1;
+                        lost!(c.w.write_all(&frame(5, t, None, &[])).await);
+                    }
+                }
+            };
+            let token = match token {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => return End::Refused(format!("the security check was not completed: {e:#}")),
+                Err(e) => return End::Lost(anyhow!("security check: {e}")),
+            };
+            // The same call the app makes: hand the service the token the check ended with.
+            let mut verify = Writer::default();
+            verify.bytes(1, token.as_bytes());
+            lost!(c.call(SVC_AUTHENTICATION, 2, &verify.0, Pending::Silent("security check")).await);
+            logon_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            continue;
+        }
+        if h.is_response() {
+            c.pending.remove(&h.token);
+            if h.status != 0 {
+                return End::Refused(format!("the service refused the saved login (status {}); log in again", h.status));
+            }
+            continue;
+        }
+        if matches!(h.hash, Some(SVC_AUTH_LISTENER | SVC_AUTH_LISTENER_NAME)) && h.method & 0x3fff_ffff == 1 {
+            let result = lost!(Msg::parse(&body));
+            let status = lost!(result.uint(1, Some(0)));
+            if status != 0 {
+                return End::Refused(format!("the service refused the saved login (status {status}); log in again"));
+            }
+            let record = lost!(result.message(2));
+            if lost!(record.uint(1, None)) != c.me {
+                return End::Refused("the service signed in as a different account".into());
+            }
+            game_account = record.repeated_bytes(2).ok().and_then(|v| v.first().map(|b| b.to_vec()));
+            battletag = record.bytes(3).ok().filter(|b| b.len() <= 256).and_then(|b| std::str::from_utf8(b).ok()).and_then(bgs::valid_battletag);
+            break;
+        }
+    }
+    emit(Event::Online { account: c.me, battletag });
+
+    // The app opens a session for the game account the logon names; presence and chat are routed through its instance id.
+    let mut create = Writer::default();
+    if let Some(g) = game_account.as_deref() {
+        create.bytes(1, g);
+    }
+    lost!(c.call(SVC_SESSION, 1, &create.0, Pending::Session).await);
+
+    let mut renew = tokio::time::interval(RENEW_EVERY);
+    loop {
+        tokio::select! {
+            _ = renew.tick(), if creds.renew => {
+                lost!(c.call(SVC_AUTHENTICATION, 3, &uid_body(1, creds.program), Pending::GameToken { title: creds.program }).await);
+            }
+            f = next_frame(frx) => {
+                let (h, body) = lost!(f);
+                if let Err(e) = handle(c, &h, &body, emit).await {
+                    if let Some(end) = e.downcast_ref::<Closed>() {
+                        return End::Lost(anyhow!("{}", end.0));
+                    }
+                    if let Some(d) = e.downcast_ref::<Disabled>() {
+                        return End::Refused(d.to_string());
+                    }
+                    emit(Event::Failed(format!("{e:#}")));
+                }
+            }
+            cmd = cmds.recv() => match cmd {
+                None | Some(Command::Stop) => {
+                    // Courtesy goodbye; the server drops the session either way.
+                    let mut w = Writer::default();
+                    w.varint(1, 0);
+                    let _ = c.w.write_all(&frame(7, 0, None, &w.0)).await;
+                    return End::Stopped;
+                }
+                Some(cmd) => {
+                    if let Err(e) = command(c, cmd).await {
+                        return End::Lost(e);
+                    }
+                }
+            },
+            _ = keepalive.tick() => {
+                let token = c.next_token;
+                c.next_token += 1;
+                lost!(c.w.write_all(&frame(5, token, None, &[])).await);
+            }
+        }
+    }
+}
+
+/// Only Blizzard's own login pages are opened for a security check.
+fn trusted_challenge_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.contains('@') && (host.ends_with(".battle.net") || host.ends_with(".battlenet.com.cn"))
+}
+
+fn friends_request(cont: u64) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.message(1, |o| {
+        o.varint(1, 1);
+        o.varint(2, 1);
+    });
+    if cont != 0 {
+        w.varint(2, cont);
+    }
+    w.0
+}
+
+async fn command<W: AsyncWrite + Unpin>(c: &mut Conn<W>, cmd: Command) -> Result<()> {
+    match cmd {
+        Command::Send { to, text } => {
+            let mut w = Writer::default();
+            w.varint(1, to);
+            w.message(2, |o| o.string(1, &text));
+            c.call(SVC_WHISPER, 4, &w.0, Pending::SendWhisper { peer: to }).await
+        }
+        Command::History { peer } => {
+            let mut w = Writer::default();
+            w.varint(1, peer);
+            w.message(2, |o| {
+                o.varint(3, 50);
+                o.varint(4, 0);
+            });
+            c.call(SVC_WHISPER, 3, &w.0, Pending::History { peer }).await
+        }
+        Command::Typing { peer, typing } => {
+            let mut w = Writer::default();
+            w.varint(1, peer);
+            w.varint(2, if typing { 0 } else { 1 });
+            c.call(SVC_WHISPER, 7, &w.0, Pending::Silent("typing")).await
+        }
+        Command::MarkRead { peer } => c.call(SVC_WHISPER, 5, &uid_body(1, peer), Pending::Silent("mark read")).await,
+        Command::SetFavorite { id, on } => {
+            let mut w = Writer::default();
+            w.varint(1, id);
+            // The service keeps the group under two names; both are set so they never disagree.
+            w.message(2, |o| {
+                for name in ["group_membership", "GroupMembership"] {
+                    o.message(1, |a| {
+                        a.string(1, name);
+                        a.message(2, |v| v.varint(6, u64::from(on)));
+                    });
+                }
+            });
+            c.call(SVC_FRIENDS, 14, &w.0, Pending::Favorite { id, on }).await
+        }
+        Command::RealId { id } => {
+            let mut w = Writer::default();
+            w.message(1, |t| t.varint(10, id));
+            w.message(2, |o| o.varint(1, 2));
+            c.call(SVC_FRIENDS, 8, &w.0, Pending::Silent("Real ID request")).await
+        }
+        Command::AddFriend { battletag } => {
+            let mut w = Writer::default();
+            w.message(1, |t| t.string(12, &battletag));
+            w.message(2, |o| o.varint(1, 1));
+            c.call(SVC_FRIENDS, 8, &w.0, Pending::Silent("friend request")).await
+        }
+        Command::Accept { id, level } => {
+            let mut w = Writer::default();
+            w.varint(1, id);
+            w.message(2, |o| o.varint(1, u64::from(level.max(1))));
+            c.call(SVC_FRIENDS, 9, &w.0, Pending::Silent("accept")).await
+        }
+        Command::Decline { id } => c.call(SVC_FRIENDS, 12, &uid_body(1, id), Pending::Silent("decline")).await,
+        Command::Revoke { id } => c.call(SVC_FRIENDS, 10, &uid_body(1, id), Pending::Silent("withdraw")).await,
+        Command::Remove { account } => c.call(SVC_FRIENDS, 13, &uid_body(1, account), Pending::Silent("remove friend")).await,
+        Command::SetAvatar { id } => {
+            let mut w = Writer::default();
+            w.message(1, |u| {
+                u.message(1, |k| {
+                    k.varint(1, u64::from(TITLE_BN));
+                    k.varint(2, 1);
+                    k.varint(3, u64::from(ACCOUNT_AVATAR));
+                });
+                u.message(2, |v| v.varint(6, u64::from(id)));
+            });
+            c.call(SVC_PRESENCE, 6, &w.0, Pending::Silent("avatar change")).await
+        }
+        Command::SetStatus(st) => {
+            let flag = |w: &mut Writer, field: u32, on: bool| {
+                w.message(1, |u| {
+                    u.message(1, |k| {
+                        k.varint(1, u64::from(TITLE_BN));
+                        k.varint(2, 1);
+                        k.varint(3, u64::from(field));
+                    });
+                    u.message(2, |v| v.varint(1, u64::from(on)));
+                });
+            };
+            let mut w = Writer::default();
+            flag(&mut w, ACCOUNT_AWAY, st == Status::Away);
+            flag(&mut w, ACCOUNT_BUSY, st == Status::Busy);
+            flag(&mut w, ACCOUNT_APPEAR_OFFLINE, st == Status::Offline);
+            c.call(SVC_PRESENCE, 6, &w.0, Pending::Silent("status change")).await
+        }
+        Command::GameToken { title } => c.call(SVC_AUTHENTICATION, 3, &uid_body(1, title), Pending::GameToken { title }).await,
+        Command::Stop => Ok(()),
+    }
+}
+
+#[derive(Debug)]
+struct Closed(String);
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Closed {}
+
+async fn handle<W: AsyncWrite + Unpin>(c: &mut Conn<W>, h: &Header, body: &[u8], emit: &(dyn Fn(Event) + Send + Sync)) -> Result<()> {
+    trace(format_args!("<- service {} hash {:?} method {} token {} status {} ({} bytes) {}", h.service, h.hash, h.method & 0x3fff_ffff, h.token, h.status, body.len(), h.reason.as_deref().unwrap_or("")));
+    if h.is_response() {
+        let Some(p) = c.pending.remove(&h.token) else { return Ok(()) };
+        return response(c, p, h.status, body, emit).await;
+    }
+    let method = h.method & 0x3fff_ffff;
+    match h.hash {
+        Some(x) if SVC_FRIENDS_LISTENER.contains(&x) => friends_note(c, method, body, emit),
+        Some(x) if SVC_PRESENCE_LISTENER.contains(&x) => presence_note(c, method, body, emit),
+        Some(x) if SVC_WHISPER_LISTENER.contains(&x) => whisper_note(c.me, method, body, emit),
+        Some(_) => Ok(()),
+        // Connection service: the server hanging up.
+        None if h.service == 0 && method == 4 => {
+            let m = Msg::parse(body)?;
+            Err(Closed(m.opt_string(2).ok().flatten().unwrap_or_else(|| format!("the service closed the connection (code {})", m.uint(1, Some(0)).unwrap_or(0)))).into())
+        }
+        None => Ok(()),
+    }
+}
+
+/// The service switched this method off for the signed-in client; retrying cannot change that.
+#[derive(Debug)]
+struct Disabled(&'static str);
+impl std::fmt::Display for Disabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the service does not allow {} for this client", self.0)
+    }
+}
+impl std::error::Error for Disabled {}
+
+const METHOD_DISABLED: u64 = 3025;
+
+fn status_error(what: &'static str, status: u64) -> anyhow::Error {
+    if status == METHOD_DISABLED { Disabled(what).into() } else { anyhow!("{what} failed (status {status})") }
+}
+
+async fn response<W: AsyncWrite + Unpin>(c: &mut Conn<W>, p: Pending, status: u64, body: &[u8], emit: &(dyn Fn(Event) + Send + Sync)) -> Result<()> {
+    match p {
+        Pending::GameToken { title } => {
+            let token = if status != 0 {
+                Err(format!("the service would not make a game login (status {status})"))
+            } else {
+                Msg::parse(body)
+                    .and_then(|m| m.opt_bytes(1).map(|b| b.map(<[u8]>::to_vec)))
+                    .ok()
+                    .flatten()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .filter(|t| t.len() <= 256 && t.chars().all(|ch| ch.is_ascii_graphic()))
+                    .map(Secret)
+                    .ok_or_else(|| "the service returned an unusable game login".to_string())
+            };
+            emit(Event::GameToken { title, token });
+        }
+        Pending::Session => {
+            if status != 0 {
+                emit(Event::Failed(format!("opening a session failed (status {status}); chat may be limited")));
+            } else {
+                let m = Msg::parse(body)?;
+                if let Some(id) = m.opt_message(1)?.map(|s| s.opt_string(3)).transpose()?.flatten().filter(|i| i.len() <= 128 && i.chars().all(|ch| ch.is_ascii_graphic())) {
+                    c.ciid = Some(id);
+                }
+            }
+            // What the app asks for once the session exists.
+            c.call(SVC_FRIENDS, 1, &[], Pending::Silent("friends subscribe")).await?;
+            c.call(SVC_FRIENDS, 5, &friends_request(0), Pending::Friends).await?;
+            c.call(SVC_FRIENDS, 4, &[], Pending::Received { first: true }).await?;
+            c.call(SVC_FRIENDS, 3, &[], Pending::Sent { first: true }).await?;
+        }
+        Pending::Silent(what) => {
+            if status != 0 {
+                return Err(status_error(what, status));
+            }
+        }
+        Pending::Favorite { id, on } => {
+            if status != 0 {
+                return Err(status_error("changing favorites", status));
+            }
+            if let Some(f) = c.friends.iter_mut().find(|f| f.id == id) {
+                f.favorite = on;
+                emit(Event::FriendAdded(f.clone()));
+            }
+        }
+        Pending::Friends => {
+            if status != 0 {
+                return Err(status_error("loading friends", status));
+            }
+            let m = Msg::parse(body)?;
+            for f in m.messages(1)? {
+                c.friends.push(parse_friend(&f)?);
+            }
+            let cont = m.opt_uint(2)?.unwrap_or(0);
+            if cont != 0 && c.friends.len() < MAX_PAGES * 200 {
+                c.call(SVC_FRIENDS, 5, &friends_request(cont), Pending::Friends).await?;
+            } else {
+                emit(Event::Friends(c.friends.clone()));
+                subscribe_presence(c).await?;
+                c.call(SVC_WHISPER, 1, &[], Pending::WhisperSubscribe).await?;
+            }
+        }
+        Pending::Received { first } | Pending::Sent { first } if status != 0 => {
+            let _ = first;
+            return Err(status_error("loading invitations", status));
+        }
+        Pending::Received { first } => {
+            let m = Msg::parse(body)?;
+            if first {
+                c.received.clear();
+            }
+            for i in m.messages(1)? {
+                c.received.push(parse_received(&i)?);
+            }
+            let cont = m.opt_uint(2)?.unwrap_or(0);
+            if cont != 0 && c.received.len() < MAX_PAGES * 100 {
+                c.call(SVC_FRIENDS, 4, &continuation(1, cont), Pending::Received { first: false }).await?;
+            } else {
+                emit(Event::Received(c.received.clone()));
+            }
+        }
+        Pending::Sent { first } => {
+            let m = Msg::parse(body)?;
+            if first {
+                c.sent.clear();
+            }
+            for i in m.messages(1)? {
+                c.sent.push(parse_sent(&i)?);
+            }
+            let cont = m.opt_uint(2)?.unwrap_or(0);
+            if cont != 0 && c.sent.len() < MAX_PAGES * 100 {
+                c.call(SVC_FRIENDS, 3, &continuation(1, cont), Pending::Sent { first: false }).await?;
+            } else {
+                emit(Event::Sent(c.sent.clone()));
+            }
+        }
+        Pending::WhisperSubscribe => {
+            if status != 0 {
+                return Err(status_error("opening chat", status));
+            }
+            let m = Msg::parse(body)?;
+            let mut convs = Vec::new();
+            for v in m.messages(1)? {
+                if let Some(id) = v.opt_uint(1)? {
+                    convs.push((id, v.opt_string(3)?.unwrap_or_default()));
+                }
+            }
+            // A view whose newest message is later than what was read has unread messages.
+            let unread: Vec<(u64, u64)> = m
+                .messages(1)?
+                .iter()
+                .filter_map(|v| {
+                    let id = v.opt_uint(1).ok().flatten()?;
+                    let marker = v.opt_message(2).ok().flatten()?;
+                    let (read, last) = (marker.opt_uint(1).ok().flatten().unwrap_or(0), marker.opt_uint(2).ok().flatten().unwrap_or(0));
+                    (last > read).then_some((id, read))
+                })
+                .collect();
+            emit(Event::Unread(unread));
+            let last: Vec<(u64, u64)> = m
+                .messages(1)?
+                .iter()
+                .filter_map(|v| Some((v.opt_uint(1).ok().flatten()?, v.opt_message(2).ok().flatten()?.opt_uint(2).ok().flatten().filter(|t| *t > 0)?)))
+                .collect();
+            emit(Event::LastMessages(last));
+            emit(Event::Conversations(convs));
+        }
+        Pending::SendWhisper { peer } => {
+            if status != 0 {
+                return Err(anyhow!("the message was not delivered (status {status})"));
+            }
+            let m = Msg::parse(body)?;
+            if let Some(w) = m.opt_message(1)? {
+                let me = c.me;
+                emit(Event::Whisper(parse_whisper(&w, |_, _| peer).map(|mut x| {
+                    x.from = me;
+                    x
+                })?));
+            }
+        }
+        Pending::History { peer } => {
+            if status != 0 {
+                return Err(status_error("loading the conversation", status));
+            }
+            let m = Msg::parse(body)?;
+            let mut v = Vec::new();
+            for w in m.messages(1)? {
+                v.push(parse_whisper(&w, |_, _| peer)?);
+            }
+            v.sort_by_key(|x| (x.time_us, x.position));
+            emit(Event::History { peer, messages: v });
+        }
+    }
+    Ok(())
+}
+
+async fn subscribe_presence<W: AsyncWrite + Unpin>(c: &mut Conn<W>) -> Result<()> {
+    // The account's own presence too, for its avatar.
+    let ids: Vec<u64> = std::iter::once(c.me).chain(c.friends.iter().map(|f| f.id)).collect();
+    for chunk in ids.chunks(PRESENCE_CHUNK) {
+        // Packed: the field is declared `[packed = true]`.
+        let mut ids = Writer::default();
+        for id in chunk {
+            ids.varint_raw(*id);
+        }
+        let mut w = Writer::default();
+        w.bytes(1, &ids.0);
+        c.call(SVC_PRESENCE, 3, &w.0, Pending::Silent("presence")).await?;
+    }
+    Ok(())
+}
+
+fn friends_note<W>(c: &mut Conn<W>, method: u64, body: &[u8], emit: &(dyn Fn(Event) + Send + Sync)) -> Result<()> {
+    let m = Msg::parse(body)?;
+    match method {
+        1 => {
+            for f in m.messages(2)? {
+                let f = parse_friend(&f)?;
+                c.friends.retain(|x| x.id != f.id);
+                c.friends.push(f.clone());
+                emit(Event::FriendAdded(f));
+            }
+        }
+        2 => {
+            for a in m.messages(2)? {
+                let id = a.uint(1, None)?;
+                c.friends.retain(|f| f.id != id);
+                emit(Event::FriendRemoved(id));
+            }
+        }
+        3 => {
+            for i in m.messages(2)? {
+                emit(Event::ReceivedAdded(parse_received(&i)?));
+            }
+        }
+        4 => {
+            for a in m.messages(2)? {
+                emit(Event::ReceivedRemoved(a.uint(1, None)?));
+            }
+        }
+        5 => {
+            for i in m.messages(2)? {
+                emit(Event::SentAdded(parse_sent(&i)?));
+            }
+        }
+        6 => {
+            for a in m.messages(2)? {
+                emit(Event::SentRemoved(a.uint(1, None)?));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Presence of the Battle.net account (title "BN", group 1): state, online game accounts and the activity text.
+const TITLE_BN: u32 = 0x424e;
+/// What is known of an account's presence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PresenceState {
+    status: Status,
+    activity: Option<String>,
+    /// Id in Blizzard's avatar list.
+    avatar: Option<u32>,
+    /// When the account was last online, in microseconds since 1970.
+    last_online: Option<u64>,
+    /// Program of each online game account (`App` for the launcher itself), by game account.
+    programs: std::collections::BTreeMap<u64, String>,
+}
+
+/// Program codes of the games (as opposed to the launcher itself or other Battle.net clients, which also appear as
+/// online game accounts). Anything not listed is not shown as a game.
+pub fn is_game_program(code: &str) -> bool {
+    const GAMES: &[&str] = &[
+        "WoW", "WoWC", "WoWB", "WoWT", "D3", "D2", "OSI", "Fen", "W3", "W2", "W1", "S1", "S2", "Pro", "Hero", "WTCG", "ANBS", "ODIN", "ZEUS", "VIPR", "FORE", "LAZR", "AUKS", "AQUA", "ARIS", "SCOR", "LBRA", "WLBY", "RTRO", "GRY", "ANBS",
+    ];
+    GAMES.iter().any(|g| g.eq_ignore_ascii_case(code)) || crate::catalog::CATALOG.iter().any(|e| e.program.eq_ignore_ascii_case(code))
+}
+
+impl PresenceState {
+    /// The game being played, if any game account is in a game rather than only the launcher.
+    fn game(&self) -> Option<String> {
+        self.programs.values().find(|p| is_game_program(p)).cloned()
+    }
+}
+
+const ACCOUNT_AVATAR: u32 = 13;
+/// Group 2 holds the fields of each game account; this one is its program.
+const GAME_PROGRAM: u32 = 21;
+const ACCOUNT_LAST_ONLINE: u32 = 6;
+const ACCOUNT_ONLINE_GAMES: u32 = 20;
+const ACCOUNT_STATE: u32 = 22;
+const ACCOUNT_ACTIVITY: u32 = 25;
+const ACCOUNT_AWAY: u32 = 12;
+const ACCOUNT_BUSY: u32 = 11;
+const ACCOUNT_APPEAR_OFFLINE: u32 = 7;
+
+fn apply_presence(cur: &mut PresenceState, fields: &[Field]) {
+    for f in fields.iter().filter(|f| f.title == TITLE_BN && f.group == 2 && f.field == GAME_PROGRAM) {
+        match &f.value {
+            Value::Text(t) if !f.deleted && !t.is_empty() && t.len() <= 16 && t.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                cur.programs.insert(f.unique, t.clone());
+            }
+            _ => {
+                cur.programs.remove(&f.unique);
+            }
+        }
+    }
+    for f in fields.iter().filter(|f| f.title == TITLE_BN && f.group == 1) {
+        match (f.field, &f.value) {
+            (ACCOUNT_STATE, Value::Uint(v)) if !f.deleted => {
+                cur.status = match v {
+                    1 => Status::Online,
+                    2 => Status::Away,
+                    3 => Status::Busy,
+                    _ => Status::Offline,
+                }
+            }
+            // An empty list of online game accounts means the account is offline.
+            (ACCOUNT_ONLINE_GAMES, v) if f.deleted || matches!(v, Value::Blob(b) if b.is_empty()) => {
+                cur.status = Status::Offline;
+                cur.activity = None;
+                cur.programs.clear();
+            }
+            (ACCOUNT_ACTIVITY, Value::Text(t)) if !f.deleted => cur.activity = Some(t.clone()).filter(|t| !t.is_empty() && t.len() <= 200),
+            (ACCOUNT_ACTIVITY, _) => cur.activity = None,
+            (ACCOUNT_AVATAR, Value::Uint(v)) if !f.deleted => cur.avatar = u32::try_from(*v).ok().filter(|v| *v > 0),
+            (ACCOUNT_LAST_ONLINE, Value::Int(v)) if !f.deleted => cur.last_online = u64::try_from(*v).ok().filter(|v| *v > 0),
+            _ => {}
+        }
+    }
+    if cur.status == Status::Offline {
+        cur.activity = None;
+    }
+}
+
+fn presence_note<W>(c: &mut Conn<W>, method: u64, body: &[u8], emit: &(dyn Fn(Event) + Send + Sync)) -> Result<()> {
+    if method != 1 {
+        return Ok(());
+    }
+    let m = Msg::parse(body)?;
+    for s in m.messages(2)? {
+        let (account, fields) = parse_presence(&s)?;
+        let first = c.presence_seen.insert(account);
+        let cur = c.presence.entry(account).or_default();
+        let before = cur.clone();
+        apply_presence(cur, &fields);
+        if first || *cur != before {
+            emit(Event::Presence { account, status: cur.status, activity: cur.activity.clone(), avatar: cur.avatar, last_online: cur.last_online, game: cur.game() });
+        }
+    }
+    Ok(())
+}
+
+fn whisper_note(me: u64, method: u64, body: &[u8], emit: &(dyn Fn(Event) + Send + Sync)) -> Result<()> {
+    let m = Msg::parse(body)?;
+    match method {
+        // Incoming whisper, or one of ours sent from another device.
+        1 | 2 => {
+            if let Some(w) = m.opt_message(2)? {
+                let chat = parse_whisper(&w, |from, to| if from == me { to } else { from })?;
+                emit(Event::Whisper(chat));
+            }
+        }
+        6 => {
+            let peer = m.opt_uint(2)?.unwrap_or(0);
+            if peer != 0 {
+                emit(Event::Typing { peer, typing: m.opt_uint(3)?.unwrap_or(1) == 0 });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::RESPONSE_SERVICE;
+    use tokio::io::{DuplexStream, duplex};
+
+    const ME: u64 = 424242;
+    const FRIEND: u64 = 1001;
+    const OTHER: u64 = 1002;
+    const TOKEN: &str = "EU-0123456789abcdef0123456789abcdef-424242";
+    const LISTENER_AUTH: u32 = SVC_AUTH_LISTENER;
+
+    fn response(token: u64, status: u64, body: &[u8]) -> Vec<u8> {
+        let mut h = Writer::default();
+        h.varint(1, RESPONSE_SERVICE);
+        h.varint(3, token);
+        h.varint(5, body.len() as u64);
+        if status != 0 {
+            h.varint(6, status);
+        }
+        let mut out = vec![(h.0.len() >> 8) as u8, h.0.len() as u8];
+        out.extend_from_slice(&h.0);
+        out.extend_from_slice(body);
+        out
+    }
+
+    async fn read_request(s: &mut DuplexStream) -> Option<(Header, Vec<u8>)> {
+        let mut l = [0u8; 2];
+        s.read_exact(&mut l).await.ok()?;
+        let mut hb = vec![0u8; usize::from(l[0]) << 8 | usize::from(l[1])];
+        s.read_exact(&mut hb).await.ok()?;
+        let h = Header::parse(&hb).unwrap();
+        let mut body = vec![0u8; h.size];
+        s.read_exact(&mut body).await.ok()?;
+        Some((h, body))
+    }
+
+    fn creds() -> Credentials {
+        Credentials { token: TOKEN.into(), region: "eu".into(), build: 1234, program: bgs::program_code("App"), platform: "Win".into(), locale: "enUS".into(), challenge: None, device_id: String::new(), renew: false, token_source: None }
+    }
+
+    fn friend(id: u64, tag: &str) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.varint(1, id);
+        w.varint(2, 1);
+        w.string(3, tag);
+        w.0
+    }
+
+    fn state_field(w: &mut Writer, title: u32, group: u32, field: u32, value: impl FnOnce(&mut Writer)) {
+        w.message(3, |f| {
+            f.message(1, |k| {
+                k.varint(1, u64::from(title));
+                k.varint(2, u64::from(group));
+                k.varint(3, u64::from(field));
+            });
+            f.message(2, value);
+        });
+    }
+
+    fn presence_push(entries: &[(u64, u64, Option<&str>)]) -> Vec<u8> {
+        let avatars = |account| if account == FRIEND { Some(38u64) } else { None };
+        let mut n = Writer::default();
+        n.varint(1, ME);
+        for &(account, state, activity) in entries {
+            n.message(2, |s| {
+                s.varint(1, account);
+                state_field(s, TITLE_BN, 1, ACCOUNT_STATE, |v| v.varint(6, state));
+                if let Some(av) = avatars(account) {
+                    state_field(s, TITLE_BN, 1, ACCOUNT_AVATAR, |v| v.varint(6, av));
+                }
+                if account == FRIEND {
+                    // The friend is in WoW and in the launcher: two game accounts.
+                    for (unique, program) in [(7u64, "App"), (8, "WoW")] {
+                        s.message(3, |f| {
+                            f.message(1, |k| {
+                                k.varint(1, u64::from(TITLE_BN));
+                                k.varint(2, 2);
+                                k.varint(3, u64::from(GAME_PROGRAM));
+                                k.varint(4, unique);
+                            });
+                            f.message(2, |v| v.string(4, program));
+                        });
+                    }
+                }
+                if state == 0 {
+                    state_field(s, TITLE_BN, 1, ACCOUNT_LAST_ONLINE, |v| v.varint(2, 1_700_000_000_000_000));
+                }
+                if let Some(a) = activity {
+                    state_field(s, TITLE_BN, 1, ACCOUNT_ACTIVITY, |v| v.string(4, a));
+                }
+            });
+        }
+        frame(1, 0, Some(SVC_PRESENCE_LISTENER[0]), &n.0)
+    }
+
+    fn whisper_body(epoch: u64, position: u64, from: u64, to: u64, text: &str) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.message(1, |i| {
+            i.varint(1, epoch);
+            i.varint(2, position);
+        });
+        w.varint(2, from);
+        w.varint(3, to);
+        w.string(5, text);
+        w.0
+    }
+
+    /// Plays the service. `script` decides how the friends call is answered, so refusals can be tested.
+    async fn server(mut s: DuplexStream, logon_status: u64, friends_subscribe_status: u64) {
+        let Some((h, _)) = read_request(&mut s).await else { return };
+        assert_eq!((h.method, h.hash), (1, None));
+        let mut connected = Writer::default();
+        connected.string(9, "instance-9");
+        s.write_all(&response(0, 0, &connected.0)).await.unwrap();
+
+        let Some((h, body)) = read_request(&mut s).await else { return };
+        assert_eq!((h.method, h.hash), (1, Some(SVC_AUTHENTICATION)));
+        let m = Msg::parse(&body).unwrap();
+        assert_eq!(m.bytes(2).unwrap(), b"Win");
+        assert_eq!(m.message(10).unwrap().bytes(1).unwrap(), TOKEN.as_bytes());
+        s.write_all(&response(h.token, 0, &[])).await.unwrap();
+        let mut res = Writer::default();
+        if logon_status != 0 {
+            res.varint(1, logon_status);
+        } else {
+            res.message(2, |r| {
+                r.varint(1, ME);
+                r.message(2, |g| {
+                    g.varint(1, 77);
+                    g.varint(2, u64::from(0x41_70_70u32));
+                    g.varint(3, 2);
+                });
+                r.string(3, "Tester#1234");
+                r.bytes(5, b"session-key");
+            });
+        }
+        s.write_all(&frame(1, 0, Some(LISTENER_AUTH), &res.0)).await.unwrap();
+        if logon_status != 0 {
+            return;
+        }
+
+        while let Some((h, body)) = read_request(&mut s).await {
+            let ok = |b: &[u8]| response(h.token, 0, b);
+            match (h.hash, h.method) {
+                (Some(SVC_SESSION), 1) => {
+                    let m = Msg::parse(&body).unwrap();
+                    assert_eq!(Msg::parse(m.bytes(1).unwrap()).unwrap().uint(1, None).unwrap(), 77, "creates the session for the account the logon named");
+                    let mut r = Writer::default();
+                    r.message(1, |i| i.string(3, "instance-9"));
+                    r.message(2, |v| v.varint(2, 45));
+                    s.write_all(&ok(&r.0)).await.unwrap();
+                }
+                (Some(SVC_FRIENDS), 1) => s.write_all(&response(h.token, friends_subscribe_status, &[])).await.unwrap(),
+                (Some(SVC_FRIENDS), 5) => {
+                    let mut r = Writer::default();
+                    r.bytes(1, &friend(FRIEND, "Alice#1111"));
+                    r.bytes(1, &friend(OTHER, "Bob#2222"));
+                    s.write_all(&ok(&r.0)).await.unwrap();
+                }
+                (Some(SVC_FRIENDS), 4) => {
+                    let mut r = Writer::default();
+                    r.message(1, |i| {
+                        i.varint(1, 5);
+                        i.message(2, |u| u.string(2, "Carol#3333"));
+                    });
+                    s.write_all(&ok(&r.0)).await.unwrap();
+                }
+                (Some(SVC_FRIENDS), 3) => s.write_all(&ok(&[])).await.unwrap(),
+                (Some(SVC_PRESENCE), 3) => {
+                    let ids = Msg::parse(&body).unwrap().bytes(1).unwrap().to_vec();
+                    let mut i = 0;
+                    let mut got = vec![];
+                    while i < ids.len() {
+                        got.push(crate::wire::read_varint(&ids, &mut i).unwrap());
+                    }
+                    assert_eq!(got, vec![ME, FRIEND, OTHER], "own account first, ids are sent packed");
+                    s.write_all(&ok(&[])).await.unwrap();
+                    s.write_all(&presence_push(&[(FRIEND, 1, Some("In App")), (OTHER, 0, None)])).await.unwrap();
+                }
+                (Some(SVC_WHISPER), 1) => {
+                    let mut r = Writer::default();
+                    r.message(1, |v| {
+                        v.varint(1, FRIEND);
+                        v.message(2, |mk| {
+                            mk.varint(1, 1_700_000_000_000_000);
+                            mk.varint(2, 1_700_000_500_000_000);
+                        });
+                        v.string(3, "Alice#1111");
+                    });
+                    s.write_all(&ok(&r.0)).await.unwrap();
+                }
+                (Some(SVC_WHISPER), 4) => {
+                    let m = Msg::parse(&body).unwrap();
+                    assert_eq!(m.uint(1, None).unwrap(), FRIEND);
+                    assert_eq!(m.message(2).unwrap().bytes(1).unwrap(), b"hello there");
+                    let mut r = Writer::default();
+                    r.bytes(1, &whisper_body(900, 1, ME, FRIEND, "hello there"));
+                    s.write_all(&ok(&r.0)).await.unwrap();
+                    // The friend answers.
+                    let mut n = Writer::default();
+                    n.varint(1, ME);
+                    n.bytes(2, &whisper_body(950, 2, FRIEND, ME, "hi!"));
+                    s.write_all(&frame(1, 0, Some(SVC_WHISPER_LISTENER[0]), &n.0)).await.unwrap();
+                }
+                (Some(SVC_WHISPER), 3) => {
+                    let mut r = Writer::default();
+                    r.bytes(1, &whisper_body(950, 2, FRIEND, ME, "second"));
+                    r.bytes(1, &whisper_body(900, 1, ME, FRIEND, "first"));
+                    s.write_all(&ok(&r.0)).await.unwrap();
+                }
+                (Some(SVC_FRIENDS), 8) => {
+                    let m = Msg::parse(&body).unwrap();
+                    if m.message(1).unwrap().has(10) {
+                        assert_eq!((m.message(1).unwrap().uint(10, None).unwrap(), m.message(2).unwrap().uint(1, None).unwrap()), (FRIEND, 2), "a Real ID request to an account");
+                    } else {
+                        assert_eq!(m.message(1).unwrap().bytes(12).unwrap(), b"Dave#4444");
+                    }
+                    s.write_all(&ok(&[])).await.unwrap();
+                }
+                (Some(SVC_FRIENDS), 14) => {
+                    let m = Msg::parse(&body).unwrap();
+                    assert_eq!(m.uint(1, None).unwrap(), FRIEND);
+                    let attrs = m.message(2).unwrap().messages(1).unwrap();
+                    let seen: Vec<_> = attrs.iter().map(|a| (a.opt_string(1).unwrap().unwrap(), a.message(2).unwrap().uint(6, None).unwrap())).collect();
+                    assert_eq!(seen, vec![("group_membership".to_string(), 1), ("GroupMembership".to_string(), 1)]);
+                    s.write_all(&ok(&[])).await.unwrap();
+                }
+                (Some(SVC_PRESENCE), 6) => {
+                    // A status flag (varint 1) or the avatar (uint, field 6) of the account's own presence.
+                    let m = Msg::parse(&body).unwrap();
+                    let u = &m.messages(1).unwrap()[0];
+                    let key = u.message(1).unwrap();
+                    assert_eq!((key.uint(1, None).unwrap(), key.uint(2, None).unwrap()), (u64::from(TITLE_BN), 1));
+                    if key.uint(3, None).unwrap() == u64::from(ACCOUNT_AVATAR) {
+                        assert_eq!(u.message(2).unwrap().uint(6, None).unwrap(), 225);
+                    }
+                    s.write_all(&ok(&[])).await.unwrap();
+                }
+                (Some(SVC_WHISPER), 7) => s.write_all(&ok(&[])).await.unwrap(),
+                (Some(SVC_AUTHENTICATION), 3) => {
+                    assert!(matches!(Msg::parse(&body).unwrap().uint(1, None).unwrap(), 5_730_135 | 4_288_624), "asks for a known game's login");
+                    let mut r = Writer::default();
+                    r.bytes(1, b"EU-fedcba9876543210fedcba9876543210-424242");
+                    s.write_all(&ok(&r.0)).await.unwrap();
+                }
+                (None, 5) => {}
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+    }
+
+    async fn collect_until(rx: &mut UnboundedReceiver<Event>, done: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let mut out = vec![];
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("event in time").expect("channel open");
+            let stop = done(&e);
+            out.push(e);
+            if stop {
+                return out;
+            }
+        }
+    }
+
+    fn start(logon_status: u64, friends_status: u64) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, tokio::task::JoinHandle<End>) {
+        start_with(logon_status, friends_status, creds())
+    }
+
+    fn start_with(logon_status: u64, friends_status: u64, creds: Credentials) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, tokio::task::JoinHandle<End>) {
+        let (client, srv) = duplex(1 << 20);
+        tokio::spawn(server(srv, logon_status, friends_status));
+        let (ctx, mut crx) = unbounded_channel();
+        let (etx, erx) = unbounded_channel();
+        let h = tokio::spawn(async move {
+            let emit = move |e: Event| {
+                let _ = etx.send(e);
+            };
+            run(client, &creds, &mut crx, &emit).await
+        });
+        (ctx, erx, h)
+    }
+
+    #[tokio::test]
+    async fn signs_in_and_loads_friends_presence_and_conversations() {
+        let (_cmd, mut rx, _h) = start(0, 0);
+        let events = collect_until(&mut rx, |e| matches!(e, Event::Presence { account, .. } if *account == OTHER)).await;
+        assert!(matches!(&events[0], Event::Online { account: ME, battletag: Some(t) } if t == "Tester#1234"));
+        let friends = events.iter().find_map(|e| if let Event::Friends(f) = e { Some(f.clone()) } else { None }).unwrap();
+        assert_eq!(friends.iter().map(|f| (f.id, f.battletag.as_str())).collect::<Vec<_>>(), vec![(FRIEND, "Alice#1111"), (OTHER, "Bob#2222")]);
+        assert!(events.iter().any(|e| matches!(e, Event::Received(i) if i.len() == 1 && i[0].name == "Carol#3333" && i[0].id == 5)));
+        assert!(events.iter().any(|e| matches!(e, Event::Presence { account, status: Status::Online, activity: Some(a), avatar: Some(38), game: Some(g), .. } if *account == FRIEND && a == "In App" && g == "WoW")));
+        assert!(events.iter().any(|e| matches!(e, Event::Presence { account, status: Status::Offline, activity: None, avatar: None, last_online: Some(1_700_000_000_000_000), game: None } if *account == OTHER)));
+    }
+
+    #[tokio::test]
+    async fn sends_whispers_and_receives_replies_and_history_in_order() {
+        let (cmd, mut rx, _h) = start(0, 0);
+        collect_until(&mut rx, |e| matches!(e, Event::Conversations(_))).await;
+        cmd.send(Command::Send { to: FRIEND, text: "hello there".into() }).unwrap();
+        let events = collect_until(&mut rx, |e| matches!(e, Event::Whisper(c) if c.from == FRIEND)).await;
+        let Event::Whisper(mine) = &events[0] else { panic!("{events:?}") };
+        assert_eq!((mine.peer, mine.from, mine.text.as_str(), mine.time_us), (FRIEND, ME, "hello there", 900));
+        let Event::Whisper(theirs) = events.last().unwrap() else { unreachable!() };
+        assert_eq!((theirs.peer, theirs.text.as_str()), (FRIEND, "hi!"));
+
+        cmd.send(Command::History { peer: FRIEND }).unwrap();
+        let events = collect_until(&mut rx, |e| matches!(e, Event::History { .. })).await;
+        let Some(Event::History { peer, messages }) = events.last() else { unreachable!() };
+        assert_eq!(*peer, FRIEND);
+        assert_eq!(messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert!(messages[0].from == ME && messages[1].from == FRIEND);
+    }
+
+    #[tokio::test]
+    async fn friend_requests_and_status_reach_the_service() {
+        let (cmd, mut rx, _h) = start(0, 0);
+        collect_until(&mut rx, |e| matches!(e, Event::Conversations(_))).await;
+        cmd.send(Command::AddFriend { battletag: "Dave#4444".into() }).unwrap();
+        cmd.send(Command::SetStatus(Status::Busy)).unwrap();
+        cmd.send(Command::Typing { peer: FRIEND, typing: true }).unwrap();
+        // A request the server did not expect would panic its task and drop the connection.
+        assert!(tokio::time::timeout(Duration::from_millis(300), async { while let Some(e) = rx.recv().await { assert!(!matches!(e, Event::Offline { .. } | Event::Failed(_)), "{e:?}") } }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn conversations_with_unread_messages_are_reported() {
+        let (_cmd, mut rx, _h) = start(0, 0);
+        let events = collect_until(&mut rx, |e| matches!(e, Event::Unread(_))).await;
+        assert!(matches!(events.last(), Some(Event::Unread(u)) if *u == vec![(FRIEND, 1_700_000_000_000_000)]), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn the_avatar_is_set_through_the_accounts_own_presence() {
+        let (cmd, mut rx, _h) = start(0, 0);
+        collect_until(&mut rx, |e| matches!(e, Event::LastMessages(_))).await;
+        cmd.send(Command::SetAvatar { id: 225 }).unwrap();
+        // The fake server asserts the field and value; a failed assertion drops the connection.
+        assert!(tokio::time::timeout(Duration::from_millis(300), async { while let Some(e) = rx.recv().await { assert!(!matches!(e, Event::Offline { .. } | Event::Failed(_)), "{e:?}") } }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_time_of_each_conversations_last_message_is_reported() {
+        let (_cmd, mut rx, _h) = start(0, 0);
+        let events = collect_until(&mut rx, |e| matches!(e, Event::LastMessages(_))).await;
+        assert!(matches!(events.last(), Some(Event::LastMessages(l)) if *l == vec![(FRIEND, 1_700_000_500_000_000)]), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn favorites_and_real_id_requests_go_to_the_service() {
+        let (cmd, mut rx, _h) = start(0, 0);
+        collect_until(&mut rx, |e| matches!(e, Event::Unread(_))).await;
+        cmd.send(Command::SetFavorite { id: FRIEND, on: true }).unwrap();
+        let events = collect_until(&mut rx, |e| matches!(e, Event::FriendAdded(_))).await;
+        assert!(matches!(events.last(), Some(Event::FriendAdded(f)) if f.id == FRIEND && f.favorite), "{events:?}");
+        cmd.send(Command::RealId { id: FRIEND }).unwrap();
+        // The fake server asserts the request; a failed assertion drops the connection.
+        assert!(tokio::time::timeout(Duration::from_millis(300), async { while let Some(e) = rx.recv().await { assert!(!matches!(e, Event::Offline { .. } | Event::Failed(_)), "{e:?}") } }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn game_login_token_is_made_from_the_app_session_and_never_printed() {
+        let (cmd, mut rx, _h) = start(0, 0);
+        collect_until(&mut rx, |e| matches!(e, Event::Conversations(_))).await;
+        cmd.send(Command::GameToken { title: 5_730_135 }).unwrap();
+        let events = collect_until(&mut rx, |e| matches!(e, Event::GameToken { .. })).await;
+        let Some(Event::GameToken { token: Ok(t), .. }) = events.last() else { panic!("{events:?}") };
+        assert_eq!(t.expose(), "EU-fedcba9876543210fedcba9876543210-424242");
+        assert!(!format!("{t:?}").contains("fedcba"));
+    }
+
+    #[tokio::test]
+    async fn the_saved_login_is_renewed_by_itself_when_asked_to() {
+        let (_cmd, mut rx, _h) = start_with(0, 0, Credentials { renew: true, ..creds() });
+        let events = collect_until(&mut rx, |e| matches!(e, Event::GameToken { .. })).await;
+        assert!(matches!(events.last(), Some(Event::GameToken { token: Ok(_), .. })), "{events:?}");
+        // Without the flag nothing is requested.
+        let (_cmd, mut rx, _h) = start(0, 0);
+        collect_until(&mut rx, |e| matches!(e, Event::Conversations(_))).await;
+        assert!(tokio::time::timeout(Duration::from_millis(300), async { while let Some(e) = rx.recv().await { assert!(!matches!(e, Event::GameToken { .. })) } }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn refused_logon_ends_without_retry() {
+        let (_cmd, mut rx, h) = start(524, 0);
+        let _ = rx.recv().await;
+        assert!(matches!(h.await.unwrap(), End::Refused(r) if r.contains("524")));
+    }
+
+    #[tokio::test]
+    async fn disabled_method_ends_without_retry() {
+        let (_cmd, _rx, h) = start(0, METHOD_DISABLED);
+        assert!(matches!(h.await.unwrap(), End::Refused(r) if r.contains("does not allow")));
+    }
+
+    #[test]
+    fn presence_fields_become_a_status_and_activity() {
+        let f = |field, value, deleted| Field { title: TITLE_BN, group: 1, field, unique: 0, value, deleted };
+        let mut cur = PresenceState::default();
+        apply_presence(&mut cur, &[f(ACCOUNT_STATE, Value::Uint(2), false), f(ACCOUNT_ACTIVITY, Value::Text("In App".into()), false)]);
+        assert_eq!((cur.status, cur.activity.as_deref()), (Status::Away, Some("In App")));
+        apply_presence(&mut cur, &[f(ACCOUNT_STATE, Value::Uint(3), false), f(ACCOUNT_AVATAR, Value::Uint(225), false)]);
+        assert_eq!((cur.status, cur.avatar), (Status::Busy, Some(225)));
+        apply_presence(&mut cur, &[f(ACCOUNT_AVATAR, Value::Uint(0), false)]);
+        assert_eq!(cur.avatar, None, "0 means no avatar");
+        apply_presence(&mut cur, &[f(ACCOUNT_ACTIVITY, Value::None, true)]);
+        assert_eq!((cur.status, cur.activity.as_deref()), (Status::Busy, None));
+        apply_presence(&mut cur, &[f(ACCOUNT_STATE, Value::Uint(1), false), f(ACCOUNT_ACTIVITY, Value::Text("x".into()), false)]);
+        // An empty online-game-accounts list wins over a stale state: the account went offline.
+        apply_presence(&mut cur, &[f(ACCOUNT_ONLINE_GAMES, Value::Blob(vec![]), false)]);
+        assert_eq!((cur.status, cur.activity.as_deref()), (Status::Offline, None));
+        // Programs come per game account; the launcher alone is not a game, and a deleted entry is gone.
+        let prog = |unique, text: &str, deleted| Field { title: TITLE_BN, group: 2, field: GAME_PROGRAM, unique, value: Value::Text(text.into()), deleted };
+        let mut g = PresenceState::default();
+        apply_presence(&mut g, &[prog(1, "App", false)]);
+        assert_eq!(g.game(), None);
+        apply_presence(&mut g, &[prog(3, "BNET", false), prog(4, "B", false)]);
+        assert_eq!(g.game(), None, "other Battle.net clients are not games");
+        apply_presence(&mut g, &[prog(3, "BNET", true), prog(4, "B", true)]);
+        apply_presence(&mut g, &[prog(2, "D3", false)]);
+        assert_eq!(g.game().as_deref(), Some("D3"));
+        apply_presence(&mut g, &[prog(2, "D3", true)]);
+        assert_eq!(g.game(), None);
+        apply_presence(&mut g, &[prog(2, "WoW", false), f(ACCOUNT_ONLINE_GAMES, Value::Blob(vec![]), false)]);
+        assert!(g.programs.is_empty(), "offline clears them");
+        // Other titles' fields are not the account's presence.
+        let other = Field { title: 5_730_135, group: 1, field: ACCOUNT_STATE, unique: 0, value: Value::Uint(1), deleted: false };
+        apply_presence(&mut cur, &[other]);
+        assert_eq!(cur.status, Status::Offline);
+    }
+}

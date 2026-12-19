@@ -1,0 +1,14 @@
+//! Battle.net client core: configured games, installs, updating and launching.
+
+pub mod bgs;
+pub mod catalog;
+pub mod config;
+pub mod fresh;
+pub mod install;
+pub mod launch;
+pub mod login;
+pub mod select;
+pub mod throttle;
+pub mod social;
+pub mod update;
+mod wire;

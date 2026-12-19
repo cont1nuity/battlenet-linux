@@ -1,0 +1,627 @@
+//! Battle.net web login without the official client.
+//!
+//! The login is Blizzard's own web page (2FA included). It ends in a redirect to
+//! `http://localhost:0/?ST=<token>`; the token goes into the Wine registry under
+//! `Launch Options\<key>` (DPAPI-protected `WEB_TOKEN`, as the official client does),
+//! and the game reads it when started with `-launcherlogin -uid <product>`.
+use crate::config::Game;
+use crate::install::Install;
+use crate::launch;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Windows-side helper (DPAPI + registry); empty when the build had no mingw.
+const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bnr-token.exe"));
+
+/// Non-secret record of the last login, for display.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Saved {
+    pub saved_at: u64,
+    pub account_id: String,
+    pub region: String,
+    /// From the game service, once looked up.
+    #[serde(default)]
+    pub battletag: Option<String>,
+    /// Every WoW license of the account in this region, banned or not, as the game service lists them.
+    #[serde(default)]
+    pub licenses: Vec<crate::bgs::License>,
+    /// The game family the licenses belong to (the `Launch Options` key).
+    #[serde(default)]
+    pub key: String,
+}
+
+/// One helper at a time: concurrent Proton runs on one prefix fight over it and over their output.
+static HELPER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn state_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("bnr")
+}
+
+/// The state directory, owner-only: the helper may leave a token here for a moment.
+fn private_state_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = state_dir();
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+fn saved_path(name: &str) -> PathBuf {
+    state_dir().join(format!("login-{name}.json"))
+}
+
+fn saved(name: &str) -> Option<Saved> {
+    serde_json::from_slice(&std::fs::read(saved_path(name)).ok()?).ok()
+}
+
+fn all_saved() -> Vec<Saved> {
+    let Ok(dir) = std::fs::read_dir(state_dir()) else { return vec![] };
+    dir.flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("login-") && n.ends_with(".json")))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect()
+}
+
+/// Who is logged in for this game. One app login covers every game, so a game that was never looked up on its own
+/// still has the account; what is known about it comes from the other games of the same account.
+pub fn account_login(game: &Game, name: &str) -> Option<Saved> {
+    if let Some(s) = saved(name) {
+        return Some(s);
+    }
+    let token = parse_token(&std::fs::read_to_string(chat_token_path(&game.region)).ok()?).ok()?;
+    let account_id = token.rsplit('-').next()?.to_string();
+    let key = launch_key(game).unwrap_or_default();
+    let same: Vec<Saved> = all_saved().into_iter().filter(|s| s.account_id == account_id && s.region.eq_ignore_ascii_case(&game.region)).collect();
+    Some(Saved {
+        saved_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        account_id,
+        region: game.region.to_uppercase(),
+        battletag: same.iter().find_map(|s| s.battletag.clone()),
+        licenses: same.iter().find(|s| !key.is_empty() && s.key == key).map(|s| s.licenses.clone()).unwrap_or_default(),
+        key,
+    })
+}
+
+/// The `Launch Options` key the game reads. Only `wow` is confirmed against a real install.
+pub fn launch_key(game: &Game) -> Result<String> {
+    if let Some(k) = &game.launch_key {
+        return Ok(k.clone());
+    }
+    match game.product.as_str() {
+        // Every WoW flavor is one game family to the service, with the same licenses and the same login.
+        p if p.starts_with("wow") => Ok("WoW".into()),
+        p => bail!("no known login key for product '{p}', set launch_key in the config"),
+    }
+}
+
+pub fn login_url(region: &str, key: &str) -> String {
+    let host = if region.eq_ignore_ascii_case("cn") { "account.battlenet.com.cn".to_string() } else { format!("{}.battle.net", region.to_lowercase()) };
+    format!("https://{host}/login/en/?externalChallenge=login&app={key}")
+}
+
+/// Accepts the final redirect URL or the bare token and returns the `ST` token.
+pub fn parse_token(input: &str) -> Result<String> {
+    let input = input.trim();
+    let raw = match input.find("ST=") {
+        Some(i) if input.contains('?') || input.contains('&') => input[i + 3..].split(['&', '#']).next().unwrap_or(""),
+        _ => input,
+    };
+    let parts: Vec<&str> = raw.split('-').collect();
+    let ok = parts.len() == 3
+        && parts[0].len() == 2
+        && parts[0].chars().all(|c| c.is_ascii_alphabetic())
+        && parts[1].len() == 32
+        && parts[1].chars().all(|c| c.is_ascii_hexdigit())
+        && !parts[2].is_empty()
+        && parts[2].chars().all(|c| c.is_ascii_digit());
+    if !ok {
+        bail!("that is not a Battle.net login token (expected the address http://localhost:0/?ST=XX-<32 hex>-<digits>)");
+    }
+    Ok(raw.to_string())
+}
+
+pub(crate) fn locale_of(game: &Game) -> String {
+    let from_tags = Install::open(&game.root).ok().and_then(|i| {
+        i.row(&game.product).ok().and_then(|r| {
+            r.tag_set().into_iter().find(|t| t.len() == 4 && t[..2].chars().all(|c| c.is_ascii_lowercase()) && t[2..].chars().all(|c| c.is_ascii_uppercase()))
+        })
+    });
+    from_tags.unwrap_or_else(|| "enUS".into())
+}
+
+/// Runs the helper inside the game's prefix and returns what it reported.
+fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String> {
+    if HELPER.is_empty() {
+        bail!("this build has no token helper (x86_64-w64-mingw32-gcc was missing when it was compiled)");
+    }
+    let _turn = HELPER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = private_state_dir()?;
+    let exe = dir.join("bnr-token.exe");
+    if std::fs::read(&exe).map(|b| b != HELPER).unwrap_or(true) {
+        std::fs::write(&exe, HELPER)?;
+    }
+    let out = dir.join(format!("helper-out-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out);
+    let mut cmd = launch::build(game, exe.clone(), Some(dir.clone()), args.iter().map(|s| s.to_string()).collect())?;
+    // Proton drops the console; the helper writes its result here instead.
+    cmd.env("BNR_OUT", format!("Z:{}", out.display().to_string().replace('/', "\\")));
+    if let Some(t) = token {
+        cmd.env("BNR_TOKEN", t);
+    }
+    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().context("starting the token helper through Proton")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        if let Some(st) = child.try_wait()? {
+            if !st.success() {
+                bail!("token helper failed ({st})");
+            }
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            bail!("token helper timed out");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // The helper's file may land a moment after the process exits.
+    for _ in 0..20 {
+        if let Some(s) = std::fs::read_to_string(&out).ok().filter(|s| !s.trim().is_empty()) {
+            let _ = std::fs::remove_file(&out);
+            return Ok(s.trim().to_string());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    bail!("token helper reported nothing")
+}
+
+/// Stores the token for the game; the game then logs in with it on `-launcherlogin`.
+fn store_game_token(game: &Game, name: &str, token: &str) -> Result<Saved> {
+    let key = launch_key(game)?;
+    let region = game.region.to_uppercase();
+    let r = run_helper(game, &["write", &key, &region, &locale_of(game)], Some(token))?;
+    if r != "ok" {
+        bail!("token helper said: {r}");
+    }
+    let account_id = token.rsplit('-').next().unwrap_or("").to_string();
+    // A fresh token for the same account keeps what was looked up before.
+    let same = account_login(game, name).filter(|o| o.account_id == account_id);
+    let s = Saved {
+        saved_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        account_id,
+        region,
+        battletag: same.as_ref().and_then(|o| o.battletag.clone()),
+        licenses: same.map(|o| o.licenses).unwrap_or_default(),
+        key,
+    };
+    write_saved(name, &s)?;
+    Ok(s)
+}
+
+fn write_saved(name: &str, s: &Saved) -> Result<()> {
+    private_state_dir()?;
+    std::fs::write(saved_path(name), serde_json::to_vec(s)?)?;
+    Ok(())
+}
+
+/// The saved login's token, read back from the prefix. Secret: never log it.
+pub(crate) fn export_token(game: &Game) -> Result<String> {
+    let r = run_helper(game, &["export", &launch_key(game)?], None)?;
+    match r.as_str() {
+        "none" => bail!("no login saved in this prefix, log in first"),
+        "undecryptable" => bail!("the saved login cannot be read, log in again"),
+        _ => parse_token(&r),
+    }
+}
+
+/// The one login covers chat and the game: it is a login as the Battle.net app, like the official client's.
+/// Its token lives here; the game's own token is made from it (see `finish_login`).
+fn chat_token_path(region: &str) -> PathBuf {
+    state_dir().join(format!("chat-{}.token", region.to_lowercase()))
+}
+
+pub fn chat_login_saved(region: &str) -> bool {
+    chat_token_path(region).is_file()
+}
+
+/// Replaces the saved app login, e.g. with the fresh token the service made.
+pub fn save_chat_token(region: &str, token: &str) -> Result<()> {
+    write_chat_token(region, &parse_token(token)?)
+}
+
+fn write_chat_token(region: &str, token: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    private_state_dir()?;
+    let path = chat_token_path(region);
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    f.write_all(token.as_bytes())?;
+    drop(f);
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// The address of the login page to use for the single login.
+pub fn app_login_url(region: &str) -> String {
+    // The page the official client opens, which keeps the web session for later security checks.
+    if region.eq_ignore_ascii_case("cn") { login_url(region, "App") } else { "https://account.battle.net/login/en/login.app?app=app".to_string() }
+}
+
+/// Shows the login page in the login window and finishes the login with the token it returns.
+pub fn login_all(game: &Game, name: &str) -> Result<Saved> {
+    let token = web_login(&app_login_url(&game.region))?;
+    finish_login(game, name, &token)
+}
+
+/// Takes the token (or the address it ends up in), keeps it for chat, and asks the service for the game's token.
+pub fn finish_login(game: &Game, name: &str, input: &str) -> Result<Saved> {
+    let token = parse_token(input)?;
+    write_chat_token(&game.region, &token)?;
+    let game_token = mint_game_token(game).inspect_err(|_| chat_logout(&game.region))?;
+    if game_token.rsplit('-').next() != token.rsplit('-').next() {
+        chat_logout(&game.region);
+        bail!("the service made a login for a different account");
+    }
+    store_game_token(game, name, &game_token)
+}
+
+pub fn chat_logout(region: &str) {
+    let _ = std::fs::remove_file(chat_token_path(region));
+}
+
+/// Makes a fresh game login from the app login and stores it, as the official client does just before it starts a game.
+pub fn refresh_game_login(game: &Game, name: &str) -> Result<()> {
+    let token = mint_game_token(game)?;
+    store_game_token(game, name, &token).map(|_| ())
+}
+
+/// Stores a game login token the service just made (see `social::Command::GameToken`).
+pub fn store_minted_game_login(game: &Game, name: &str, token: &str) -> Result<()> {
+    store_game_token(game, name, &parse_token(token)?).map(|_| ())
+}
+
+/// Run before starting a game that logs in with the saved login: the service wants a fresh token, so make one.
+/// Returns what went wrong when it cannot; the game can still be started with the token on file.
+pub fn prepare_launch(game: &Game, name: &str) -> Result<()> {
+    if !game.uses_launcher_login() || !chat_login_saved(&game.region) {
+        return Ok(());
+    }
+    refresh_game_login(game, name)
+}
+
+/// A login token for the game, made by the service from the app login, as the official client does before it starts one.
+pub fn mint_game_token(game: &Game) -> Result<String> {
+    let creds = chat_credentials(game)?;
+    let title = crate::bgs::program_code(&launch_key(game)?);
+    let t = crate::social::fetch_game_token(creds, title)?;
+    parse_token(t.expose())
+}
+
+/// A random id for this installation, made once. The service ties a passed security check to it.
+fn device_id() -> Result<String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = state_dir().join("device-id");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let s = s.trim();
+        if s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+            return Ok(s.to_string());
+        }
+    }
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    b[6] = b[6] & 0x0f | 0x40;
+    b[8] = b[8] & 0x3f | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02X}")).collect();
+    let id = format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]);
+    private_state_dir()?;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?.write_all(id.as_bytes())?;
+    Ok(id)
+}
+
+/// One line in the chat log (`chat.log` in the state directory), for finding out why a session ended.
+pub fn note_chat(line: &str) {
+    use std::io::Write;
+    let path = state_dir().join("chat.log");
+    // Start over when it gets long.
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
+}
+
+/// What the social connection needs to sign in. Chat is a session of its own, so it runs alongside the game.
+pub fn chat_credentials(game: &Game) -> Result<crate::social::Credentials> {
+    let token = std::fs::read_to_string(chat_token_path(&game.region)).context("not logged in")?;
+    let token = parse_token(&token)?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let build = rt.block_on(crate::update::remote_version(&game.region, "bna")).map(|v| u64::from(v.build_id)).unwrap_or(0);
+    let path = chat_token_path(&game.region);
+    let source: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> = std::sync::Arc::new(move || std::fs::read_to_string(&path).ok().and_then(|t| parse_token(&t).ok()));
+    // The service sometimes wants a web security check; the login window answers it.
+    // The check ends with a fresh token; keep it, so the next sign-in is not asked again at once.
+    let region = game.region.clone();
+    let challenge: crate::social::Challenge = std::sync::Arc::new(move |url| {
+        let started = std::time::Instant::now();
+        let fresh = web_check(url)?;
+        note_chat(&format!("security check done in {:.0}s ({})", started.elapsed().as_secs_f32(), if started.elapsed().as_secs() < 11 { "without the user" } else { "user was asked" }));
+        write_chat_token(&region, &fresh)?;
+        Ok(fresh)
+    });
+    Ok(crate::social::Credentials { token, region: game.region.clone(), build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locale_of(game), challenge: Some(challenge), device_id: device_id()?, renew: false, token_source: Some(source) })
+}
+
+/// Asks the game service who the saved login belongs to and which WoW licenses the account has, and remembers the answer.
+///
+/// This is a game session of its own, so it is refused while the game runs.
+pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
+    if launch::game_running_for(game) {
+        bail!("close the game first: looking up accounts is a game session of its own");
+    }
+    let mut saved = account_login(game, name).context("not logged in")?;
+    let token = match export_token(game) {
+        Ok(t) => t,
+        // This game has no game login of its own yet: the app login makes one.
+        Err(_) if chat_login_saved(&game.region) => {
+            refresh_game_login(game, name)?;
+            export_token(game)?
+        }
+        Err(e) => return Err(e),
+    };
+    let key = launch_key(game)?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let build = rt.block_on(crate::update::remote_version(&game.region, &game.product))?.build_id;
+    let locale = locale_of(game);
+    let ask = |token: &str| {
+        rt.block_on(crate::bgs::lookup(
+            &game.region,
+            &crate::bgs::Params { token, build: u64::from(build), program: crate::bgs::program_code(&key), platform: "Wn64", locale: &locale, region_id: crate::bgs::endpoint(&game.region)?.1 },
+        ))
+    };
+    let found = match ask(&token) {
+        // The saved game login went stale; the app login can make a new one.
+        Err(e) if e.downcast_ref::<crate::bgs::SecurityCheck>().is_some() && chat_login_saved(&game.region) => {
+            refresh_game_login(game, name)?;
+            ask(&export_token(game)?)?
+        }
+        Err(e) if e.downcast_ref::<crate::bgs::SecurityCheck>().is_some() => bail!("the saved game login has expired; log in again"),
+        r => r?,
+    };
+    if found.account_id != saved.account_id {
+        bail!("the service reports a different account than the saved login");
+    }
+    saved.battletag = found.battletag;
+    saved.licenses = found.licenses;
+    saved.key = key.clone();
+    write_saved(name, &saved)?;
+    Ok(saved)
+}
+
+pub fn clear_login(game: &Game, _name: &str) -> Result<()> {
+    let key = launch_key(game)?;
+    let r = run_helper(game, &["clear", &key], None)?;
+    if r != "ok" {
+        bail!("token helper said: {r}");
+    }
+    // The one login covers every game, so it goes for all of them.
+    if let Ok(dir) = std::fs::read_dir(state_dir()) {
+        for e in dir.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("login-") && n.ends_with(".json"))) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let _ = std::fs::remove_dir_all(state_dir().join("webview"));
+    chat_logout(&game.region);
+    Ok(())
+}
+
+/// Game account (license) the game logs in with, as the official client stores it, e.g. `WoW2`.
+pub fn game_account(game: &Game) -> Result<Option<String>> {
+    let r = run_helper(game, &["get", &launch_key(game)?, "GAME_ACCOUNT"], None)?;
+    Ok(if r == "none" || r.is_empty() { None } else { Some(r) })
+}
+
+pub fn set_game_account(game: &Game, name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 16 || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        bail!("invalid game account name '{name}'");
+    }
+    let r = run_helper(game, &["set", &launch_key(game)?, "GAME_ACCOUNT", name], None)?;
+    if r != "ok" {
+        bail!("token helper said: {r}");
+    }
+    Ok(())
+}
+
+/// License names to offer: the full list from the game service when it was looked up, else what this machine has seen.
+pub fn license_names(game: &Game, name: &str) -> Vec<String> {
+    let s = account_login(game, name);
+    match s.as_ref().filter(|s| !s.licenses.is_empty()) {
+        Some(s) => s.licenses.iter().map(|l| l.name.clone()).collect(),
+        None => account_choices(game, s.as_ref().map(|s| s.account_id.as_str())),
+    }
+}
+
+/// Game accounts this machine has seen for the logged-in Battle.net account: `WTF/Account/<id>#<n>` means `WoW<n>`.
+pub fn account_choices(game: &Game, account_id: Option<&str>) -> Vec<String> {
+    let Some(dir) = Install::open(&game.root).ok().and_then(|i| i.game_dir(&game.product)) else { return vec![] };
+    choices_in(&dir.join("WTF").join("Account"), account_id)
+}
+
+fn choices_in(account_dir: &std::path::Path, account_id: Option<&str>) -> Vec<String> {
+    let mut nums: Vec<u32> = std::fs::read_dir(account_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let (id, n) = name.split_once('#')?;
+            if !id.chars().all(|c| c.is_ascii_digit()) || account_id.is_some_and(|a| a != id) {
+                return None;
+            }
+            n.parse().ok()
+        })
+        .collect();
+    nums.sort_unstable();
+    nums.dedup();
+    nums.into_iter().map(|n| format!("WoW{n}")).collect()
+}
+
+/// Asks the helper whether a token is stored and decryptable; never returns the token.
+pub fn check_login(game: &Game) -> Result<String> {
+    run_helper(game, &["check", &launch_key(game)?], None)
+}
+
+/// The helper that draws web pages for the launcher's own news and shop pages (`bnr-web`).
+pub fn web_helper() -> Option<PathBuf> {
+    let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("bnr-web")));
+    sibling.filter(|p| p.is_file()).or_else(|| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("bnr-web")).find(|c| c.is_file())))
+}
+
+/// The folder holding the web profile (cookies) shared by the login window and the launcher's web pages.
+pub fn web_profile() -> Result<PathBuf> {
+    webview_profile_dir()
+}
+
+/// The login-window helper: `BNR_LOGIN_BIN`, else next to this executable, else on PATH.
+pub fn webview_helper() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("BNR_LOGIN_BIN").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("bnr-login")));
+    sibling.filter(|p| p.is_file()).or_else(|| std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("bnr-login")).find(|c| c.is_file())))
+}
+
+/// The login window's browser profile (owner-only). It keeps the Battle.net web session, as the official client does,
+/// so the service's periodic security check can pass without asking again. Logging out deletes it.
+fn webview_profile_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = state_dir().join("webview");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// Where the login window helper writes its diagnostic trail.
+pub fn webview_log_path() -> PathBuf {
+    state_dir().join("login-webview.log")
+}
+
+/// Shows Blizzard's login page in a window and returns the token once the page redirects to `localhost:0`.
+/// No browser is involved, so the restricted port never matters.
+pub fn web_login(url: &str) -> Result<String> {
+    run_login_window(url, false)
+}
+
+/// Like `web_login`, for a security check: the window stays hidden unless the page needs the user.
+pub fn web_check(url: &str) -> Result<String> {
+    run_login_window(url, true)
+}
+
+fn run_login_window(url: &str, silent: bool) -> Result<String> {
+    let helper = webview_helper().context("login window helper (bnr-login) not found")?;
+    private_state_dir()?;
+    let mut cmd = std::process::Command::new(helper);
+    if silent {
+        cmd.arg("--silent");
+    }
+    let out = cmd
+        .arg(url)
+        .env("BNR_LOGIN_LOG", webview_log_path())
+        .env("BNR_LOGIN_DATA", webview_profile_dir()?)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .context("starting the login window")?;
+    // A captured token counts even if the helper then exited badly.
+    if let Ok(t) = parse_token(String::from_utf8_lossy(&out.stdout).trim()) {
+        return Ok(t);
+    }
+    bail!("the login window ended without a login ({}), see {}", out.status, webview_log_path().display())
+}
+
+/// Opens a site in a window of its own that keeps the login window's cookies, so Battle.net sites know who is logged in.
+pub fn open_web_window(url: &str, title: &str) -> Result<()> {
+    let helper = webview_helper().context("window helper (bnr-login) not found")?;
+    private_state_dir()?;
+    std::process::Command::new(helper)
+        .args(["--browse", "--title", title, url])
+        .env("BNR_LOGIN_DATA", webview_profile_dir()?)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("starting the window")?;
+    Ok(())
+}
+
+/// Opens the login page in the default browser (any browser works); `BNR_BROWSER` overrides the command.
+pub fn open_browser(url: &str) {
+    let bin = std::env::var("BNR_BROWSER").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "xdg-open".into());
+    let _ = std::process::Command::new(bin).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "EU-0123456789abcdef0123456789abcdef-123456789";
+
+    #[test]
+    fn parses_token_from_redirect_or_bare() {
+        assert_eq!(parse_token(TOKEN).unwrap(), TOKEN);
+        assert_eq!(parse_token(&format!("http://localhost:0/?ST={TOKEN}&x=1")).unwrap(), TOKEN);
+        assert_eq!(parse_token(&format!("  http://localhost:0/?foo=1&ST={TOKEN}#frag\n")).unwrap(), TOKEN);
+    }
+
+    #[test]
+    fn web_login_reads_token_from_helper_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let ok = d.path().join("ok.sh");
+        std::fs::write(&ok, format!("#!/bin/sh\necho 'http://localhost:0/?ST={TOKEN}&x=1'\n")).unwrap();
+        let closed = d.path().join("closed.sh");
+        std::fs::write(&closed, "#!/bin/sh\nexit 1\n").unwrap();
+        for f in [&ok, &closed] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The env var is process-wide, so both cases share one test.
+        unsafe { std::env::set_var("BNR_LOGIN_BIN", &ok) };
+        assert_eq!(web_login("https://x").unwrap(), TOKEN);
+        unsafe { std::env::set_var("BNR_LOGIN_BIN", &closed) };
+        assert!(web_login("https://x").unwrap_err().to_string().contains("without a login"));
+        unsafe { std::env::remove_var("BNR_LOGIN_BIN") };
+    }
+
+    #[test]
+    fn license_choices_come_from_wtf_account_dirs() {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["111#1", "111#3", "111#2", "222#1", "SavedVariables", "111#3.zip", "111#x"] {
+            std::fs::create_dir(d.path().join(n)).unwrap();
+        }
+        assert_eq!(choices_in(d.path(), Some("111")), vec!["WoW1", "WoW2", "WoW3"]);
+        assert_eq!(choices_in(d.path(), Some("222")), vec!["WoW1"]);
+        assert_eq!(choices_in(d.path(), None), vec!["WoW1", "WoW2", "WoW3"]);
+        assert!(choices_in(&d.path().join("missing"), None).is_empty());
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        for bad in ["", "hello", "EU-short-1", "EU-0123456789abcdef0123456789abcdeg-1", "http://localhost:0/?nothing=1", "EU-0123456789abcdef0123456789abcdef-"] {
+            assert!(parse_token(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn login_url_per_region() {
+        assert_eq!(login_url("eu", "WoW"), "https://eu.battle.net/login/en/?externalChallenge=login&app=WoW");
+        assert_eq!(login_url("CN", "WoW"), "https://account.battlenet.com.cn/login/en/?externalChallenge=login&app=WoW");
+    }
+}

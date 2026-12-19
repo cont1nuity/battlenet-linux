@@ -1,0 +1,193 @@
+use crate::config::{Game, Launcher};
+use crate::install::Install;
+use anyhow::{Context, Result, bail};
+use bnr_proton::{LaunchSpec, Runtime, discover_runtimes, find_runtime};
+use std::path::{Path, PathBuf};
+
+// Fallback order when a product has no known exe name.
+const EXE_NAMES: &[&str] = &["Wow.exe", "WowClassic.exe", "WowT.exe", "WowB.exe", "WowClassicT.exe", "WowClassicB.exe"];
+
+fn product_exe(product: &str) -> Option<&'static str> {
+    match product {
+        "wow" => Some("Wow.exe"),
+        "wow_classic" | "wow_classic_era" | "wowf" => Some("WowClassic.exe"),
+        "wowt" | "wowxptr" | "wow_classic_ptr" => Some("WowT.exe"),
+        "wow_beta" | "wow_classic_beta" => Some("WowB.exe"),
+        _ => None,
+    }
+}
+
+pub fn find_exe(game_dir: &Path, product: &str, over: Option<&str>) -> Result<PathBuf> {
+    if let Some(name) = over {
+        return Ok(game_dir.join(name));
+    }
+    let preferred = product_exe(product).into_iter().chain(EXE_NAMES.iter().copied());
+    for name in preferred {
+        let p = game_dir.join(name);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    bail!("no game executable found in {}", game_dir.display())
+}
+
+/// Windows path of `root` inside the prefix when it is reachable through drive_c (symlinks included).
+pub fn windows_path(prefix: &Path, root: &Path, rel: &Path) -> Option<String> {
+    let real_root = root.canonicalize().ok()?;
+    let drive_c = prefix.join("pfx").join("drive_c");
+    for pf in ["Program Files (x86)", "Program Files", "Games"] {
+        let cand = drive_c.join(pf).join(root.file_name()?);
+        if cand.canonicalize().ok().as_deref() == Some(real_root.as_path()) {
+            let mut s = format!("C:\\{pf}\\{}", root.file_name()?.to_string_lossy());
+            for c in rel.components() {
+                s.push('\\');
+                s.push_str(&c.as_os_str().to_string_lossy());
+            }
+            return Some(s);
+        }
+    }
+    None
+}
+
+pub fn pick_runtime(name: Option<&str>) -> Result<Runtime> {
+    match name {
+        Some(n) => find_runtime(n).with_context(|| format!("Proton runtime '{n}' not found (see `bnr runtimes`)")),
+        None => discover_runtimes().into_iter().next().context("no Proton runtime found (see `bnr runtimes`)"),
+    }
+}
+
+pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: Vec<String>) -> Result<std::process::Command> {
+    let prefix = game.prefix.clone().context("no prefix configured for this game (bnr add --prefix ...)")?;
+    let runtime = pick_runtime(game.runtime.as_deref())?;
+    std::fs::create_dir_all(&prefix)?;
+    let mut s = LaunchSpec::new(runtime, prefix, exe_arg);
+    s.cwd = cwd;
+    s.args = args.into_iter().map(Into::into).collect();
+    s.env = game.env.iter().map(|(k, v)| (k.into(), v.into())).collect();
+    match game.launcher {
+        Launcher::Proton => Ok(s.command()),
+        Launcher::Umu => {
+            let mut c = std::process::Command::new("umu-run");
+            c.arg(&s.exe).args(&s.args);
+            c.env("WINEPREFIX", &s.prefix);
+            c.env("PROTONPATH", &s.runtime.dir);
+            c.env("GAMEID", "umu-0");
+            for (k, v) in &s.env {
+                c.env(k, v);
+            }
+            if let Some(d) = &s.cwd {
+                c.current_dir(d);
+            }
+            Ok(c)
+        }
+    }
+}
+
+/// Command line for the game; with `launcher_login` it carries the arguments the official client passes.
+pub fn command(game: &Game, extra_args: &[String]) -> Result<std::process::Command> {
+    let inst = Install::open(&game.root)?;
+    let game_dir = inst.play_dir(&game.product);
+    let exe = find_exe(&game_dir, &game.product, game.exe.as_deref())?;
+    let prefix = game.prefix.clone().context("no prefix configured for this game (bnr add --prefix ...)")?;
+    // Same Windows path as the Battle.net app uses keeps the game's shared-memory key stable.
+    let rel_exe = exe.strip_prefix(&game.root).unwrap_or(&exe).to_path_buf();
+    let exe_arg = match windows_path(&prefix, &game.root, &rel_exe) {
+        Some(w) => PathBuf::from(w),
+        None => exe.clone(),
+    };
+    let mut args = Vec::new();
+    if game.uses_launcher_login() {
+        args.extend(["-launcherlogin".to_string(), "-uid".to_string(), game.product.clone()]);
+    }
+    args.extend(game.args.iter().cloned());
+    args.extend(extra_args.iter().cloned());
+    build(game, exe_arg, Some(game_dir), args)
+}
+
+/// The official client inside a prefix, if installed there: only its icon is used.
+pub fn battlenet_exe(prefix: &Path) -> Option<PathBuf> {
+    ["Program Files (x86)", "Program Files"].iter().map(|pf| prefix.join("pfx").join("drive_c").join(pf).join("Battle.net").join("Battle.net.exe")).find(|p| p.is_file())
+}
+
+/// True when a Windows process under this install root is alive.
+pub fn game_running_for(game: &Game) -> bool {
+    crate::update::game_running(&game.root)
+}
+
+/// Asks the game to quit (SIGTERM), then kills what is left after `grace`.
+pub fn stop_game(game: &Game, grace: std::time::Duration) -> Result<()> {
+    let signal = |sig: &str, pids: &[u32]| {
+        let _ = std::process::Command::new("kill").arg(sig).args(pids.iter().map(u32::to_string)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    };
+    let pids = crate::update::game_pids(&game.root);
+    if pids.is_empty() {
+        return Ok(());
+    }
+    signal("-TERM", &pids);
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        if !crate::update::game_running(&game.root) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    signal("-KILL", &crate::update::game_pids(&game.root));
+    Ok(())
+}
+
+/// Starts the game, logging its output to `log` when given.
+pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<std::process::Child> {
+    let mut cmd = command(game, extra_args)?;
+    if let Some((f, f2)) = log.and_then(|p| std::fs::File::create(p).ok()).and_then(|f| f.try_clone().ok().map(|c| (f, c))) {
+        cmd.stdout(f).stderr(f2);
+    }
+    cmd.spawn().context("starting the game")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn windows_path_follows_symlinked_root() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("disk/World of Warcraft");
+        std::fs::create_dir_all(real.join("_retail_")).unwrap();
+        let pf = d.path().join("pfx_root/pfx/drive_c/Program Files (x86)");
+        std::fs::create_dir_all(&pf).unwrap();
+        symlink(&real, pf.join("World of Warcraft")).unwrap();
+        let w = windows_path(&d.path().join("pfx_root"), &real, Path::new("_retail_/Wow.exe")).unwrap();
+        assert_eq!(w, "C:\\Program Files (x86)\\World of Warcraft\\_retail_\\Wow.exe");
+        assert!(windows_path(&d.path().join("other"), &real, Path::new("x")).is_none());
+    }
+
+    #[test]
+    fn stop_game_terminates_processes_of_the_root() {
+        use crate::config::{Game, Launcher};
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("FakeGameRoot_7f3a");
+        std::fs::create_dir(&root).unwrap();
+        // A process whose command line looks like a Windows exe under the root folder.
+        let mut child = std::process::Command::new("bash").args(["-c", "exec -a 'Z:\\\\FakeGameRoot_7f3a\\\\Fake.exe' sleep 60"]).spawn().unwrap();
+        let game = Game { product: "wow".into(), root, region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None };
+        let seen = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            crate::update::game_running(&game.root)
+        });
+        assert!(seen, "fake game not detected");
+        let t = std::time::Instant::now();
+        stop_game(&game, std::time::Duration::from_secs(5)).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(4), "should stop on SIGTERM without waiting for the grace period");
+        assert!(child.wait().is_ok());
+        assert!(!crate::update::game_running(&game.root));
+    }
+
+    #[test]
+    fn exe_by_product_then_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("WowClassic.exe"), "").unwrap();
+        assert_eq!(find_exe(d.path(), "wow", None).unwrap(), d.path().join("WowClassic.exe"));
+        assert!(find_exe(&d.path().join("empty"), "wow", None).is_err());
+    }
+}

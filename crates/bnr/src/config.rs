@@ -1,0 +1,362 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub games: BTreeMap<String, Game>,
+    #[serde(default)]
+    pub settings: Settings,
+    /// How each game (all its versions together) is run, keyed by `catalog::family_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub game_settings: BTreeMap<String, GameSettings>,
+}
+
+/// Run settings shared by every version of a game.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameSettings {
+    #[serde(default = "default_region")]
+    pub region: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub launcher: Launcher,
+    /// Start WoW with the saved login (`-launcherlogin`); on unless turned off.
+    #[serde(default = "yes")]
+    pub launcher_login: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl Default for GameSettings {
+    fn default() -> Self {
+        Self { region: default_region(), prefix: None, runtime: None, launcher: Launcher::default(), launcher_login: true, args: vec![], env: BTreeMap::new() }
+    }
+}
+
+impl GameSettings {
+    fn of(g: &Game) -> Self {
+        Self { region: g.region.clone(), prefix: g.prefix.clone(), runtime: g.runtime.clone(), launcher: g.launcher, launcher_login: g.launcher_login, args: g.args.clone(), env: g.env.clone() }
+    }
+
+    fn apply_to(&self, g: &mut Game) {
+        g.region = self.region.clone();
+        g.prefix = self.prefix.clone();
+        g.runtime = self.runtime.clone();
+        g.launcher = self.launcher;
+        g.launcher_login = self.launcher_login;
+        g.args = self.args.clone();
+        g.env = self.env.clone();
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AfterLaunch {
+    #[default]
+    Keep,
+    Minimize,
+    Close,
+}
+
+/// Launcher-wide options, modelled on the official client's Settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub limit_download: bool,
+    #[serde(default = "default_limit")]
+    pub download_limit_kbps: u32,
+    #[serde(default)]
+    pub limit_while_playing: bool,
+    #[serde(default = "default_playing_limit")]
+    pub playing_limit_kbps: u32,
+    /// Update games as soon as a check finds a new build.
+    #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub after_launch: AfterLaunch,
+    /// Games (by name) shown in the tray menu.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<String>,
+    /// A desktop notification for a new chat message, unless a game is running.
+    #[serde(default = "yes")]
+    pub notify_messages: bool,
+    #[serde(default = "yes")]
+    pub message_sound: bool,
+    /// Closing the window leaves the launcher running in the tray.
+    #[serde(default)]
+    pub close_to_tray: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_limit() -> u32 {
+    4096
+}
+
+fn default_playing_limit() -> u32 {
+    512
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            limit_download: false,
+            download_limit_kbps: default_limit(),
+            limit_while_playing: false,
+            playing_limit_kbps: default_playing_limit(),
+            auto_update: false,
+            after_launch: AfterLaunch::Keep,
+            favorites: vec![],
+            notify_messages: true,
+            message_sound: true,
+            close_to_tray: false,
+        }
+    }
+}
+
+impl Settings {
+    /// Bytes per second to throttle downloads to right now; 0 means unlimited.
+    pub fn effective_limit(&self, playing: bool) -> u64 {
+        let kb = |k: u32| u64::from(k.max(1)) * 1024;
+        if playing && self.limit_while_playing {
+            kb(self.playing_limit_kbps)
+        } else if self.limit_download {
+            kb(self.download_limit_kbps)
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Launcher {
+    /// Run the runtime's `proton` script directly
+    #[default]
+    Proton,
+    /// Go through umu-run (Steam Runtime container), as Faugus does
+    Umu,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Game {
+    pub product: String,
+    pub root: PathBuf,
+    #[serde(default = "default_region")]
+    pub region: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub launcher: Launcher,
+    /// Launch with `-launcherlogin -uid <product>` so the game logs in with the token saved by `bnr login`.
+    #[serde(default)]
+    pub launcher_login: bool,
+    /// Registry key under `Launch Options` that holds the login (default derived from the product, e.g. WoW).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_key: Option<String>,
+    // Overrides the exe picked from the product's game dir.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// What the game was installed with, kept so an interrupted install can be resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<InstallChoice>,
+}
+
+impl Game {
+    /// Whether the game starts with the saved Battle.net login: WoW only, and unless turned off.
+    pub fn uses_launcher_login(&self) -> bool {
+        self.launcher_login && self.product.starts_with("wow")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallChoice {
+    pub locale: String,
+    /// Optional packages left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip: Vec<String>,
+}
+
+fn default_region() -> String {
+    "eu".into()
+}
+
+pub fn config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("bnr").join("config.toml")
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                let mut cfg: Self = toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
+                cfg.apply_settings();
+                Ok(cfg)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Makes every game follow the settings of its game: a game without any yet starts them from its own values, and
+    /// all games share one Wine prefix unless a game sets another, as in the official client.
+    pub fn apply_settings(&mut self) {
+        // A game that already has a prefix is the better seed for the rest of its game.
+        let mut seeds: Vec<&Game> = self.games.values().collect();
+        seeds.sort_by_key(|g| g.prefix.is_none());
+        for g in seeds {
+            self.game_settings.entry(crate::catalog::family_id(&g.product).to_string()).or_insert_with(|| GameSettings::of(g));
+        }
+        let shared = self.game_settings.values().find_map(|s| s.prefix.clone());
+        for s in self.game_settings.values_mut().filter(|s| s.prefix.is_none()) {
+            s.prefix = shared.clone();
+        }
+        for g in self.games.values_mut() {
+            if let Some(s) = self.game_settings.get(crate::catalog::family_id(&g.product)) {
+                s.apply_to(g);
+            }
+        }
+    }
+
+    /// The settings of a game, or what a game added now would start with.
+    pub fn settings_of(&self, family: &str) -> GameSettings {
+        self.game_settings.get(family).cloned().unwrap_or_else(|| {
+            let shared = self.game_settings.values().find(|s| s.prefix.is_some());
+            GameSettings {
+                region: shared.map_or_else(default_region, |s| s.region.clone()),
+                prefix: shared.and_then(|s| s.prefix.clone()),
+                runtime: shared.and_then(|s| s.runtime.clone()),
+                launcher: shared.map(|s| s.launcher).unwrap_or_default(),
+                ..Default::default()
+            }
+        })
+    }
+
+    pub fn set_settings(&mut self, family: &str, s: GameSettings) {
+        self.game_settings.insert(family.to_string(), s);
+        self.apply_settings();
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Picks `name`, or the only configured game when `name` is None.
+    pub fn pick(&self, name: Option<&str>) -> Result<(&str, &Game)> {
+        match name {
+            Some(n) => self
+                .games
+                .get_key_value(n)
+                .map(|(k, v)| (k.as_str(), v))
+                .with_context(|| format!("no game named '{n}' (see `bnr list`)")),
+            None if self.games.len() == 1 => {
+                let (k, v) = self.games.iter().next().unwrap();
+                Ok((k.as_str(), v))
+            }
+            None => anyhow::bail!("several games configured, name one (see `bnr list`)"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_limit_follows_playing_state() {
+        let mut s = Settings::default();
+        assert_eq!(s.effective_limit(false), 0);
+        s.limit_download = true;
+        s.download_limit_kbps = 2000;
+        assert_eq!(s.effective_limit(false), 2000 * 1024);
+        assert_eq!(s.effective_limit(true), 2000 * 1024);
+        s.limit_while_playing = true;
+        s.playing_limit_kbps = 300;
+        assert_eq!(s.effective_limit(true), 300 * 1024);
+        assert_eq!(s.effective_limit(false), 2000 * 1024);
+    }
+
+    fn game(product: &str, prefix: Option<&str>) -> Game {
+        Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: prefix.map(Into::into), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: BTreeMap::new(), install: None }
+    }
+
+    #[test]
+    fn settings_are_shared_by_every_version_of_a_game() {
+        let mut c = Config::default();
+        c.games.insert("wow".into(), game("wow", Some("/p")));
+        c.games.insert("classic".into(), game("wow_classic", None));
+        c.games.insert("d4".into(), game("fenris", None));
+        c.apply_settings();
+        assert_eq!(c.games["classic"].prefix.as_deref(), Some(Path::new("/p")), "an older entry without settings follows the game");
+        let mut s = c.settings_of("wow");
+        s.runtime = Some("GE-Proton".into());
+        s.region = "us".into();
+        s.env.insert("DXVK_HUD".into(), "fps".into());
+        c.set_settings("wow", s);
+        for n in ["wow", "classic"] {
+            assert_eq!((c.games[n].runtime.as_deref(), c.games[n].region.as_str(), c.games[n].env.len()), (Some("GE-Proton"), "us", 1), "{n}");
+        }
+        assert_eq!(c.games["d4"].region, "eu", "another game is not touched");
+        assert!(c.games["d4"].env.is_empty());
+        // What is stored follows the same rule after a reload.
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        c.save(&p).unwrap();
+        let back = Config::load(&p).unwrap();
+        assert_eq!(back.games["classic"].runtime.as_deref(), Some("GE-Proton"));
+        assert_eq!(back.settings_of("fenris").prefix.as_deref(), Some(Path::new("/p")), "a game not added yet starts with the shared prefix");
+    }
+
+    #[test]
+    fn roundtrip_and_pick() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("c/config.toml");
+        let mut c = Config::default();
+        c.games.insert(
+            "wow".into(),
+            Game {
+                product: "wow".into(),
+                root: "/g/wow".into(),
+                region: "eu".into(),
+                prefix: Some("/p".into()),
+                runtime: None,
+                exe: None,
+                launcher: Launcher::Proton,
+                launcher_login: false,
+                launch_key: None,
+                install: None,
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        );
+        c.save(&p).unwrap();
+        let back = Config::load(&p).unwrap();
+        assert_eq!(back.pick(None).unwrap().0, "wow");
+        assert_eq!(back.games["wow"].prefix.as_deref(), Some(Path::new("/p")));
+        assert!(back.pick(Some("nope")).is_err());
+        assert!(Config::load(&d.path().join("missing.toml")).unwrap().games.is_empty());
+    }
+}

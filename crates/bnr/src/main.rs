@@ -1,0 +1,336 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use bnr_core::config::{Config, Game, Launcher, config_path};
+use bnr_core::install::Install;
+use bnr_core::{launch, login, social, update};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "bnr", about = "Battle.net game manager: update installs and launch them with Proton")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List Proton runtimes found on this machine
+    Runtimes,
+    /// Register an existing install
+    Add {
+        name: String,
+        /// Install root (the directory holding .build.info)
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, default_value = "wow")]
+        product: String,
+        #[arg(long, default_value = "eu")]
+        region: String,
+        /// Proton prefix (STEAM_COMPAT_DATA_PATH)
+        #[arg(long)]
+        prefix: Option<PathBuf>,
+        /// Runtime name, substring or path (default: newest found)
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Executable inside the game directory, overrides the per-product default
+        #[arg(long)]
+        exe: Option<String>,
+        #[arg(long, value_enum, default_value = "proton")]
+        launcher: Launcher,
+        /// Extra environment, KEY=VALUE, repeatable
+        #[arg(long = "env", value_parser = parse_env)]
+        env: Vec<(String, String)>,
+    },
+    /// Show configured games
+    List,
+    /// Compare installed and latest builds
+    Status { name: Option<String> },
+    /// Update an install to the latest build
+    Update {
+        name: Option<String>,
+        /// Only report what would be downloaded
+        #[arg(long)]
+        dry_run: bool,
+        /// Run even when the build looks current
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value_t = 16)]
+        jobs: usize,
+        /// Limit download speed in KiB/s (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        limit_kbps: u64,
+    },
+    /// Install a game from Blizzard's servers (see `bnr games` for names)
+    Install {
+        product: String,
+        /// Where to put it (default: ~/Games/<game name>)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long, default_value = "enUS")]
+        locale: String,
+        #[arg(long, default_value = "eu")]
+        region: String,
+        /// Proton prefix (default: the one your other games use)
+        #[arg(long)]
+        prefix: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        /// Leave out an optional package by id (e.g. fenris-hd)
+        #[arg(long = "skip")]
+        skip: Vec<String>,
+        /// Only report what would be downloaded
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value_t = 16)]
+        jobs: usize,
+        /// Limit download speed in KiB/s (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        limit_kbps: u64,
+    },
+    /// List the games that can be installed
+    Games,
+    /// Log in once with your Battle.net account (2FA included): covers the game's saved login and chat
+    Login {
+        name: Option<String>,
+        /// Use your own browser and paste the final address instead of the built-in login window
+        #[arg(long)]
+        paste: bool,
+    },
+    /// Forget the saved login
+    Logout { name: Option<String> },
+    /// Show whether a login is saved
+    Whoami { name: Option<String> },
+    /// Make a fresh game login from the app login (done automatically before every launch)
+    Renew { name: Option<String> },
+    /// Show or change which WoW license (game account) the game logs in with
+    Account {
+        name: Option<String>,
+        /// Select a license, e.g. WoW2
+        #[arg(long)]
+        set: Option<String>,
+        /// Ask the game service for the BattleTag and every WoW license of the account
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Show your friends and watch chat; an inspection aid for the social connection
+    Friends {
+        name: Option<String>,
+        /// Keep listening for this many seconds
+        #[arg(long, default_value_t = 0)]
+        watch: u64,
+        /// Also fetch the latest conversation's history
+        #[arg(long)]
+        history: bool,
+    },
+    /// Start the game through Proton
+    Launch {
+        name: Option<String>,
+        /// Print the command instead of running it
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+}
+
+fn parse_env(s: &str) -> Result<(String, String), String> {
+    s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).ok_or_else(|| "expected KEY=VALUE".to_string())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let path = config_path();
+    let mut cfg = Config::load(&path)?;
+    match cli.cmd {
+        Cmd::Runtimes => {
+            for r in bnr_proton::discover_runtimes() {
+                println!("{}\t{}", r.name, r.dir.display());
+            }
+        }
+        Cmd::Add { name, root, product, region, prefix, runtime, exe, launcher, env } => {
+            let root = root.canonicalize().unwrap_or(root);
+            let inst = Install::open(&root)?;
+            inst.row(&product)?;
+            let launcher_login = product.starts_with("wow");
+            cfg.games.insert(
+                name.clone(),
+                Game { product, root, region, prefix, runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None },
+            );
+            cfg.apply_settings();
+            cfg.save(&path)?;
+            println!("added {name}");
+        }
+        Cmd::List => {
+            for (n, g) in &cfg.games {
+                println!("{n}\t{}\t{}\t{}", g.product, g.region, g.root.display());
+            }
+        }
+        Cmd::Status { name } => {
+            let (n, g) = cfg.pick(name.as_deref())?;
+            let inst = Install::open(&g.root)?;
+            let s = update::status(&inst, g).await?;
+            println!(
+                "{n}: installed {} latest {} ({})",
+                s.local_version,
+                s.remote_version,
+                if s.up_to_date { "up to date" } else { "update available" }
+            );
+        }
+        Cmd::Update { name, dry_run, force, jobs, limit_kbps } => {
+            let (_, g) = cfg.pick(name.as_deref())?;
+            if jobs == 0 {
+                bail!("--jobs must be at least 1");
+            }
+            let inst = Install::open(&g.root)?;
+            let opts = update::Options { dry_run, force, concurrency: jobs, cancel: Default::default(), limiter: bnr_core::throttle::RateLimiter::new(limit_kbps * 1024) };
+            update::update(&inst, g, &opts, &update::stderr_reporter).await?;
+        }
+        Cmd::Games => {
+            for e in bnr_core::catalog::CATALOG {
+                println!("{:<12} {}", e.product, e.name);
+            }
+        }
+        Cmd::Install { product, dir, locale, region, prefix, name, skip, dry_run, jobs, limit_kbps } => {
+            if jobs == 0 {
+                bail!("--jobs must be at least 1");
+            }
+            let entry = bnr_core::catalog::find(&product).with_context(|| format!("'{product}' is not in the catalog, see `bnr games`"))?;
+            let remote = bnr_core::fresh::fetch_remote(&region, &product).await?;
+            let info = bnr_core::fresh::product_info(&remote).await?;
+            let root = dir.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Games").join(if info.dirname.is_empty() { entry.name } else { &info.dirname }));
+            let prefix = prefix.or_else(|| cfg.games.values().find_map(|g| g.prefix.clone())).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/bnr/prefix"));
+            if !dry_run {
+                std::fs::create_dir_all(&prefix)?;
+            }
+            let prefix = Some(prefix);
+            let game = bnr_core::fresh::new_game(&product, &root, &region, prefix, &info, bnr_core::config::InstallChoice { locale: locale.clone(), skip: skip.clone() });
+            let opts = update::Options { dry_run, force: true, concurrency: jobs, cancel: Default::default(), limiter: bnr_core::throttle::RateLimiter::new(limit_kbps * 1024) };
+            bnr_core::fresh::install(&game, &locale, &skip, &opts, &update::stderr_reporter).await?;
+            if !dry_run {
+                let name = name.unwrap_or_else(|| bnr_core::catalog::slug(entry.name));
+                cfg.games.insert(name.clone(), game);
+                cfg.save(&path)?;
+                println!("installed, added as '{name}'");
+            }
+        }
+        Cmd::Login { name, paste } => {
+            let (n, g) = cfg.pick(name.as_deref())?;
+            let (n, mut g) = (n.to_string(), g.clone());
+            let url = login::app_login_url(&g.region);
+            let from_window = if paste || login::webview_helper().is_none() {
+                if !paste {
+                    eprintln!("login window helper not found, falling back to your browser");
+                }
+                None
+            } else {
+                println!("Opening the login window...");
+                Some(login::web_login(&url)?)
+            };
+            let input = match from_window {
+                Some(t) => t,
+                None => {
+                    println!("Log in on this page (it ends on an error page, that is expected):\n\n  {url}\n");
+                    login::open_browser(&url);
+                    println!("Then copy the whole address starting with http://localhost:0/?ST=... from the address bar and paste it here:");
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    line
+                }
+            };
+            let s = tokio::task::block_in_place(|| login::finish_login(&g, &n, &input))?;
+            g.launcher_login = true;
+            cfg.games.insert(n.clone(), g.clone());
+            cfg.save(&path)?;
+            println!("saved login for account {} ({}); '{n}' now starts with -launcherlogin", s.account_id, s.region);
+            match tokio::task::block_in_place(|| login::lookup_account(&g, &n)) {
+                Ok(s) => println!("BattleTag {}, {} WoW licenses", s.battletag.as_deref().unwrap_or("unknown"), s.licenses.len()),
+                Err(e) => eprintln!("could not look up the account details: {e:#}"),
+            }
+        }
+        Cmd::Logout { name } => {
+            let (n, g) = cfg.pick(name.as_deref())?;
+            login::clear_login(g, n)?;
+            println!("login removed");
+        }
+        Cmd::Whoami { name } => {
+            let (n, g) = cfg.pick(name.as_deref())?;
+            match login::account_login(g, n) {
+                Some(s) => println!("{n}: login saved for {} (account {}, {})", s.battletag.as_deref().unwrap_or("unknown BattleTag"), s.account_id, s.region),
+                None => println!("{n}: no login saved by bnr"),
+            }
+            println!("registry: {}", login::check_login(g)?);
+        }
+        Cmd::Account { name, set, refresh } => {
+            let (n, g) = cfg.pick(name.as_deref())?;
+            if refresh {
+                let s = tokio::task::block_in_place(|| login::lookup_account(g, n))?;
+                println!("{}: {} licenses found", s.battletag.as_deref().unwrap_or("(no BattleTag)"), s.licenses.len());
+            }
+            if let Some(acct) = set {
+                if launch::game_running_for(g) {
+                    bail!("close the game first");
+                }
+                login::set_game_account(g, &acct)?;
+                println!("{n}: now using {acct}");
+            }
+            println!("current: {}", login::game_account(g)?.unwrap_or_else(|| "(none)".into()));
+            println!("licenses: {}", login::license_names(g, n).join(", "));
+        }
+        Cmd::Friends { name, watch, history } => {
+            let (_, g) = cfg.pick(name.as_deref())?;
+            let creds = tokio::task::block_in_place(|| login::chat_credentials(g))?;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let social = social::Social::start(creds, move |e| {
+                let _ = tx.send(e);
+            });
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(watch.max(12));
+            let mut seen: std::collections::HashMap<u64, social::Status> = Default::default();
+            while let Ok(Some(e)) = tokio::time::timeout_at(until, rx.recv()).await {
+                match e {
+                    social::Event::Online { battletag, .. } => println!("online as {}", battletag.as_deref().unwrap_or("?")),
+                    social::Event::Friends(f) => println!("{} friends, {} favorites", f.len(), f.iter().filter(|x| x.favorite).count()),
+                    social::Event::Received(i) => println!("{} received invitations", i.len()),
+                    social::Event::Sent(i) => println!("{} sent invitations", i.len()),
+                    social::Event::Unread(u) => println!("{} conversations with unread messages", u.len()),
+                    social::Event::Conversations(c) => {
+                        println!("{} conversations", c.len());
+                        if let (true, Some((peer, _))) = (history, c.first()) {
+                            social.send(social::Command::History { peer: *peer });
+                        }
+                    }
+                    social::Event::History { messages, .. } => println!("history: {} messages, newest at {} us, position {}", messages.len(), messages.last().map_or(0, |m| m.time_us), messages.last().map_or(0, |m| m.position)),
+                    social::Event::Presence { account, status, .. } => {
+                        seen.insert(account, status);
+                    }
+                    social::Event::Whisper(c) => println!("message in conversation {}: {} characters", c.peer, c.text.chars().count()),
+                    social::Event::Failed(e) => println!("failed: {e}"),
+                    social::Event::Offline { reason, retrying } => println!("offline: {reason} (retrying: {retrying})"),
+                    _ => {}
+                }
+            }
+            let count = |s| seen.values().filter(|x| **x == s).count();
+            println!("online {}, away {}, busy {}, offline {}", count(social::Status::Online), count(social::Status::Away), count(social::Status::Busy), count(social::Status::Offline));
+        }
+        Cmd::Renew { name } => {
+            let (n, g) = cfg.pick(name.as_deref())?;
+            tokio::task::block_in_place(|| login::refresh_game_login(g, n))?;
+            println!("fresh game login stored");
+        }
+        Cmd::Launch { name, dry_run, args } => {
+            let (n, g) = cfg.pick(name.as_deref())?;
+            if dry_run {
+                println!("{:?}", launch::command(g, &args)?);
+                return Ok(());
+            }
+            if let Err(e) = tokio::task::block_in_place(|| login::prepare_launch(g, n)) {
+                eprintln!("could not make a fresh game login ({e:#}); starting with the saved one");
+            }
+            let status = launch::start(g, &args, None)?.wait()?;
+            if !status.success() {
+                bail!("game exited with {status}");
+            }
+        }
+    }
+    Ok(())
+}
