@@ -1,0 +1,14 @@
+# Changelog
+
+## 0.1.0
+
+First public release.
+
+- Install, update and repair Blizzard games from the patch servers (NGDP/TACT/CASC), with download limits.
+- Start games through Proton with a per-game prefix, runtime, arguments and environment.
+- Log in with a Battle.net account (2FA and security checks included); the game starts logged in.
+- Launcher with friends list, favorites, chat, notifications, a Chats and Groups window and an account menu.
+- Shop, gift inventory and news inside the launcher.
+- Tray icon, favorite games, per-game settings.
+- `bnr` command line tool.
+- Packages: tarball, x86_64 AppImage, AUR (`battlenet-linux`).

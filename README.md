@@ -1,0 +1,168 @@
+<div align="center">
+
+<img src="packaging/linux/bnr.svg" alt="" width="120" height="120">
+
+# Battlenet Linux
+
+**An unofficial Battle.net launcher for Linux, written in Rust.**<br>
+Install, update and start Blizzard games through Proton, with friends, chat, shop and news in one window.
+
+[![CI](https://github.com/muleyo/battlenet-linux/actions/workflows/ci.yml/badge.svg)](https://github.com/muleyo/battlenet-linux/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/muleyo/battlenet-linux?color=148eff)](https://github.com/muleyo/battlenet-linux/releases/latest)
+[![AUR](https://img.shields.io/aur/version/battlenet-linux?color=1793d1&logo=archlinux&logoColor=white)](https://aur.archlinux.org/packages/battlenet-linux)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-informational)](#license)
+[![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa)](https://github.com/sponsors/muleyo)
+
+<img src="docs/screenshots/main.png" alt="The launcher with the friends list" width="820">
+
+</div>
+
+---
+
+## What it is
+
+The official Battle.net app does not run well under Wine, and the Agent it depends on is the part that breaks most
+often. This project does not use either of them. It talks to Blizzard's patch servers and the Battle.net services
+directly, the way the official client does, and starts the games with [Proton](https://github.com/ValveSoftware/Proton).
+
+It has a graphical launcher that looks and behaves like the official one, and a command line tool for everything the
+launcher does.
+
+## Features
+
+- **Install and update** games straight from Blizzard's CDN. Resumable, verified, with download limits.
+  Existing installs (also from the official client) are picked up with "Add a game".
+- **Launch through Proton** with your own prefix, runtime, environment variables and arguments, per game.
+  Proton and Proton-GE from Steam or `compatibilitytools.d` are found automatically.
+- **Log in once.** Your Battle.net account, 2FA included, in a built-in window. The game starts logged in,
+  with a fresh login every time. No password is stored.
+- **Friends and chat.** Online status, what your friends play, favorites, whispers, unread counts, desktop notifications
+  and a separate "Chats and Groups" window.
+- **Shop, gifts and news** inside the launcher, signed in with your account.
+- **Tray icon**, favorite games, per-game settings, download limits: the options the official launcher has.
+- **Command line** (`bnr`) for scripting: `install`, `update`, `status`, `launch`, `login` and more.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/menu.png" alt="Account menu"></td>
+    <td width="50%"><img src="docs/screenshots/chats.png" alt="Chats and Groups window"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Account menu and status</sub></td>
+    <td align="center"><sub>Chats and Groups window</sub></td>
+  </tr>
+</table>
+
+## Install
+
+### Arch Linux (AUR)
+
+```sh
+yay -S battlenet-linux        # or paru, or any other AUR helper
+```
+
+### AppImage
+
+Download `battlenet-linux-<version>-x86_64.AppImage` from the
+[latest release](https://github.com/muleyo/battlenet-linux/releases/latest), then:
+
+```sh
+chmod +x battlenet-linux-*-x86_64.AppImage
+./battlenet-linux-*-x86_64.AppImage          # the launcher
+./battlenet-linux-*-x86_64.AppImage cli list # the command line tool
+```
+
+### Tarball
+
+The release also has a `.tar.gz` with the binaries, the desktop entry and the icon. It needs GTK 3 and WebKitGTK 4.1
+on the system (see below).
+
+### From source
+
+You need Rust 1.96 or newer, and:
+
+| | Debian / Ubuntu | Arch |
+|---|---|---|
+| Build tools | `build-essential pkg-config` | `base-devel` |
+| GTK and WebKit | `libgtk-3-dev libwebkit2gtk-4.1-dev` | `gtk3 webkit2gtk-4.1` |
+| Input and fonts | `libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev` | `libxkbcommon libxkbcommon-x11 fontconfig` |
+| Login helper (Windows side) | `gcc-mingw-w64-x86-64` | `mingw-w64-gcc` (AUR) |
+
+```sh
+git clone git@github.com:muleyo/battlenet-linux.git
+cd battlenet-linux
+cargo build --release
+target/release/bnr-gui
+```
+
+Without the MinGW compiler everything builds, but `bnr login` and starting games with the saved login are unavailable.
+Keep `bnr-gui`, `bnr-web` and `bnr-login` in the same directory: the launcher starts the other two.
+
+## Getting started
+
+1. Start the launcher (`bnr-gui`, or "Battle.net" in your application menu).
+2. **Add a game**: pick an existing install folder, or install one from Blizzard's servers.
+3. **Log in** with the button in the top bar. Do it once; the launcher renews the game login itself.
+4. Press **Play**.
+
+The same from a terminal:
+
+```sh
+bnr runtimes                                   # Proton runtimes found on this machine
+bnr add wow --root ~/Games/wow --prefix ~/Games/prefix
+bnr login                                      # opens the login window once
+bnr update wow                                 # bring the install up to date
+bnr launch wow
+bnr games                                      # everything that can be installed
+bnr install d3 --region eu --locale enUS
+```
+
+Settings live in `~/.config/bnr/config.toml`, state (login, logs) in `~/.local/state/bnr/`.
+
+## How it works
+
+| Crate | What it does |
+|---|---|
+| `bnr-ngdp` | Blizzard's patch service: versions, CDN list, build info. |
+| `bnr-tact` | TACT file formats: BLTE, encoding, install and download manifests, archive indexes. |
+| `bnr-casc` | The local game storage (`Data/data`): indexes, archives and the shared-memory file. |
+| `bnr` | The game manager: install and update, login, the Battle.net social connection, launching. |
+| `bnr-proton` | Finds Proton runtimes and builds the environment to start a game with. |
+| `bnr-gui` | The launcher, built with [Slint](https://slint.dev). |
+| `bnr-login`, `bnr-web` | WebKitGTK helpers: the login window and the page view for shop, gifts and news. |
+
+## Notes
+
+- **Wayland and X11.** The launcher runs as an X11 window (through Xwayland on a Wayland desktop) so the web pages can
+  live inside it and scroll smoothly. Resizing the window can flicker on some compositors. Setting `BNR_WAYLAND=1`
+  starts it as a native Wayland window instead; the pages are then streamed as pictures and feel slower.
+- **Groups** in the chat window are not implemented yet; whispers and friends are.
+- The first version has only been used with World of Warcraft in daily life. Other games install and launch through
+  the same code, but are less tested. Reports are welcome.
+
+## Disclaimer
+
+This is an independent project. It is **not affiliated with, endorsed by or connected to Blizzard Entertainment**.
+Battle.net, World of Warcraft and the other game names are trademarks of Blizzard Entertainment, Inc. The launcher
+uses your own Battle.net account and your own game files, and ships no Blizzard assets. Use it at your own risk;
+check Blizzard's terms of service before you do.
+
+## Contributing
+
+Issues and pull requests are welcome. Before you open a pull request:
+
+```sh
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Releasing is described in [docs/RELEASING.md](docs/RELEASING.md).
+
+## Sponsor
+
+If the launcher is useful to you, you can support its development on
+[GitHub Sponsors](https://github.com/sponsors/muleyo). Thank you.
+
+## License
+
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
