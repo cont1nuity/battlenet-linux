@@ -23,6 +23,8 @@ const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
 const RENEW_EVERY: Duration = Duration::from_secs(15 * 60);
 const MAX_PAGES: usize = 50;
 const PRESENCE_CHUNK: usize = 200;
+/// A refused chunk is asked for again in pieces this big, so one account the service dislikes costs few friends.
+const PRESENCE_RETRY_CHUNK: usize = 20;
 const MAX_TEXT: usize = 2000;
 
 /// A login token; printing it shows nothing.
@@ -341,6 +343,8 @@ enum Pending {
     History { peer: u64 },
     GameToken { title: u64 },
     Favorite { id: u64, on: bool },
+    /// A presence subscription for these accounts; `split` when it is already the small retry.
+    Presence { ids: Vec<u64>, split: bool },
 }
 
 struct Conn<W> {
@@ -818,6 +822,17 @@ async fn response<W: AsyncWrite + Unpin>(c: &mut Conn<W>, p: Pending, status: u6
                 return Err(status_error(what, status));
             }
         }
+        Pending::Presence { ids, split } => {
+            if status == 0 {
+                return Ok(());
+            }
+            if split || ids.len() <= PRESENCE_RETRY_CHUNK {
+                return Err(anyhow!("presence of {} friends failed (status {status})", ids.len()));
+            }
+            for part in ids.chunks(PRESENCE_RETRY_CHUNK) {
+                presence_call(c, part, true).await?;
+            }
+        }
         Pending::Favorite { id, on } => {
             if status != 0 {
                 return Err(status_error("changing favorites", status));
@@ -942,16 +957,20 @@ async fn subscribe_presence<W: AsyncWrite + Unpin>(c: &mut Conn<W>) -> Result<()
     // The account's own presence too, for its avatar.
     let ids: Vec<u64> = std::iter::once(c.me).chain(c.friends.iter().map(|f| f.id)).collect();
     for chunk in ids.chunks(PRESENCE_CHUNK) {
-        // Packed: the field is declared `[packed = true]`.
-        let mut ids = Writer::default();
-        for id in chunk {
-            ids.varint_raw(*id);
-        }
-        let mut w = Writer::default();
-        w.bytes(1, &ids.0);
-        c.call(SVC_PRESENCE, 3, &w.0, Pending::Silent("presence")).await?;
+        presence_call(c, chunk, false).await?;
     }
     Ok(())
+}
+
+async fn presence_call<W: AsyncWrite + Unpin>(c: &mut Conn<W>, ids: &[u64], split: bool) -> Result<()> {
+    // Packed: the field is declared `[packed = true]`.
+    let mut packed = Writer::default();
+    for id in ids {
+        packed.varint_raw(*id);
+    }
+    let mut w = Writer::default();
+    w.bytes(1, &packed.0);
+    c.call(SVC_PRESENCE, 3, &w.0, Pending::Presence { ids: ids.to_vec(), split }).await
 }
 
 fn friends_note<W>(c: &mut Conn<W>, method: u64, body: &[u8], emit: &(dyn Fn(Event) + Send + Sync)) -> Result<()> {
