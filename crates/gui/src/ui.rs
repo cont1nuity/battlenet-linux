@@ -29,6 +29,8 @@ struct Models {
     friends: Rc<VecModel<FriendRow>>,
     chats: Rc<VecModel<FriendRow>>,
     pop: RefCell<Option<ChatsWindow>>,
+    /// The Chats and Groups window has the Battle.net icon (it may open before the icon is known).
+    pop_icon: std::cell::Cell<bool>,
     pop_msgs: Rc<VecModel<ChatMsg>>,
     choices: Rc<VecModel<AvatarChoice>>,
     changes: Rc<VecModel<ChangeLine>>,
@@ -129,6 +131,15 @@ fn sync_about(app: &App, w: &MainWindow) {
     w.set_update_available(available);
     w.set_update_can_install(can_install && matches!(&app.app_update, AppUpdate::Available(r) if r.appimage.is_some()));
     w.set_contributors(ss(app.contributors.join(", ")));
+}
+
+/// Like the main window, the Chats and Groups window carries the Battle.net icon; tried until both it and the icon exist.
+fn give_popout_icon(app: &App, m: &Models) {
+    if let (false, Some(pw), Some(icon)) = (m.pop_icon.get(), m.pop.borrow().as_ref(), app.app_icon.as_ref())
+        && let Ok(i) = winit::window::Icon::from_rgba(icon.rgba.clone(), icon.w, icon.h)
+    {
+        m.pop_icon.set(pw.window().with_winit_window(|ww| ww.set_window_icon(Some(i))).is_some());
+    }
 }
 
 fn sync(app: &App, w: &MainWindow, m: &Models) {
@@ -669,6 +680,7 @@ fn show_popout(app: &Rc<RefCell<App>>, main: &slint::Weak<MainWindow>, m: &Rc<Mo
     app.borrow_mut().chat.dirty = true;
     if let (Some(pw), Some(win)) = (m.pop.borrow().as_ref(), main.upgrade()) {
         let _ = pw.show();
+        m.pop_icon.set(false);
         sync_chat(&app.borrow(), &win, m);
     }
 }
@@ -869,6 +881,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         friends: Rc::new(VecModel::default()),
         chats: Rc::new(VecModel::default()),
         pop: RefCell::new(None),
+        pop_icon: std::cell::Cell::new(false),
         pop_msgs: Rc::new(VecModel::default()),
         choices: Rc::new(VecModel::default()),
         changes: Rc::new(VecModel::default()),
@@ -1585,6 +1598,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             if changed {
                 sync(&app.borrow(), &win, &m);
             }
+            give_popout_icon(&app.borrow(), &m);
             let chat_dirty = std::mem::take(&mut app.borrow_mut().chat.dirty);
             if chat_dirty {
                 sync_chat(&app.borrow(), &win, &m);

@@ -147,6 +147,8 @@ fn chrome(window: &std::rc::Rc<tao::window::Window>, vbox: &gtk::Box, title: &st
         glib_stop()
     });
     vbox.pack_start(&drag, false, false, 0);
+    // Widgets added after the window exists stay hidden until shown.
+    drag.show_all();
 
     // The frame around the page is the resize handle: the page and the bar cover everything inside it.
     let top = window.gtk_window();
@@ -174,6 +176,21 @@ fn chrome(window: &std::rc::Rc<tao::window::Window>, vbox: &gtk::Box, title: &st
     url
 }
 
+/// The Battle.net icon on the window: the one the launcher saved from the real client, else the plain logo.
+fn set_icon(window: &tao::window::Window) {
+    use gtk::gdk_pixbuf::{Pixbuf, PixbufLoader};
+    use gtk::prelude::{GtkWindowExt, PixbufLoaderExt};
+    let data_home = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+    let saved = data_home.map(|d| d.join("icons/hicolor/256x256/apps/bnet-client.png")).and_then(|p| Pixbuf::from_file(p).ok());
+    let logo = || {
+        let loader = PixbufLoader::with_type("svg").ok()?;
+        loader.write(include_bytes!("../../../docs/logo.svg")).ok()?;
+        loader.close().ok()?;
+        loader.pixbuf()
+    };
+    window.gtk_window().set_icon(saved.or_else(logo).as_ref());
+}
+
 /// Event handlers answer whether the event is dealt with; these never need the toolkit to go on with it.
 fn glib_stop() -> gtk::glib::Propagation {
     gtk::glib::Propagation::Stop
@@ -185,6 +202,8 @@ fn finish(code: i32, why: &str) -> ! {
 }
 
 fn main() {
+    // The same program name as the launcher, so the window manager puts this window with it and shows its icon.
+    gtk::glib::set_prgname(Some("bnet-client"));
     // The AppImage's WebKit looks for its helper processes relative to the working directory (see packaging/appimage).
     if let Some(dir) = std::env::var_os("APPDIR") {
         let _ = std::env::set_current_dir(std::path::Path::new(&dir).join("usr"));
@@ -231,6 +250,7 @@ fn main() {
         .expect("window");
     let window = std::rc::Rc::new(window);
     let vbox = window.default_vbox().expect("gtk container");
+    set_icon(&window);
     let address = chrome(&window, vbox, title.as_deref().unwrap_or("Battle.net"));
     address.set_text(&url);
     let report = move |u: &str| {

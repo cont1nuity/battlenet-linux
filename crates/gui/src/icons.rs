@@ -14,6 +14,7 @@ fn cache_file(exe: &Path) -> Option<PathBuf> {
 
 /// The main icon of a Windows executable; the decoded result is cached as a PNG.
 /// Decoded RGBA pixels, ready to become a texture on the UI thread.
+#[derive(Clone)]
 pub struct RawIcon {
     pub w: u32,
     pub h: u32,

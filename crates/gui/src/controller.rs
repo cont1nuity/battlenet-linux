@@ -203,6 +203,8 @@ pub(crate) struct App {
     contributors_asked: bool,
     /// The version the launcher was updated from, until the changes have been shown.
     pub(crate) whats_new: Option<String>,
+    /// The Battle.net icon, for windows opened later.
+    pub(crate) app_icon: Option<crate::icons::RawIcon>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -387,6 +389,7 @@ impl App {
             contributors: crate::selfupdate::CONTRIBUTORS.iter().map(|s| s.to_string()).collect(),
             contributors_asked: false,
             whats_new,
+            app_icon: None,
         };
         if version_changed {
             app.save();
@@ -629,6 +632,7 @@ impl App {
         if let Some(t) = &self.tray {
             t.set_icon(&icon);
         }
+        self.app_icon = Some(icon.clone());
         std::thread::spawn(move || crate::desktop::install(&icon));
     }
 
