@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5
+
+- Allow only one launcher at a time, show the game icon and Blizzard's key art on game pages
+- Use the bundled app icon for the window, tray and desktop entry, and name the icon file after its pixels so desktops refresh it
+- Hide the game icon for Away, Busy and In App, say <1 minute for friends who just went offline
+- Changelog for 0.1.4
+
 ## 0.1.4
 
 - Suggest Faugus's Battle.net folder as the install location
