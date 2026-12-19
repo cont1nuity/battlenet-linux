@@ -460,6 +460,8 @@ export component MainWindow inherits Window {
     in-out property <string> add-prefix;
     in property <[string]> add-products;
     in-out property <int> add-product-index;
+    // pick a folder with the desktop's dialog: 0 install folder, 1 existing install, 2 add-dialog prefix, 3 game settings prefix
+    callback browse(int);
     callback show-logs();
     callback add-pick-detected(int);
     callback add-root-edited();
@@ -781,7 +783,7 @@ export component MainWindow inherits Window {
                                 if i == root.gs-open: VerticalLayout {
                                     padding-left: 12px; padding-right: 12px; padding-bottom: 10px; spacing: 10px;
                                     Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.gs-region-index; selected(v) => { root.settings-changed(); } } }
-                                    Field { label: "Wine prefix"; LineEdit { text <=> root.gs-prefix; edited(t) => { root.settings-changed(); } } }
+                                    Field { label: "Wine prefix"; LineEdit { text <=> root.gs-prefix; edited(t) => { root.settings-changed(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(3); } } }
                                     Field { label: "Proton runtime"; ComboBox { width: 260px; model: root.gs-runtimes; current-index <=> root.gs-runtime-index; selected(v) => { root.settings-changed(); } } }
                                     Field { label: "Launcher"; ComboBox { width: 160px; model: ["proton", "umu"]; current-index <=> root.gs-launcher-index; selected(v) => { root.settings-changed(); } } }
                                     Field {
@@ -908,8 +910,8 @@ export component MainWindow inherits Window {
                 Field { label: "Game"; ComboBox { model: root.inst-games; current-index <=> root.inst-game-index; selected(v) => { root.inst-game-picked(self.current-index); } } }
                 Field { label: "Language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-locale-index; enabled: root.inst-locales.length > 0; } }
                 Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }
-                Field { label: "Install folder"; LineEdit { text <=> root.inst-dir; } }
-                Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; placeholder-text: "same as your other games"; } }
+                Field { label: "Install folder"; LineEdit { text <=> root.inst-dir; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(0); } } }
+                Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; placeholder-text: "same as your other games"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
                 for p[i] in root.inst-packages: Field {
                     label: i == 0 ? "Optional content" : "";
                     CheckBox { text: p.title; checked: p.checked; toggled => { root.inst-package-toggled(i); } }
@@ -927,10 +929,10 @@ export component MainWindow inherits Window {
                 if root.add-detected.length > 0: Text { text: "Detected installs"; color: P.weak; font-size: 13px * Fonts.scale; }
                 for d[i] in root.add-detected: Btn { text: d; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.add-pick-detected(i); } }
                 Field { label: "Name"; LineEdit { text <=> root.add-name; } }
-                Field { label: "Install folder"; LineEdit { text <=> root.add-root; edited(t) => { root.add-root-edited(); } } }
+                Field { label: "Install folder"; LineEdit { text <=> root.add-root; edited(t) => { root.add-root-edited(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(1); } } }
                 Field { label: "Product"; ComboBox { width: 220px; model: root.add-products; current-index <=> root.add-product-index; } }
                 Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }
-                Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; } }
+                Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
                 HorizontalLayout {
                     spacing: 10px; alignment: end;
                     Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }

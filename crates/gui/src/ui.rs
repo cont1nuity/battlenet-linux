@@ -874,6 +874,19 @@ fn refresh_products(w: &MainWindow, m: &Models, prefer: Option<&str>) {
     w.set_add_product_index(index as i32);
 }
 
+/// Fills the add-existing form from an install folder: its name, the wine prefix around it and the products in it.
+fn fill_existing(win: &MainWindow, m: &Models, p: &std::path::Path) {
+    win.set_add_root(ss(p.display().to_string()));
+    if win.get_add_name().is_empty() {
+        win.set_add_name(ss(p.file_name().map(|n| n.to_string_lossy().to_lowercase().replace(' ', "-")).unwrap_or_default()));
+    }
+    // The wineprefix is the directory above drive_c, when there is one.
+    if let Some(pfx) = p.ancestors().find(|x| x.join("drive_c").is_dir()) {
+        win.set_add_prefix(ss(pfx.display().to_string()));
+    }
+    refresh_products(win, m, None);
+}
+
 fn resize_direction(dir: i32) -> winit::window::ResizeDirection {
     use winit::window::ResizeDirection as D;
     match dir {
@@ -1205,20 +1218,44 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         });
     }
     {
+        // The dialog blocks until it is answered, so it runs on a thread and the answer comes back to this one.
+        let (weak, m) = (w.as_weak(), m.clone());
+        w.on_browse(move |kind| {
+            let Some(win) = weak.upgrade() else { return };
+            let (title, current) = match kind {
+                0 => ("Install folder", win.get_inst_dir()),
+                1 => ("Existing install folder", win.get_add_root()),
+                2 => ("Wine prefix", win.get_add_prefix()),
+                _ => ("Wine prefix", win.get_gs_prefix()),
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let current = current.to_string();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::folder::pick(title, &current));
+            });
+            let (weak, m) = (weak.clone(), m.clone());
+            let _ = slint::spawn_local(async move {
+                let (Ok(Some(dir)), Some(win)) = (rx.await, weak.upgrade()) else { return };
+                let text = ss(dir.display().to_string());
+                match kind {
+                    0 => win.set_inst_dir(text),
+                    1 => fill_existing(&win, &m, &dir),
+                    2 => win.set_add_prefix(text),
+                    _ => {
+                        win.set_gs_prefix(text);
+                        win.invoke_settings_changed();
+                    }
+                }
+            });
+        });
+    }
+    {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_add_pick_detected(move |i| {
             let Some(win) = weak.upgrade() else { return };
             let a = app.borrow();
             let Some(p) = a.add.as_ref().and_then(|f| f.detected.get(i as usize)) else { return };
-            win.set_add_root(ss(p.display().to_string()));
-            if win.get_add_name().is_empty() {
-                win.set_add_name(ss(p.file_name().map(|n| n.to_string_lossy().to_lowercase().replace(' ', "-")).unwrap_or_default()));
-            }
-            // The wineprefix is the directory above drive_c, when there is one.
-            if let Some(pfx) = p.ancestors().find(|x| x.join("drive_c").is_dir()) {
-                win.set_add_prefix(ss(pfx.display().to_string()));
-            }
-            refresh_products(&win, &m, None);
+            fill_existing(&win, &m, p);
         });
     }
     {

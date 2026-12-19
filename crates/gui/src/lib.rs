@@ -4,6 +4,7 @@ mod chat;
 mod controller;
 mod desktop;
 mod embed;
+mod folder;
 mod gifts;
 mod help;
 mod icons;
