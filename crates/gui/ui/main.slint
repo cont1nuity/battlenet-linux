@@ -1,8 +1,8 @@
 import { CheckBox, SpinBox, ComboBox, LineEdit, TextEdit, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
-import { P, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
+import { P, Fonts, Motion, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
 import { FriendsPanel, Social, FriendRow, ChatMsg } from "social.slint";
 import { ChatsWindow } from "chats.slint";
-export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow }
+export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion }
 
 export struct PackageRow {
     id: string,
@@ -74,7 +74,7 @@ export struct GameRow {
 component Field inherits HorizontalLayout {
     in property <string> label;
     spacing: 14px;
-    Text { text: root.label; color: P.weak; font-size: 14px; width: 150px; vertical-alignment: center; }
+    Text { text: root.label; color: P.weak; font-size: 14px * Fonts.scale; width: 150px; vertical-alignment: center; }
     @children
 }
 
@@ -84,16 +84,23 @@ component Dialog inherits Rectangle {
     in property <length> dialog-height: 400px;
     callback closed;
     background: #000000b8;
+    // Fades in, and the box rises a little.
+    property <bool> shown;
+    init => { appear.running = true; }
+    appear := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.shown = true; } }
+    opacity: !Motion.on || root.shown ? 1 : 0;
+    animate opacity { duration: Motion.medium; easing: ease-out; }
     TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } }
     Rectangle {
         width: root.dialog-width; height: root.dialog-height;
-        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2 + (!Motion.on || root.shown ? 0px : 14px);
+        animate y { duration: Motion.medium; easing: ease-out; }
         background: P.card; border-radius: 6px; border-width: 1px; border-color: #2a313f; clip: true;
         VerticalLayout {
             Rectangle {
                 height: 46px; background: #20242d;
-                Text { text: root.heading; color: P.text; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
-                Btn { x: parent.width - 40px; y: 8px; width: 30px; height: 30px; text: "✕"; flat: true; font-size: 14px; clicked => { root.closed(); } }
+                Text { text: root.heading; color: P.text; font-size: 15px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+                Btn { x: parent.width - 40px; y: 8px; width: 30px * Fonts.scale; height: 30px; text: "✕"; flat: true; font-size: 14px * Fonts.scale; clicked => { root.closed(); } }
             }
             @children
         }
@@ -109,12 +116,12 @@ component WebPane inherits Rectangle {
             height: 40px; background: P.topbar;
             HorizontalLayout {
                 padding-left: 8px; padding-right: 8px; spacing: 6px;
-                if root.back-label != "": Btn { text: "‹ " + root.back-label; flat: true; font-size: 13px; width: 100px; height: 30px; y: 5px; clicked => { root.close(); } }
-                Btn { text: "‹"; flat: true; font-size: 18px; width: 30px; height: 30px; y: 5px; enabled: Web.can-back; clicked => { Web.back(); } }
-                Btn { text: "›"; flat: true; font-size: 18px; width: 30px; height: 30px; y: 5px; enabled: Web.can-forward; clicked => { Web.forward(); } }
-                Btn { text: Web.loading ? "✕" : "⟳"; flat: true; font-size: 16px; width: 30px; height: 30px; y: 5px; clicked => { Web.reload(); } }
-                Text { text: Web.url; color: P.weak; font-size: 12px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                Btn { text: "Open in browser"; flat: true; font-size: 12px; width: 120px; height: 30px; y: 5px; clicked => { Web.external(); } }
+                if root.back-label != "": Btn { text: "‹ " + root.back-label; flat: true; font-size: 13px * Fonts.scale; width: 100px * Fonts.scale; height: 30px; y: 5px; clicked => { root.close(); } }
+                Btn { text: "‹"; flat: true; font-size: 18px * Fonts.scale; width: 30px * Fonts.scale; height: 30px; y: 5px; enabled: Web.can-back; clicked => { Web.back(); } }
+                Btn { text: "›"; flat: true; font-size: 18px * Fonts.scale; width: 30px * Fonts.scale; height: 30px; y: 5px; enabled: Web.can-forward; clicked => { Web.forward(); } }
+                Btn { text: Web.loading ? "✕" : "⟳"; flat: true; font-size: 16px * Fonts.scale; width: 30px * Fonts.scale; height: 30px; y: 5px; clicked => { Web.reload(); } }
+                Text { text: Web.url; color: P.weak; font-size: 12px * Fonts.scale; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Btn { text: "Open in browser"; flat: true; font-size: 12px * Fonts.scale; width: 120px * Fonts.scale; height: 30px; y: 5px; clicked => { Web.external(); } }
             }
         }
         view := Rectangle {
@@ -127,7 +134,7 @@ component WebPane inherits Rectangle {
             changed height => { Web.resized(self.width, self.height); Web.geometry(self.ax, self.ay, self.width, self.height); }
             init => { Web.resized(self.width, self.height); Web.geometry(self.ax, self.ay, self.width, self.height); }
             if Web.has-frame: Image { x: 0; y: 0; width: parent.width; height: parent.height; source: Web.frame; image-fit: fill; }
-            if !Web.has-frame && !Web.embedded: Text { text: "Loading..."; color: P.weak; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+            if !Web.has-frame && !Web.embedded: Text { text: "Loading..."; color: P.weak; font-size: 16px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
             fs := FocusScope {
                 key-pressed(e) => { Web.key(true, e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? 4 : 0) + (e.modifiers.alt ? 8 : 0) + (e.modifiers.meta ? 64 : 0)); return accept; }
                 key-released(e) => { Web.key(false, e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? 4 : 0) + (e.modifiers.alt ? 8 : 0) + (e.modifiers.meta ? 64 : 0)); return accept; }
@@ -156,9 +163,9 @@ component ShopPage inherits Rectangle {
         background: @linear-gradient(180deg, #14284a 0%, #0e1117 60%);
         VerticalLayout {
             alignment: center; spacing: 16px; padding: 40px;
-            Text { text: "Battle.net Shop"; color: white; font-size: 36px; horizontal-alignment: center; }
-            Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px; horizontal-alignment: center; }
-            HorizontalLayout { alignment: center; Btn { text: "Open the Shop in a window"; primary: true; font-size: 16px; width: 260px; height: 46px; clicked => { News.open-shop(); } } }
+            Text { text: "Battle.net Shop"; color: white; font-size: 36px * Fonts.scale; horizontal-alignment: center; }
+            Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px * Fonts.scale; horizontal-alignment: center; }
+            HorizontalLayout { alignment: center; Btn { text: "Open the Shop in a window"; primary: true; font-size: 16px * Fonts.scale; width: 260px * Fonts.scale; height: 46px; clicked => { News.open-shop(); } } }
         }
     }
 }
@@ -167,7 +174,7 @@ component GiftsPage inherits Rectangle {
     horizontal-stretch: 1;
     callback close();
     if Web.available: WebPane { back-label: "Back"; close => { root.close(); } }
-    if !Web.available: Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+    if !Web.available: Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
 }
 
 component NewsPage inherits Rectangle {
@@ -176,9 +183,9 @@ component NewsPage inherits Rectangle {
     if !Web.available: Rectangle {
         VerticalLayout {
             alignment: center; spacing: 16px; padding: 40px;
-            Text { text: "Blizzard News"; color: white; font-size: 36px; horizontal-alignment: center; }
-            Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px; horizontal-alignment: center; }
-            HorizontalLayout { alignment: center; Btn { text: "Open the news in your browser"; primary: true; font-size: 16px; width: 280px; height: 46px; clicked => { News.open-news(); } } }
+            Text { text: "Blizzard News"; color: white; font-size: 36px * Fonts.scale; horizontal-alignment: center; }
+            Text { text: "The web page helper (bnr-web) was not found next to the launcher."; color: P.weak; font-size: 14px * Fonts.scale; horizontal-alignment: center; }
+            HorizontalLayout { alignment: center; Btn { text: "Open the news in your browser"; primary: true; font-size: 16px * Fonts.scale; width: 280px * Fonts.scale; height: 46px; clicked => { News.open-news(); } } }
         }
     }
 }
@@ -190,6 +197,8 @@ export component MainWindow inherits Window {
     preferred-height: 720px;
     min-width: 900px;
     min-height: 560px;
+    // Text of the standard widgets (inputs, check boxes, lists) follows the text size too.
+    default-font-size: 14.667px * Fonts.scale;
     // The flip changes the colour by one step, which repaints the whole window (see embed_place).
     background: Web.flip ? P.bg : #0e1118;
 
@@ -298,6 +307,11 @@ export component MainWindow inherits Window {
     in-out property <bool> show-news: true;
     in-out property <bool> show-gifts: true;
     in-out property <bool> show-friends: true;
+    in-out property <bool> animations: true;
+    // 0 small, 1 default, 2 large, 3 extra large
+    in-out property <int> ui-font-index: 1;
+    in-out property <int> chat-font-index: 1;
+    pure function font-factor(i: int) -> float { return i == 0 ? 0.9 : i == 2 ? 1.15 : i == 3 ? 1.3 : 1.0; }
     changed show-shop => { if !root.show-shop && root.nav-page == 1 { root.nav-page = 0; } }
     changed show-news => { if !root.show-news && root.nav-page == 2 { root.nav-page = 0; } }
     changed show-gifts => { if !root.show-gifts && root.nav-page == 3 { root.nav-page = root.prev-page; } }
@@ -372,14 +386,14 @@ export component MainWindow inherits Window {
                 padding-left: 14px;
                 spacing: 10px;
                 if root.has-app-icon: Image { source: root.app-icon; width: 26px; height: 26px; y: (parent.height - self.height) / 2; }
-                Text { text: root.has-app-icon ? "BATTLE.NET" : "BNR"; color: root.has-app-icon ? P.text : P.accent; font-size: root.has-app-icon ? 15px : 20px; font-weight: 700; vertical-alignment: center; }
+                Text { text: root.has-app-icon ? "BATTLE.NET" : "BNR"; color: root.has-app-icon ? P.text : P.accent; font-size: (root.has-app-icon ? 15px : 20px) * Fonts.scale; font-weight: 700; vertical-alignment: center; }
                 Rectangle { width: 16px; }
                 NavTab { text: "Games"; active: root.nav-page == 0; clicked => { root.nav-page = 0; } }
                 if root.show-shop: NavTab { text: "Shop"; active: root.nav-page == 1; clicked => { if root.nav-page == 1 { News.shop-home(); } root.nav-page = 1; } }
                 if root.show-news: NavTab { text: "News"; active: root.nav-page == 2; clicked => { if root.nav-page == 2 { News.news-home(); } root.nav-page = 2; } }
                 Rectangle { horizontal-stretch: 1; }
                 if root.account-text == "Log in": Btn {
-                    text: "Log in"; primary: true; font-size: 14px; width: 96px; height: 32px;
+                    text: "Log in"; primary: true; font-size: 14px * Fonts.scale; width: 96px; height: 32px;
                     y: (parent.height - self.height) / 2;
                     clicked => { root.start-login(); }
                 }
@@ -388,7 +402,7 @@ export component MainWindow inherits Window {
                     FriendsButton { y: (parent.height - self.height) / 2; active: Social.open; clicked => { Social.open = !Social.open; } }
                     if Social.unread-total > 0: Rectangle {
                         x: 24px; y: 4px; width: 20px; height: 20px; border-radius: 10px; background: P.accent;
-                        Text { text: Social.unread-total > 99 ? "99+" : Social.unread-total; color: white; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { text: Social.unread-total > 99 ? "99+" : Social.unread-total; color: white; font-size: 10px * Fonts.scale; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
                 if root.show-gifts: Rectangle {
@@ -396,7 +410,7 @@ export component MainWindow inherits Window {
                     GiftButton { y: (parent.height - self.height) / 2; active: root.nav-page == 3; clicked => { if root.nav-page == 3 { root.nav-page = root.prev-page; } else { root.prev-page = root.nav-page; root.nav-page = 3; } } }
                     if root.gift-count > 0: Rectangle {
                         x: 24px; y: 4px; width: 20px; height: 20px; border-radius: 10px; background: P.accent;
-                        Text { text: root.gift-count > 99 ? "99+" : root.gift-count; color: white; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { text: root.gift-count > 99 ? "99+" : root.gift-count; color: white; font-size: 10px * Fonts.scale; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
                 GearButton { y: (parent.height - self.height) / 2; clicked => { root.open-settings(0); } }
@@ -408,7 +422,9 @@ export component MainWindow inherits Window {
         }
 
         HorizontalLayout {
-            if root.nav-page == 0: HorizontalLayout {
+            if root.nav-page == 0: FadeIn {
+                horizontal-stretch: 1;
+                HorizontalLayout {
             horizontal-stretch: 1;
             // ===== sidebar =====
             Rectangle {
@@ -417,17 +433,18 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     alignment: start;
                     padding-top: 14px;
-                    Rectangle { height: 24px; Text { text: "ALL GAMES"; color: P.weak; font-size: 12px; font-weight: 700; x: 14px; } }
+                    Rectangle { height: 24px; Text { text: "ALL GAMES"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; x: 14px; } }
                     for g in root.games: Rectangle {
                         height: g.kind == 0 ? 36px : 58px;
                         background: g.kind == 1 && g.selected ? P.row-selected : row-ta.has-hover ? P.row-hover : transparent;
+                        animate background { duration: Motion.quick; }
                         if g.kind == 0: Chevron { x: 14px; y: (parent.height - self.height) / 2; open: g.expanded; }
-                        if g.kind == 0: Text { x: 32px; text: g.title; color: P.text; font-size: 14px; font-weight: 700; vertical-alignment: center; width: parent.width - 70px; overflow: elide; }
-                        if g.kind == 0: Text { x: parent.width - 34px; text: g.status; color: P.weak; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; width: 24px; }
+                        if g.kind == 0: Text { x: 32px; text: g.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 700; vertical-alignment: center; width: parent.width - 70px; overflow: elide; }
+                        if g.kind == 0: Text { x: parent.width - 34px; text: g.status; color: P.weak; font-size: 12px * Fonts.scale; vertical-alignment: center; horizontal-alignment: right; width: 24px; }
                         if g.kind == 1 && g.selected: Rectangle { x: 0; width: 3px; background: P.accent; }
                         if g.kind == 1: Tile { x: g.indent ? 30px : 14px; y: 9px; width: 40px; height: 40px; icon: g.icon; has-icon: g.has-icon; tint: g.tint; initials: g.initials; }
-                        if g.kind == 1: Text { x: g.indent ? 80px : 64px; y: 11px; text: (g.favorite ? "★ " : "") + g.title; color: P.text; font-size: 14px; font-weight: 600; width: parent.width - (g.indent ? 90px : 74px); overflow: elide; }
-                        if g.kind == 1: Text { x: g.indent ? 80px : 64px; y: 31px; text: g.status; color: g.status-color; font-size: 12px; width: parent.width - (g.indent ? 90px : 74px); overflow: elide; }
+                        if g.kind == 1: Text { x: g.indent ? 80px : 64px; y: 11px; text: (g.favorite ? "★ " : "") + g.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 600; width: parent.width - (g.indent ? 90px : 74px); overflow: elide; }
+                        if g.kind == 1: Text { x: g.indent ? 80px : 64px; y: 31px; text: g.status; color: g.status-color; font-size: 12px * Fonts.scale; width: parent.width - (g.indent ? 90px : 74px); overflow: elide; }
                         row-ta := TouchArea {
                             mouse-cursor: MouseCursor.pointer;
                             clicked => { if g.kind == 0 { root.toggle-group(g.name); } else { root.select-game(g.name); } }
@@ -440,7 +457,7 @@ export component MainWindow inherits Window {
                         }
                         game-menu := PopupWindow {
                             x: 40px; y: parent.height - 8px; width: 210px; height: 42px;
-                            Rectangle {
+                            FadeIn {
                                 background: P.card; border-radius: 4px; border-width: 1px; border-color: #2a313f;
                                 VerticalLayout { padding: 6px; MenuItem { text: g.favorite ? "Remove from Favorites" : "Add to Favorites"; clicked => { game-menu.close(); root.toggle-favorite(g.name); } } }
                             }
@@ -448,7 +465,7 @@ export component MainWindow inherits Window {
                     }
                     Rectangle {
                         height: 56px;
-                        Btn { x: 14px; y: 12px; width: 112px; height: 32px; text: "+  Add a game"; font-size: 13px; clicked => { root.add-game-open(); } }
+                        Btn { x: 14px; y: 12px; width: 112px * Fonts.scale; height: 32px; text: "+  Add a game"; font-size: 13px * Fonts.scale; clicked => { root.add-game-open(); } }
                     }
                 }
             }
@@ -459,14 +476,14 @@ export component MainWindow inherits Window {
                 horizontal-stretch: 1;
                 if root.selected < 0: Text {
                     text: "No games yet.\nAdd an existing install with \"Add a game\".";
-                    color: P.weak; font-size: 18px; horizontal-alignment: center; vertical-alignment: center;
+                    color: P.weak; font-size: 18px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center;
                 }
                 if root.selected >= 0: VerticalLayout {
                     alignment: start;
                     Rectangle {
                         height: 250px;
                         background: @linear-gradient(180deg, #14487a 0%, #0e1117 100%);
-                        Text { x: 40px; y: 130px; text: root.page-title; color: white; font-size: 40px; font-weight: 400; }
+                        Text { x: 40px; y: 130px; text: root.page-title; color: white; font-size: 40px * Fonts.scale; font-weight: 400; }
                     }
                     Rectangle {
                         height: 420px;
@@ -477,13 +494,13 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 10px;
                                 height: 54px;
-                                Btn { max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: root.primary-label; primary: true; font-size: 22px; enabled: root.primary-enabled; clicked => { root.primary-clicked(); } }
+                                Btn { max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: root.primary-label; primary: true; font-size: 22px * Fonts.scale; enabled: root.primary-enabled; clicked => { root.primary-clicked(); } }
                                 options := Btn {
-                                    max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: "Options"; font-size: 18px;
+                                    max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: "Options"; font-size: 18px * Fonts.scale;
                                     clicked => { options-menu.show(); }
                                     options-menu := PopupWindow {
                                         x: 0px; y: parent.height + 4px; width: 240px; height: 250px;
-                                        Rectangle {
+                                        FadeIn {
                                             background: P.card; border-radius: 4px; border-width: 1px; border-color: #2a313f;
                                             VerticalLayout {
                                                 padding: 6px; spacing: 2px;
@@ -499,23 +516,24 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 if root.show-close-game: Btn {
-                                    max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: root.close-game-label; font-size: 18px; text-color: P.bad;
+                                    max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: root.close-game-label; font-size: 18px * Fonts.scale; text-color: P.bad;
                                     enabled: root.close-game-enabled; clicked => { root.close-game(); }
                                 }
-                                if root.show-cancel: Btn { max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: "Cancel"; font-size: 18px; clicked => { root.cancel-update(); } }
+                                if root.show-cancel: Btn { max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: "Cancel"; font-size: 18px * Fonts.scale; clicked => { root.cancel-update(); } }
                                 Rectangle { horizontal-stretch: 0.01; }
                             }
                             if root.progress-visible: Progress { value: root.progress-value; text: root.progress-text; }
-                            if !root.progress-visible: Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 13px; }
+                            if !root.progress-visible: Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 13px * Fonts.scale; }
                             if root.license-visible: HorizontalLayout {
                                 spacing: 12px; height: 34px; alignment: start;
-                                Text { text: "License"; color: P.weak; font-size: 14px; vertical-alignment: center; }
+                                Text { text: "License"; color: P.weak; font-size: 14px * Fonts.scale; vertical-alignment: center; }
                                 ComboBox { width: 200px; model: root.licenses; current-value: root.license-current; enabled: root.license-enabled; selected(v) => { root.pick-license(v); } }
-                                Btn { text: root.lookup-label; flat: true; enabled: root.lookup-enabled; font-size: 13px; width: 110px; clicked => { root.refresh-licenses(); } }
+                                Btn { text: root.lookup-label; flat: true; enabled: root.lookup-enabled; font-size: 13px * Fonts.scale; width: 110px * Fonts.scale; clicked => { root.refresh-licenses(); } }
                             }
                         }
                     }
                 }
+            }
             }
             }
             if root.nav-page == 1: ShopPage { }
@@ -528,8 +546,8 @@ export component MainWindow inherits Window {
             height: 40px; background: P.card;
             HorizontalLayout {
                 padding-left: 14px; padding-right: 14px; spacing: 12px;
-                Text { text: root.error-text; color: P.bad; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                Btn { text: "Dismiss"; y: 4px; width: 80px; height: 32px; clicked => { root.dismiss-error(); } }
+                Text { text: root.error-text; color: P.bad; font-size: 13px * Fonts.scale; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                Btn { text: "Dismiss"; y: 4px; width: 80px * Fonts.scale; height: 32px; clicked => { root.dismiss-error(); } }
             }
         }
     }
@@ -542,7 +560,7 @@ export component MainWindow inherits Window {
             padding: 18px; spacing: 12px;
             HorizontalLayout {
                 spacing: 12px; height: 34px; alignment: start;
-                Text { text: "Game"; color: P.weak; font-size: 14px; vertical-alignment: center; }
+                Text { text: "Game"; color: P.weak; font-size: 14px * Fonts.scale; vertical-alignment: center; }
                 ComboBox { width: 260px; model: root.avatar-groups; current-index <=> root.avatar-group-index; selected(v) => { root.avatar-group-picked(self.current-index); } }
             }
             Flickable {
@@ -556,7 +574,7 @@ export component MainWindow inherits Window {
                     ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.avatar-picked(a.id); } }
                 }
             }
-            Text { text: "Blizzard decides which avatars your account may use."; color: P.weak; font-size: 12px; }
+            Text { text: "Blizzard decides which avatars your account may use."; color: P.weak; font-size: 12px * Fonts.scale; }
         }
     }
 
@@ -570,7 +588,8 @@ export component MainWindow inherits Window {
                 for t[i] in ["General", "Downloads", "Game Settings", "Interface", "About"]: Rectangle {
                     height: 36px; border-radius: 3px;
                     background: i == root.settings-tab ? P.row-selected : tab-ta.has-hover ? P.row-hover : transparent;
-                    Text { text: t; color: i == root.settings-tab ? white : P.weak; font-size: 14px; font-weight: 600; x: 14px; vertical-alignment: center; }
+                    animate background { duration: Motion.quick; }
+                    Text { text: t; color: i == root.settings-tab ? white : P.weak; font-size: 14px * Fonts.scale; font-weight: 600; x: 14px; vertical-alignment: center; }
                     tab-ta := TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.settings-tab = i; } }
                 }
             }
@@ -579,18 +598,18 @@ export component MainWindow inherits Window {
                 padding: 22px; spacing: 14px; alignment: start;
                 if root.settings-tab == 0: VerticalLayout {
                     spacing: 10px;
-                    Text { text: "When I launch a game"; color: P.text; font-size: 15px; font-weight: 700; }
+                    Text { text: "When I launch a game"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     ComboBox { width: 280px; model: ["Keep the launcher open", "Minimize the launcher", "Close the launcher"]; current-index <=> root.after-launch; selected(v) => { root.settings-changed(); } }
-                    Text { text: "Messages"; color: P.text; font-size: 15px; font-weight: 700; }
+                    Text { text: "Messages"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     CheckBox { text: "Show a notification for new messages (not while a game is running)"; checked <=> root.notify-messages; toggled => { root.settings-changed(); } }
                     CheckBox { text: "Play a sound for new messages"; checked <=> root.message-sound; enabled: root.notify-messages; toggled => { root.settings-changed(); } }
-                    Text { text: "System tray"; color: P.text; font-size: 15px; font-weight: 700; }
+                    Text { text: "System tray"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     CheckBox { text: "Closing the window keeps the launcher running in the tray"; checked <=> root.close-to-tray; enabled: root.tray-available; toggled => { root.settings-changed(); } }
-                    if !root.tray-available: Text { text: "No system tray was found on this desktop."; color: P.weak; font-size: 12px; }
+                    if !root.tray-available: Text { text: "No system tray was found on this desktop."; color: P.weak; font-size: 12px * Fonts.scale; }
                 }
                 if root.settings-tab == 1: VerticalLayout {
                     spacing: 12px;
-                    Text { text: "Bandwidth"; color: P.text; font-size: 15px; font-weight: 700; }
+                    Text { text: "Bandwidth"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     HorizontalLayout {
                         spacing: 10px; alignment: start;
                         CheckBox { text: "Limit download speed to"; checked <=> root.limit-download; toggled => { root.settings-changed(); } }
@@ -603,13 +622,13 @@ export component MainWindow inherits Window {
                         SpinBox { minimum: 16; maximum: 1000000; step-size: 64; value <=> root.playing-limit; enabled: root.limit-playing; edited(v) => { root.settings-changed(); } }
                         Text { text: "KB/s"; color: P.weak; vertical-alignment: center; }
                     }
-                    Text { text: "Updates"; color: P.text; font-size: 15px; font-weight: 700; }
+                    Text { text: "Updates"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     CheckBox { text: "Update games automatically when a new build is found"; checked <=> root.auto-update; toggled => { root.settings-changed(); } }
-                    Text { text: "Limits apply to a running download immediately."; color: P.weak; font-size: 12px; }
+                    Text { text: "Limits apply to a running download immediately."; color: P.weak; font-size: 12px * Fonts.scale; }
                 }
                 if root.settings-tab == 2: VerticalLayout {
                     spacing: 6px;
-                    Text { text: "Settings apply to every version of a game."; color: P.weak; font-size: 12px; }
+                    Text { text: "Settings apply to every version of a game."; color: P.weak; font-size: 12px * Fonts.scale; }
                     ScrollView {
                         height: 460px;
                         VerticalLayout {
@@ -619,9 +638,10 @@ export component MainWindow inherits Window {
                                 Rectangle {
                                     height: 38px; border-radius: 3px;
                                     background: i == root.gs-open ? P.row-selected : head-ta.has-hover ? P.row-hover : #1b2029;
+                                    animate background { duration: Motion.quick; }
                                     Chevron { x: 12px; y: (parent.height - self.height) / 2; open: i == root.gs-open; }
-                                    Text { x: 32px; text: f.title; color: P.text; font-size: 14px; font-weight: 700; vertical-alignment: center; }
-                                    Text { x: parent.width - 220px; width: 208px; text: f.detail; color: P.weak; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                    Text { x: 32px; text: f.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 700; vertical-alignment: center; }
+                                    Text { x: parent.width - 220px; width: 208px; text: f.detail; color: P.weak; font-size: 12px * Fonts.scale; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
                                     head-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.gs-toggle(i); } }
                                 }
                                 if i == root.gs-open: VerticalLayout {
@@ -648,18 +668,30 @@ export component MainWindow inherits Window {
                 }
                 if root.settings-tab == 3: VerticalLayout {
                     spacing: 10px;
-                    Text { text: "Show in the launcher"; color: P.text; font-size: 15px; font-weight: 700; }
+                    Text { text: "Show in the launcher"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     CheckBox { text: "Shop tab"; checked <=> root.show-shop; toggled => { root.settings-changed(); } }
                     CheckBox { text: "News tab"; checked <=> root.show-news; toggled => { root.settings-changed(); } }
                     CheckBox { text: "Gift inventory icon"; checked <=> root.show-gifts; toggled => { root.settings-changed(); } }
                     CheckBox { text: "Friends list"; checked <=> root.show-friends; toggled => { root.settings-changed(); } }
-                    Text { text: "Messages and notifications keep working while the friends list is hidden."; color: P.weak; font-size: 12px; wrap: word-wrap; }
+                    Text { text: "Messages and notifications keep working while the friends list is hidden."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                    CheckBox { text: "Smooth animations"; checked <=> root.animations; toggled => { Motion.on = root.animations; root.settings-changed(); } }
+                    Text { text: "Text size"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 12px; alignment: start;
+                        Text { text: "Interface"; color: P.weak; font-size: 14px * Fonts.scale; width: 130px; vertical-alignment: center; }
+                        ComboBox { width: 200px; model: ["Small", "Default", "Large", "Extra large"]; current-index <=> root.ui-font-index; selected(v) => { Fonts.scale = root.font-factor(self.current-index); root.settings-changed(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px; alignment: start;
+                        Text { text: "Chat messages"; color: P.weak; font-size: 14px * Fonts.scale; width: 130px; vertical-alignment: center; }
+                        ComboBox { width: 200px; model: ["Small", "Default", "Large", "Extra large"]; current-index <=> root.chat-font-index; selected(v) => { Fonts.chat = root.font-factor(self.current-index); root.settings-changed(); } }
+                    }
                 }
                 if root.settings-tab == 4: VerticalLayout {
                     spacing: 10px;
-                    Text { text: "bnr"; color: P.accent; font-size: 24px; font-weight: 700; }
-                    Text { text: "Version " + root.about-version; color: P.text; font-size: 14px; }
-                    Text { text: "An unofficial Battle.net game launcher for Linux. Downloads come straight from Blizzard's CDN; games run through Proton."; color: P.weak; font-size: 13px; wrap: word-wrap; }
+                    Text { text: "bnr"; color: P.accent; font-size: 24px * Fonts.scale; font-weight: 700; }
+                    Text { text: "Version " + root.about-version; color: P.text; font-size: 14px * Fonts.scale; }
+                    Text { text: "An unofficial Battle.net game launcher for Linux. Downloads come straight from Blizzard's CDN; games run through Proton."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
                     AboutSlint { }
                 }
             }
@@ -674,8 +706,8 @@ export component MainWindow inherits Window {
             padding: 22px; spacing: 10px; alignment: start;
             HorizontalLayout {
                 spacing: 8px; height: 34px;
-                Btn { text: "Install a game"; primary: root.add-mode == 0; flat: root.add-mode != 0; font-size: 14px; clicked => { root.add-mode = 0; } }
-                Btn { text: "Add existing install"; primary: root.add-mode == 1; flat: root.add-mode != 1; font-size: 14px; clicked => { root.add-mode = 1; } }
+                Btn { text: "Install a game"; primary: root.add-mode == 0; flat: root.add-mode != 0; font-size: 14px * Fonts.scale; clicked => { root.add-mode = 0; } }
+                Btn { text: "Add existing install"; primary: root.add-mode == 1; flat: root.add-mode != 1; font-size: 14px * Fonts.scale; clicked => { root.add-mode = 1; } }
             }
             if root.add-mode == 0: VerticalLayout {
                 spacing: 10px;
@@ -688,18 +720,18 @@ export component MainWindow inherits Window {
                     label: i == 0 ? "Optional content" : "";
                     CheckBox { text: p.title; checked: p.checked; toggled => { root.inst-package-toggled(i); } }
                 }
-                if root.inst-busy: Text { text: "Reading the game's details..."; color: P.weak; font-size: 13px; }
-                Text { text: "The space needed is checked before the download starts."; color: P.weak; font-size: 12px; }
+                if root.inst-busy: Text { text: "Reading the game's details..."; color: P.weak; font-size: 13px * Fonts.scale; }
+                Text { text: "The space needed is checked before the download starts."; color: P.weak; font-size: 12px * Fonts.scale; }
                 HorizontalLayout {
                     spacing: 10px; alignment: end;
-                    Btn { text: "Cancel"; width: 100px; clicked => { root.add-cancel(); } }
-                    Btn { text: "Install"; primary: true; width: 120px; enabled: !root.inst-busy && root.inst-locales.length > 0 && root.inst-dir != ""; clicked => { root.inst-confirm(); } }
+                    Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }
+                    Btn { text: "Install"; primary: true; width: 120px * Fonts.scale; enabled: !root.inst-busy && root.inst-locales.length > 0 && root.inst-dir != ""; clicked => { root.inst-confirm(); } }
                 }
             }
             if root.add-mode == 1: VerticalLayout {
                 spacing: 10px;
-                if root.add-detected.length > 0: Text { text: "Detected installs"; color: P.weak; font-size: 13px; }
-                for d[i] in root.add-detected: Btn { text: d; height: 30px; font-size: 13px; clicked => { root.add-pick-detected(i); } }
+                if root.add-detected.length > 0: Text { text: "Detected installs"; color: P.weak; font-size: 13px * Fonts.scale; }
+                for d[i] in root.add-detected: Btn { text: d; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.add-pick-detected(i); } }
                 Field { label: "Name"; LineEdit { text <=> root.add-name; } }
                 Field { label: "Install folder"; LineEdit { text <=> root.add-root; edited(t) => { root.add-root-edited(); } } }
                 Field { label: "Product"; ComboBox { width: 220px; model: root.add-products; current-value <=> root.add-product; } }
@@ -707,8 +739,8 @@ export component MainWindow inherits Window {
                 Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; } }
                 HorizontalLayout {
                     spacing: 10px; alignment: end;
-                    Btn { text: "Cancel"; width: 100px; clicked => { root.add-cancel(); } }
-                    Btn { text: "Add"; primary: true; width: 100px; enabled: root.add-name != "" && root.add-root != ""; clicked => { root.add-confirm(); } }
+                    Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }
+                    Btn { text: "Add"; primary: true; width: 100px * Fonts.scale; enabled: root.add-name != "" && root.add-root != ""; clicked => { root.add-confirm(); } }
                 }
             }
         }
@@ -720,22 +752,22 @@ export component MainWindow inherits Window {
         closed => { root.login-cancel(); }
         VerticalLayout {
             padding: 22px; spacing: 12px; alignment: start;
-            if root.login-window-mode: Text { text: "A login window is open. Log in there, 2FA included; it closes by itself when done."; color: P.text; font-size: 14px; wrap: word-wrap; }
-            if root.login-window-mode: Text { text: "Waiting for login..."; color: P.weak; font-size: 13px; }
-            if root.login-window-mode: Btn { text: "Use my browser instead"; width: 210px; clicked => { root.login-use-browser(); } }
-            if !root.login-window-mode: Text { text: "1. Log in on Blizzard's page (it opened in your browser, 2FA included):"; color: P.text; font-size: 14px; }
+            if root.login-window-mode: Text { text: "A login window is open. Log in there, 2FA included; it closes by itself when done."; color: P.text; font-size: 14px * Fonts.scale; wrap: word-wrap; }
+            if root.login-window-mode: Text { text: "Waiting for login..."; color: P.weak; font-size: 13px * Fonts.scale; }
+            if root.login-window-mode: Btn { text: "Use my browser instead"; width: 210px * Fonts.scale; clicked => { root.login-use-browser(); } }
+            if !root.login-window-mode: Text { text: "1. Log in on Blizzard's page (it opened in your browser, 2FA included):"; color: P.text; font-size: 14px * Fonts.scale; }
             if !root.login-window-mode: HorizontalLayout {
                 spacing: 8px;
                 LineEdit { text: root.login-url; read-only: true; }
-                Btn { text: "Open again"; width: 110px; clicked => { root.login-open-browser(); } }
+                Btn { text: "Open again"; width: 110px * Fonts.scale; clicked => { root.login-open-browser(); } }
             }
-            if !root.login-window-mode: Text { text: "2. The page ends on an error for an address starting with http://localhost:0/?ST=...\n    Copy the whole address from the address bar and paste it here:"; color: P.text; font-size: 14px; wrap: word-wrap; }
+            if !root.login-window-mode: Text { text: "2. The page ends on an error for an address starting with http://localhost:0/?ST=...\n    Copy the whole address from the address bar and paste it here:"; color: P.text; font-size: 14px * Fonts.scale; wrap: word-wrap; }
             if !root.login-window-mode: LineEdit { text <=> root.login-paste; input-type: password; placeholder-text: "http://localhost:0/?ST=..."; }
-            if root.login-error != "": Text { text: root.login-error; color: P.bad; font-size: 13px; wrap: word-wrap; }
+            if root.login-error != "": Text { text: root.login-error; color: P.bad; font-size: 13px * Fonts.scale; wrap: word-wrap; }
             if !root.login-window-mode: HorizontalLayout {
                 spacing: 10px; alignment: end;
-                Btn { text: "Cancel"; width: 100px; enabled: !root.login-busy; clicked => { root.login-cancel(); } }
-                Btn { text: root.login-busy ? "Saving..." : "Save login"; primary: true; width: 130px; enabled: !root.login-busy && root.login-paste != ""; clicked => { root.login-save(); } }
+                Btn { text: "Cancel"; width: 100px * Fonts.scale; enabled: !root.login-busy; clicked => { root.login-cancel(); } }
+                Btn { text: root.login-busy ? "Saving..." : "Save login"; primary: true; width: 130px * Fonts.scale; enabled: !root.login-busy && root.login-paste != ""; clicked => { root.login-save(); } }
             }
         }
     }

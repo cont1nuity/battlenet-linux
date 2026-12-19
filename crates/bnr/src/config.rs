@@ -101,6 +101,18 @@ pub struct Settings {
     pub show_gifts: bool,
     #[serde(default = "yes")]
     pub show_friends: bool,
+    /// Fades and slides between states.
+    #[serde(default = "yes")]
+    pub animations: bool,
+    /// Text size in percent: the whole interface, and the chat messages on top of that.
+    #[serde(default = "hundred")]
+    pub interface_text_percent: u32,
+    #[serde(default = "hundred")]
+    pub chat_text_percent: u32,
+}
+
+fn hundred() -> u32 {
+    100
 }
 
 fn yes() -> bool {
@@ -132,6 +144,9 @@ impl Default for Settings {
             show_news: true,
             show_gifts: true,
             show_friends: true,
+            animations: true,
+            interface_text_percent: 100,
+            chat_text_percent: 100,
         }
     }
 }
@@ -346,9 +361,11 @@ mod tests {
     #[test]
     fn interface_parts_show_unless_switched_off() {
         let old: Config = toml::from_str("[settings]\nauto_update = true\n").unwrap();
+        assert!(old.settings.animations, "animations are on unless switched off");
         assert!(old.settings.show_shop && old.settings.show_news && old.settings.show_gifts && old.settings.show_friends, "a config from before the option shows everything");
         let off: Config = toml::from_str("[settings]\nshow_news = false\n").unwrap();
         assert!(off.settings.show_shop && !off.settings.show_news);
+        assert_eq!((old.settings.interface_text_percent, old.settings.chat_text_percent), (100, 100), "text sizes default to the current look");
     }
 
     #[test]

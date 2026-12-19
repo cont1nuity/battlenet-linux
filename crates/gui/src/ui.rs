@@ -1,7 +1,7 @@
 //! Maps the controller's state onto the Slint window and routes the window's callbacks back to it.
 use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, progress_line, PRODUCTS};
 use crate::chat::{Link, RowKind};
-use crate::{Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, News, AvatarChoice, PackageRow, Social};
+use crate::{Fonts, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, News, AvatarChoice, PackageRow, Social};
 use bnr_core::config::{AfterLaunch, Launcher};
 use bnr_core::install::Install;
 use bnr_core::login;
@@ -350,7 +350,7 @@ fn format_time(us: u64) -> String {
     use chrono::Local;
     let Some(t) = i64::try_from(us).ok().and_then(chrono::DateTime::from_timestamp_micros) else { return String::new() };
     let t = t.with_timezone(&Local);
-    if t.date_naive() == Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%d.%m. %H:%M").to_string() }
+    t.format("%d.%m.%Y %H:%M").to_string()
 }
 
 /// Pushes the friends list and the open conversation into the panel.
@@ -435,10 +435,13 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
             let pic = c.avatar_of(peer).and_then(|a| app.avatar_images.get(&a));
             soc.set_chat_avatar(pic.cloned().unwrap_or_default());
             soc.set_chat_has_avatar(pic.is_some());
-            m.chat.set_vec(chat_msgs(c, peer));
+            let msgs = chat_msgs(c, peer);
+            soc.set_chat_text(ss(transcript(&msgs)));
+            m.chat.set_vec(msgs);
         }
         None => {
             soc.set_chat_open(false);
+            soc.set_chat_text(ss(""));
             m.chat.set_vec(vec![]);
         }
     }
@@ -449,6 +452,11 @@ fn chat_sub(c: &crate::chat::Chats, peer: u64) -> (String, i32) {
     let st = c.status_of(peer);
     let sub = if c.is_typing(peer) { "typing...".to_string() } else { c.activity_of(peer).map(String::from).unwrap_or_else(|| status_text(st).to_string()) };
     (sub, status_index(st))
+}
+
+/// A conversation as plain text: who and when, then what was said. One text, so the whole chat can be marked and copied.
+fn transcript(msgs: &[ChatMsg]) -> String {
+    msgs.iter().map(|m| format!("{} - {}\n{}", m.sender, m.time, m.text)).collect::<Vec<_>>().join("\n\n")
 }
 
 fn chat_msgs(c: &crate::chat::Chats, peer: u64) -> Vec<ChatMsg> {
@@ -466,6 +474,11 @@ fn chat_msgs(c: &crate::chat::Chats, peer: u64) -> Vec<ChatMsg> {
 fn sync_popout(app: &App, pw: &ChatsWindow, m: &Models) {
     let c = &app.chat;
     pw.set_can_send(matches!(c.link, Link::Online));
+    // The window has its own copy of the text sizes.
+    let fonts = pw.global::<Fonts>();
+    fonts.set_scale(app.cfg.settings.interface_text_percent as f32 / 100.0);
+    fonts.set_chat(app.cfg.settings.chat_text_percent as f32 / 100.0);
+    pw.global::<Motion>().set_on(app.cfg.settings.animations);
     match c.popout {
         Some(peer) => {
             pw.set_active_id(ss(peer.to_string()));
@@ -481,11 +494,14 @@ fn sync_popout(app: &App, pw: &ChatsWindow, m: &Models) {
             let pic = c.avatar_of(peer).and_then(|a| app.avatar_images.get(&a));
             pw.set_chat_avatar(pic.cloned().unwrap_or_default());
             pw.set_chat_has_avatar(pic.is_some());
-            m.pop_msgs.set_vec(chat_msgs(c, peer));
+            let msgs = chat_msgs(c, peer);
+            pw.set_chat_text(ss(transcript(&msgs)));
+            m.pop_msgs.set_vec(msgs);
         }
         None => {
             pw.set_active_id(ss(""));
             pw.set_chat_open(false);
+            pw.set_chat_text(ss(""));
             m.pop_msgs.set_vec(vec![]);
         }
     }
@@ -649,6 +665,20 @@ fn apply_interface(app: &App, w: &MainWindow) {
     w.set_show_news(s.show_news);
     w.set_show_gifts(s.show_gifts);
     w.set_show_friends(s.show_friends);
+    w.set_animations(s.animations);
+    w.global::<Motion>().set_on(s.animations);
+    let fonts = w.global::<Fonts>();
+    fonts.set_scale(s.interface_text_percent as f32 / 100.0);
+    fonts.set_chat(s.chat_text_percent as f32 / 100.0);
+    w.set_ui_font_index(text_size_index(s.interface_text_percent));
+    w.set_chat_font_index(text_size_index(s.chat_text_percent));
+}
+
+/// The text sizes the settings offer, in percent.
+const TEXT_SIZES: [u32; 4] = [90, 100, 115, 130];
+
+fn text_size_index(percent: u32) -> i32 {
+    TEXT_SIZES.iter().position(|p| *p == percent).unwrap_or(1) as i32
 }
 
 fn load_settings(app: &App, w: &MainWindow, m: &Models) {
@@ -715,6 +745,9 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     s.show_news = w.get_show_news();
     s.show_gifts = w.get_show_gifts();
     s.show_friends = w.get_show_friends();
+    s.animations = w.get_animations();
+    s.interface_text_percent = TEXT_SIZES[w.get_ui_font_index().clamp(0, 3) as usize];
+    s.chat_text_percent = TEXT_SIZES[w.get_chat_font_index().clamp(0, 3) as usize];
     if let Some(family) = app.gs_open.clone() {
         let runtimes: Vec<String> = app.runtimes.iter().map(|r| r.name.clone()).collect();
         let mut g = app.cfg.settings_of(&family);
