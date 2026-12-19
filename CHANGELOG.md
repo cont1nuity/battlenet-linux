@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.7
+
+- Stop a console window from flashing up when the login helper runs under Proton
+- Import games from Faugus and Lutris
+- Add all versions of a game folder at once
+- List many more environment variables in the game settings help
+- Give an existing install a Wine prefix of its own when none is chosen
+- Added launcher.log which logs start facts and login outcomes
+- Fixed a bug which would prevent the login window to show up
+- Show the release build as a status on the commit
+
 ## 0.1.6
 
 - Name the window bnet-client so desktops pick its own icon
