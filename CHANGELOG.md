@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.6
+
+- Name the window bnet-client so desktops pick its own icon
+- Add a start at login option
+- Add Browse buttons for the install folder and the Wine prefix
+- Add Report an issue and Show logs buttons to the About tab
+- Keep logs apart from the saved logins and log what the login helper prints, use X11 for the login window, add Paste to the browser login
+- Keep the changelog commit out of release notes, drop the two entries already there
+
 ## 0.1.5
 
 - Allow only one launcher at a time, show the game icon and Blizzard's key art on game pages
