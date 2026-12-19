@@ -10,7 +10,7 @@ use tao::platform::unix::WindowExtUnix;
 use tao::window::{ResizeDirection, WindowBuilder};
 use webkit2gtk::gio::Cancellable;
 use gtk::prelude::*;
-use webkit2gtk::{CookieManagerExt, LoadEvent, WebViewExt, WebsiteDataManagerExt};
+use webkit2gtk::{CookieManagerExt, LoadEvent, SettingsExt, WebViewExt, WebsiteDataManagerExt};
 use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 #[derive(Debug)]
@@ -204,6 +204,15 @@ fn finish(code: i32, why: &str) -> ! {
 fn main() {
     // The same program name as the launcher, so the window manager puts this window with it and shows its icon.
     gtk::glib::set_prgname(Some("bnet-client"));
+    // The login page is plain: software drawing is fast enough, and it avoids the blank or black window some graphics
+    // setups (NVIDIA, some Mesa and Wayland combinations) get from WebKit's GPU paths. `BNET_CLIENT_LOGIN_GPU=1` turns them back on.
+    if std::env::var_os("BNET_CLIENT_LOGIN_GPU").is_none() {
+        // SAFETY: nothing else runs yet.
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
     // The AppImage's WebKit looks for its helper processes relative to the working directory (see packaging/appimage).
     if let Some(dir) = std::env::var_os("APPDIR") {
         let _ = std::env::set_current_dir(std::path::Path::new(&dir).join("usr"));
@@ -288,6 +297,9 @@ fn main() {
         .expect("webview");
     // A server-side 302 skips the handler above: WebKit reports it as a redirect, then fails to load the address.
     let wk = webview.webview();
+    if let (true, Some(s)) = (std::env::var_os("BNET_CLIENT_LOGIN_GPU").is_none(), webkit2gtk::WebViewExt::settings(&wk)) {
+        s.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
+    }
     let shown = window.clone();
     wk.connect_uri_notify(move |w| {
         if let Some(u) = w.uri() {
