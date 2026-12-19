@@ -46,25 +46,22 @@ Windows helper that writes the game login.
 
 ## A release
 
-1. Update `version` in the workspace `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and add a section to
-   `CHANGELOG.md`.
-2. Commit, tag and push:
+1. Add a section for the new version to `CHANGELOG.md` and push it to `main`. The version number itself is not edited
+   anywhere: the workflow takes it from the tag.
+2. Publish the release from the tag (this is what starts the workflow). With the GitHub CLI:
 
    ```sh
-   git add Cargo.toml Cargo.lock CHANGELOG.md
-   git commit -m "Release 0.1.1"
-   git tag -a v0.1.1 -m "v0.1.1"
-   git push origin main v0.1.1
-   ```
-3. Publish the release (this is what starts the workflow). With the GitHub CLI:
-
-   ```sh
-   gh release create v0.1.1 --title "v0.1.1" --notes-file <(sed -n '/^## 0.1.1/,/^## /p' CHANGELOG.md | sed '1d;$d')
+   gh release create v0.1.2 --target main --title "v0.1.2" --generate-notes
    ```
 
-   or use *Releases → Draft a new release* in the browser.
-4. The workflow checks that the tag matches the crate version, builds on Ubuntu 22.04 (so the binaries run on any
-   distribution with glibc 2.35 or newer) and uploads the files. Check the *Actions* tab.
+   or use *Releases → Draft a new release* in the browser. The notes you give are replaced by the changelog section.
+3. The workflow sets the crate version, the binaries, the file names, the About page and the AUR `pkgver` from the tag
+   (it has to look like `v1.2.3`), builds on Ubuntu 22.04 (so the binaries run on any distribution with glibc 2.35 or
+   newer), copies the `CHANGELOG.md` section of that version into the release notes (and fails when there is none) and
+   uploads the files. Check the *Actions* tab.
+
+The version in `Cargo.toml` in the repository is only what local builds report. It does not have to be kept in step with
+the releases, but updating it now and then keeps the About page of a development build honest.
 
 ## The AUR package without the workflow
 

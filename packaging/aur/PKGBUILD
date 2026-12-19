@@ -1,7 +1,7 @@
 # Maintainer: muleyo <https://github.com/muleyo>
 
 pkgname=battlenet-linux
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Unofficial Battle.net launcher for Linux: updates, installs and starts Blizzard games through Proton'
 arch=(x86_64)

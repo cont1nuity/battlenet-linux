@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.1
+
+The program is now called `bnet-client`, and the launcher got a lot of polish.
+
+- Renamed from `bnr` to `bnet-client` (`bnet-client`, `bnet-client-gui`). Settings, logins and caches move over by themselves on the first start.
+- Settings, About: check for updates on GitHub. An AppImage can update itself, other installs get a link to the release.
+- A "What's new" window after an update (can be switched off), and a Changelog button in Settings, About. The About page also shows the repository and the contributors.
+- Favorite games have their own section at the top of the games list; drag them into the order you like.
+- Context menus and the account menu fade in and out. Smooth animations can be switched off in Settings, Interface.
+- Interface settings: text size for the whole window and for chat messages, and switches to hide the shop, news, gifts and friends list.
+- Chat: messages can be marked and copied, with a right-click menu (copy, copy message, copy the whole chat). Messages show the date and year.
+- Friends who are in a game show its icon; WoW Classic, Forever and other versions are told apart, and friends whose game was not recognized before now show it.
+- Game icons are downloaded for games that are not installed.
+- News open in the embedded browser; a failed presence subscription is retried in smaller pieces.
+- Login window: address bar and window buttons are back, and it carries the Battle.net icon, like the Chats and Groups window.
+- Settings closes when you click outside of it.
+- The AppImage bundles the TLS module it needs.
+- The AUR package is not available yet (registrations are closed).
+
 ## 0.1.0
 
 First public release.
@@ -9,8 +28,6 @@ First public release.
 - Log in with a Battle.net account (2FA and security checks included); the game starts logged in.
 - Launcher with friends list, favorites, chat, notifications, a Chats and Groups window and an account menu.
 - Shop, gift inventory and news inside the launcher.
-- Tray icon, favorite games (a Favorites section in the list, drag to put them in order), per-game settings.
-- Check for updates in Settings, About: finds a newer GitHub release; an AppImage can update itself.
-- A window with what changed after an update (can be switched off), and a Changelog button in Settings, About.
-- `bnet-client` command line tool.
-- Packages: tarball and x86_64 AppImage. An AUR package (`battlenet-linux`) is planned.
+- Tray icon, favorite games, per-game settings.
+- `bnr` command line tool.
+- Packages: tarball, x86_64 AppImage, AUR (`battlenet-linux`).

@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "bnet-casc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "md-5",
  "tempfile",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "bnet-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bnet-casc",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "bnet-client-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bnet-client",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "bnet-client-login"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cairo-rs",
  "gdk",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "bnet-ngdp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "hex",
@@ -728,14 +728,14 @@ dependencies = [
 
 [[package]]
 name = "bnet-proton"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "bnet-tact"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "md-5",
