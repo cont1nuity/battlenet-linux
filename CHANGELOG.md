@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- Pick up version from release
+- Fix token helper failing inside the AppImage
+
 ## 0.1.1
 
 The program is now called `bnet-client`, and the launcher got a lot of polish.
