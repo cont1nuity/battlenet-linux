@@ -690,7 +690,7 @@ export component MainWindow inherits Window {
     // ===== avatar picker =====
     if root.avatar-live: Dialog {
         open: root.avatar-open; faded-out => { root.avatar-live = false; }
-        heading: "Choose your avatar"; dialog-width: 700px; dialog-height: 580px;
+        heading: "Choose your avatar"; dialog-width: 700px; dialog-height: 540px;
         closed => { root.avatar-closed(); }
         VerticalLayout {
             padding: 18px; spacing: 12px;
@@ -898,7 +898,7 @@ export component MainWindow inherits Window {
     // ===== add-game dialog =====
     if root.add-live: Dialog {
         open: root.add-open; faded-out => { root.add-live = false; }
-        heading: root.add-mode == 0 ? "Install a game" : "Add an existing install"; dialog-width: 640px; dialog-height: 500px;
+        heading: root.add-mode == 0 ? "Install a game" : "Add an existing install"; dialog-width: 640px; dialog-height: 580px;
         closed => { root.add-cancel(); }
         VerticalLayout {
             padding: 22px; spacing: 10px; alignment: start;
@@ -936,7 +936,8 @@ export component MainWindow inherits Window {
                 Field { label: "Install folder"; LineEdit { text <=> root.add-root; edited(t) => { root.add-root-edited(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(1); } } }
                 Field { label: "Product"; ComboBox { width: 220px; model: root.add-products; current-index <=> root.add-product-index; } }
                 Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }
-                Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
+                Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; placeholder-text: "a new one is created for you"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
+                Text { text: "Leave the prefix empty to get a new one, for an install moved over from Windows. It is set up the first time the game starts."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 10px; alignment: end;
                     Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }

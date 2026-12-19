@@ -1458,17 +1458,29 @@ impl App {
         self.add = Some(AddForm { product: "wow".into(), region: "eu".into(), detected: find_installs(), faugus: bnet_core::install::faugus_battlenet_prefix(), ..Default::default() });
     }
 
+    /// The Wine prefix a game gets when none is chosen: the one the other games of it share, else a new one of our own
+    /// (Proton sets it up the first time the game starts).
+    fn default_prefix(&self, product: &str) -> PathBuf {
+        self.cfg.settings_of(bnet_core::catalog::family_id(product)).prefix.unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            home.join(".local/share/bnet-client/prefix")
+        })
+    }
+
     /// Adds the game described by the dialog; on failure the dialog stays and the error is shown.
     pub(crate) fn add_confirm(&mut self, f: AddForm) -> bool {
         let root = PathBuf::from(&f.root);
         match Install::open(&root).and_then(|i| i.row(&f.product).map(|_| ())) {
             Ok(()) => {
+                // No prefix given (an install moved over from Windows, say): make one of our own.
+                let prefix = if f.prefix.trim().is_empty() { self.default_prefix(&f.product) } else { PathBuf::from(f.prefix.trim()) };
+                let _ = std::fs::create_dir_all(&prefix);
                 let game = Game {
                     launcher_login: f.product.starts_with("wow"),
                     product: f.product,
                     root: root.canonicalize().unwrap_or(root),
                     region: f.region,
-                    prefix: if f.prefix.is_empty() { None } else { Some(f.prefix.into()) },
+                    prefix: Some(prefix),
                     runtime: None,
                     launcher: Launcher::Proton,
                     launch_key: None,
@@ -1532,14 +1544,7 @@ impl App {
             self.error = Some(format!("{} is already installed there; use \"Add existing install\"", entry.name));
             return false;
         }
-        let prefix = if req.prefix.trim().is_empty() {
-            self.cfg.settings_of(bnet_core::catalog::family_id(&req.product)).prefix.unwrap_or_else(|| {
-                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-                home.join(".local/share/bnet-client/prefix")
-            })
-        } else {
-            PathBuf::from(req.prefix.trim())
-        };
+        let prefix = if req.prefix.trim().is_empty() { self.default_prefix(&req.product) } else { PathBuf::from(req.prefix.trim()) };
         let _ = std::fs::create_dir_all(&prefix);
         let base = bnet_core::catalog::slug(entry.name);
         let mut name = base.clone();

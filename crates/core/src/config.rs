@@ -279,6 +279,12 @@ impl Config {
         for g in seeds {
             self.game_settings.entry(crate::catalog::family_id(&g.product).to_string()).or_insert_with(|| GameSettings::of(g));
         }
+        // Settings made before the family had a game (just a region, say) take the prefix of the first game added.
+        for g in self.games.values() {
+            if let (Some(p), Some(s)) = (&g.prefix, self.game_settings.get_mut(crate::catalog::family_id(&g.product))) {
+                s.prefix.get_or_insert_with(|| p.clone());
+            }
+        }
         let shared = self.game_settings.values().find_map(|s| s.prefix.clone());
         for s in self.game_settings.values_mut().filter(|s| s.prefix.is_none()) {
             s.prefix = shared.clone();
@@ -396,6 +402,20 @@ mod tests {
         let back = Config::load(&p).unwrap();
         assert_eq!(back.games["classic"].runtime.as_deref(), Some("GE-Proton"));
         assert_eq!(back.settings_of("fenris").prefix.as_deref(), Some(Path::new("/p")), "a game not added yet starts with the shared prefix");
+    }
+
+    #[test]
+    fn a_game_added_after_the_settings_keeps_its_prefix() {
+        // Logging in without a game stores a region for the family; the first game added must not lose its prefix to it.
+        let mut c = Config::default();
+        let mut s = c.settings_of("wow");
+        s.region = "us".into();
+        c.set_settings("wow", s);
+        c.games.insert("wow".into(), game("wow", Some("/own")));
+        c.apply_settings();
+        assert_eq!(c.games["wow"].prefix.as_deref(), Some(Path::new("/own")));
+        assert_eq!(c.games["wow"].region, "us", "the region chosen before stays");
+        assert_eq!(c.settings_of("wow").prefix.as_deref(), Some(Path::new("/own")));
     }
 
     #[test]
