@@ -13,6 +13,43 @@ export global Motion {
     out property <duration> medium: root.on ? 220ms : 0ms;
 }
 
+/// The menu that is open in this window, if any. Menus are drawn inside the window (see `MenuLayer`) so they can fade.
+export global Menu {
+    in-out property <bool> open;
+    in-out property <string> kind;
+    in-out property <string> arg;
+    in-out property <string> label;
+    in-out property <bool> flag-a;
+    in-out property <bool> flag-b;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <length> width: 200px;
+    // The message a message menu belongs to, and what was chosen (the row listens to `tick`).
+    in-out property <int> owner: -1;
+    in-out property <string> action;
+    in-out property <int> tick;
+    // kind, arg, action
+    callback picked(string, string, string);
+    public function show(px: length, py: length, pw: length, k: string, a: string, l: string, fa: bool, fb: bool, o: int) {
+        Menu.x = px;
+        Menu.y = py;
+        Menu.width = pw;
+        Menu.kind = k;
+        Menu.arg = a;
+        Menu.label = l;
+        Menu.flag-a = fa;
+        Menu.flag-b = fb;
+        Menu.owner = o;
+        Menu.open = true;
+    }
+    public function pick(act: string) {
+        Menu.open = false;
+        Menu.action = act;
+        Menu.tick += 1;
+        Menu.picked(Menu.kind, Menu.arg, act);
+    }
+}
+
 export global P {
     out property <color> bg: #0e1117;
     out property <color> topbar: #090b10;
@@ -125,6 +162,18 @@ export component FadeIn inherits Rectangle {
     @children
 }
 
+/// Fades its content in while sliding it in sideways; for a view that replaces another one in the same place.
+export component SlideIn inherits Rectangle {
+    in property <length> from: 18px;
+    property <bool> shown;
+    init => { appear.running = true; }
+    appear := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.shown = true; } }
+    opacity: !Motion.on || root.shown ? 1 : 0;
+    x: !Motion.on || root.shown ? 0px : root.from;
+    animate opacity, x { duration: Motion.medium; easing: ease-out; }
+    @children
+}
+
 /// A chevron that points down when open and right when closed.
 export component Chevron inherits Rectangle {
     in property <bool> open: true;
@@ -204,7 +253,6 @@ export component MenuItem inherits Rectangle {
     callback clicked;
     height: 30px; border-radius: 3px;
     background: root.enabled && ta.has-hover ? #ffffff14 : transparent;
-    animate background { duration: Motion.quick; }
     Text { x: 10px; text: root.text; color: root.enabled ? root.text-color : P.weak; font-size: 14px * Fonts.scale; vertical-alignment: center; }
     ta := TouchArea { enabled: root.enabled; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
 }
@@ -239,7 +287,7 @@ export component HelpTip inherits Rectangle {
     }
     tip := PopupWindow {
         x: -466px; y: -4px; width: 460px; height: 40px + root.items.length * 44px;
-        FadeIn {
+        Rectangle {
             background: P.card; border-radius: 4px; border-width: 1px; border-color: #2a313f;
             VerticalLayout {
                 padding: 8px; spacing: 2px;
@@ -247,7 +295,6 @@ export component HelpTip inherits Rectangle {
                 for it[i] in root.items: Rectangle {
                     height: 42px; border-radius: 3px;
                     background: item-ta.has-hover ? #ffffff14 : transparent;
-                    animate background { duration: Motion.quick; }
                     VerticalLayout {
                         padding-left: 8px; padding-right: 8px; alignment: center; spacing: 2px;
                         Text { text: it.text; color: P.accent-hover; font-size: 13px * Fonts.scale; font-family: "monospace"; overflow: elide; }

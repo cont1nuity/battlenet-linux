@@ -1,8 +1,8 @@
 import { CheckBox, SpinBox, ComboBox, LineEdit, TextEdit, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
-import { P, Fonts, Motion, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
-import { FriendsPanel, Social, FriendRow, ChatMsg } from "social.slint";
+import { P, Fonts, Motion, Menu, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
+import { FriendsPanel, Social, FriendRow, ChatMsg, MenuLayer } from "social.slint";
 import { ChatsWindow } from "chats.slint";
-export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion }
+export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion, Menu }
 
 export struct PackageRow {
     id: string,
@@ -470,15 +470,8 @@ export component MainWindow inherits Window {
                             pointer-event(e) => {
                                 if e.kind == PointerEventKind.down { FocusCtl.tick += 1; }
                                 if g.kind == 1 && e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
-                                    game-menu.show();
+                                    Menu.show(row-ta.absolute-position.x + row-ta.mouse-x, row-ta.absolute-position.y + row-ta.mouse-y, 210px, "game", g.name, "", g.favorite, false, -1);
                                 }
-                            }
-                        }
-                        game-menu := PopupWindow {
-                            x: 40px; y: parent.height - 8px; width: 210px; height: 42px;
-                            FadeIn {
-                                background: P.card; border-radius: 4px; border-width: 1px; border-color: #2a313f;
-                                VerticalLayout { padding: 6px; MenuItem { text: g.favorite ? "Remove from Favorites" : "Add to Favorites"; clicked => { game-menu.close(); root.toggle-favorite(g.name); } } }
                             }
                         }
                     }
@@ -516,23 +509,7 @@ export component MainWindow inherits Window {
                                 Btn { max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: root.primary-label; primary: true; font-size: 22px * Fonts.scale; enabled: root.primary-enabled; clicked => { root.primary-clicked(); } }
                                 options := Btn {
                                     max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: "Options"; font-size: 18px * Fonts.scale;
-                                    clicked => { options-menu.show(); }
-                                    options-menu := PopupWindow {
-                                        x: 0px; y: parent.height + 4px; width: 240px; height: 250px;
-                                        FadeIn {
-                                            background: P.card; border-radius: 4px; border-width: 1px; border-color: #2a313f;
-                                            VerticalLayout {
-                                                padding: 6px; spacing: 2px;
-                                                MenuItem { text: "Scan and Repair"; enabled: root.repair-enabled; clicked => { options-menu.close(); root.scan-repair(); } }
-                                                MenuItem { text: "Check for Updates"; enabled: root.check-enabled; clicked => { options-menu.close(); root.check-updates(); } }
-                                                MenuItem { text: "Show in File Manager"; clicked => { options-menu.close(); root.show-files(); } }
-                                                MenuItem { text: "Game Settings"; clicked => { options-menu.close(); root.open-settings(2); } }
-                                                MenuItem { text: root.page-favorite ? "Remove from Favorites" : "Add to Favorites"; clicked => { options-menu.close(); root.toggle-favorite(root.page-name); } }
-                                                MenuItem { text: "Remove from Launcher"; text-color: P.bad; clicked => { options-menu.close(); root.remove-game(); } }
-                                                Rectangle { height: 34px; HorizontalLayout { padding-left: 6px; CheckBox { text: "Dry run (no download)"; checked <=> root.dry-run; } } }
-                                            }
-                                        }
-                                    }
+                                    clicked => { Menu.show(self.absolute-position.x, self.absolute-position.y + self.height + 4px, 240px, "options", "", "", false, false, -1); }
                                 }
                                 if root.show-close-game: Btn {
                                     max-width: 200px; min-width: 110px; horizontal-stretch: 1; height: 54px; text: root.close-game-label; font-size: 18px * Fonts.scale; text-color: P.bad;
@@ -793,6 +770,19 @@ export component MainWindow inherits Window {
                 Btn { text: root.login-busy ? "Saving..." : "Save login"; primary: true; width: 130px * Fonts.scale; enabled: !root.login-busy && root.login-paste != ""; clicked => { root.login-save(); } }
             }
         }
+    }
+
+    // ===== menus: drawn over everything, they fade in and out =====
+    MenuLayer {
+        width: root.width; height: root.height;
+        if Menu.kind == "game": MenuItem { text: Menu.flag-a ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.open = false; root.toggle-favorite(Menu.arg); } }
+        if Menu.kind == "options": MenuItem { text: "Scan and Repair"; enabled: root.repair-enabled; clicked => { Menu.open = false; root.scan-repair(); } }
+        if Menu.kind == "options": MenuItem { text: "Check for Updates"; enabled: root.check-enabled; clicked => { Menu.open = false; root.check-updates(); } }
+        if Menu.kind == "options": MenuItem { text: "Show in File Manager"; clicked => { Menu.open = false; root.show-files(); } }
+        if Menu.kind == "options": MenuItem { text: "Game Settings"; clicked => { Menu.open = false; root.open-settings(2); } }
+        if Menu.kind == "options": MenuItem { text: root.page-favorite ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.open = false; root.toggle-favorite(root.page-name); } }
+        if Menu.kind == "options": MenuItem { text: "Remove from Launcher"; text-color: P.bad; clicked => { Menu.open = false; root.remove-game(); } }
+        if Menu.kind == "options": Rectangle { height: 34px; HorizontalLayout { padding-left: 6px; CheckBox { text: "Dry run (no download)"; checked <=> root.dry-run; } } }
     }
 
     // ===== window edges: resize handles for the frameless window =====

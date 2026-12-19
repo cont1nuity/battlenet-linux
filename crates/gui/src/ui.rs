@@ -1,7 +1,7 @@
 //! Maps the controller's state onto the Slint window and routes the window's callbacks back to it.
 use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, progress_line, PRODUCTS};
 use crate::chat::{Link, RowKind};
-use crate::{Fonts, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, News, AvatarChoice, PackageRow, Social};
+use crate::{Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, MainWindow, News, AvatarChoice, PackageRow, Social};
 use bnr_core::config::{AfterLaunch, Launcher};
 use bnr_core::install::Install;
 use bnr_core::login;
@@ -60,9 +60,16 @@ fn tint(name: &str) -> Color {
     Color::from_rgb_u8(r, g, b)
 }
 
+/// Makes the model show `new`, touching as little as possible: a changed row is updated in place when the number of rows
+/// is the same, so the rows (and a menu open on one of them) stay alive; only a different count rebuilds the list.
 fn set_vec<T: Clone + PartialEq + 'static>(m: &VecModel<T>, new: Vec<T>) {
-    let same = m.row_count() == new.len() && m.iter().zip(&new).all(|(a, b)| a == *b);
-    if !same {
+    if m.row_count() == new.len() {
+        for (i, row) in new.into_iter().enumerate() {
+            if m.row_data(i).as_ref() != Some(&row) {
+                m.set_row_data(i, row);
+            }
+        }
+    } else {
         m.set_vec(new);
     }
 }
@@ -95,7 +102,8 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
                 m.groups.set_vec(cat.groups.iter().map(|(n, _)| ss(n.as_str())).collect::<Vec<_>>());
             }
             let ids = cat.groups.get(*g).map(|(_, ids)| ids.as_slice()).unwrap_or(&[]);
-            m.choices.set_vec(
+            set_vec(
+                &m.choices,
                 ids.iter()
                     .map(|id| {
                         let pic = app.avatar_images.get(id);
@@ -183,7 +191,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         }
         i = end;
     }
-    m.games.set_vec(rows);
+    set_vec(&m.games, rows);
     // A game inside a folded group stays selected, so its page stays up.
     w.set_selected(if app.selected.as_ref().is_some_and(|n| app.cfg.games.contains_key(n)) { selected.max(0) } else { -1 });
 
@@ -406,9 +414,9 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
             expanded: r.expanded,
         }
     };
-    m.friends.set_vec(c.rows(&app.chat_filter, now).into_iter().map(to_row).collect::<Vec<_>>());
+    set_vec(&m.friends, c.rows(&app.chat_filter, now).into_iter().map(to_row).collect::<Vec<_>>());
     if c.show_chats {
-        m.chats.set_vec(c.conversations(&app.pop_filter, now).into_iter().map(to_row).collect::<Vec<_>>());
+        set_vec(&m.chats, c.conversations(&app.pop_filter, now).into_iter().map(to_row).collect::<Vec<_>>());
         if let Some(pw) = m.pop.borrow().as_ref() {
             sync_popout(app, pw, m);
         }
@@ -437,12 +445,12 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
             soc.set_chat_has_avatar(pic.is_some());
             let msgs = chat_msgs(c, peer);
             soc.set_chat_text(ss(transcript(&msgs)));
-            m.chat.set_vec(msgs);
+            set_vec(&m.chat, msgs);
         }
         None => {
             soc.set_chat_open(false);
             soc.set_chat_text(ss(""));
-            m.chat.set_vec(vec![]);
+            set_vec(&m.chat, vec![]);
         }
     }
 }
@@ -496,13 +504,13 @@ fn sync_popout(app: &App, pw: &ChatsWindow, m: &Models) {
             pw.set_chat_has_avatar(pic.is_some());
             let msgs = chat_msgs(c, peer);
             pw.set_chat_text(ss(transcript(&msgs)));
-            m.pop_msgs.set_vec(msgs);
+            set_vec(&m.pop_msgs, msgs);
         }
         None => {
             pw.set_active_id(ss(""));
             pw.set_chat_open(false);
             pw.set_chat_text(ss(""));
-            m.pop_msgs.set_vec(vec![]);
+            set_vec(&m.pop_msgs, vec![]);
         }
     }
 }
@@ -562,6 +570,14 @@ fn show_popout(app: &Rc<RefCell<App>>, main: &slint::Weak<MainWindow>, m: &Rc<Mo
                 let a = app.borrow();
                 if let (true, Some(peer)) = (typing.replace(on) != on, a.chat.popout) {
                     a.chat_send(Command::Typing { peer, typing: on });
+                }
+            });
+        }
+        {
+            let weak = pw.as_weak();
+            pw.global::<Menu>().on_picked(move |kind, arg, action| {
+                if let (true, Some(win)) = (kind == "friend" || kind == "confirm", weak.upgrade()) {
+                    win.invoke_friend_action(arg, action);
                 }
             });
         }
@@ -1277,9 +1293,16 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 sync(&app.borrow(), &win, &m);
             });
         }
-        chat!(on_change_avatar, |a| {
-            a.open_picker();
-        });
+        {
+            // The picker is a dialog of the main window, so it needs the whole window synced now; waiting for the next change would leave it closed.
+            let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+            soc.on_change_avatar(move || {
+                let Some(win) = weak.upgrade() else { return };
+                app.borrow_mut().open_picker();
+                sync(&app.borrow(), &win, &m);
+                sync_chat(&app.borrow(), &win, &m);
+            });
+        }
         {
             let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
             soc.on_toggle_chats(move || show_popout(&app, &weak, &m));
@@ -1303,6 +1326,15 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 a.friend_action(id, &action);
             }
         });
+        {
+            // What was chosen in a friend's menu (drawn by the window itself) goes the same way as before.
+            let weak = w.as_weak();
+            w.global::<Menu>().on_picked(move |kind, arg, action| {
+                if let (true, Some(win)) = (kind == "friend" || kind == "confirm", weak.upgrade()) {
+                    win.global::<Social>().invoke_friend_action(arg, action);
+                }
+            });
+        }
         chat!(on_add_friend, |a, tag| {
             let tag = tag.trim();
             match tag.split_once('#') {

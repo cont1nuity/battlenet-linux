@@ -1,12 +1,11 @@
 import { LineEdit, ListView } from "std-widgets.slint";
-import { P, Fonts, Motion, FocusCtl, Avatar, WinButton, ResizeEdges } from "widgets.slint";
-import { FriendRow, ChatMsg, ChatPane, FriendMenu } from "social.slint";
+import { P, Fonts, Motion, Menu, FocusCtl, Avatar, WinButton, ResizeEdges } from "widgets.slint";
+import { FriendRow, ChatMsg, ChatPane, MenuLayer } from "social.slint";
 
 component ConversationRow inherits Rectangle {
     in property <FriendRow> r;
     in property <bool> active;
     callback picked();
-    callback action(string);
     height: 60px;
     background: root.active ? P.row-selected : ta.has-hover ? P.row-hover : transparent;
     animate background { duration: Motion.quick; }
@@ -28,11 +27,10 @@ component ConversationRow inherits Rectangle {
         clicked => { root.picked(); }
         pointer-event(e) => {
             if r.can-manage && e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
-                fm.open(min(self.mouse-x, root.width - 200px), self.mouse-y);
+                Menu.show(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 200px, "friend", r.id, r.name, r.favorite, r.real-id, -1);
             }
         }
     }
-    fm := FriendMenu { width: parent.width; height: parent.height; favorite: r.favorite; real-id: r.real-id; name: r.name; action(a) => { root.action(a); } }
 }
 
 /// The Chats and Groups window: conversations on the left, the open one on the right.
@@ -112,7 +110,6 @@ export component ChatsWindow inherits Window {
                         for r in root.chats: ConversationRow {
                             r: r; active: r.id == root.active-id;
                             picked => { FocusCtl.tick += 1; root.pick(r.id); }
-                            action(a) => { root.friend-action(r.id, a); }
                         }
                     }
                 }
@@ -125,12 +122,14 @@ export component ChatsWindow inherits Window {
                     name: root.chat-name; sub: root.chat-sub; status: root.chat-status; avatar: root.chat-avatar; has-avatar: root.chat-has-avatar;
                     messages: root.chat-msgs; text: root.chat-text; can-send: root.can-send; show-back: false; show-popout: false;
                     favorite: root.chat-favorite; real-id: root.chat-real-id; can-manage: root.chat-can-manage;
-                    action(a) => { root.friend-action(root.chat-id, a); }
+                    id: root.chat-id;
                     send(t) => { root.send(t); }
                     typing(on) => { root.typing(on); }
                 }
             }
         }
     }
+    // The options of friends and the copy menu of the chat are drawn over the window.
+    MenuLayer { width: root.width; height: root.height; }
     ResizeEdges { active: !root.maximized; resize(d, x, y) => { root.resize-window(d, x, y); } }
 }
