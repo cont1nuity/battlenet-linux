@@ -1,0 +1,68 @@
+# Maintainer: muleyo <https://github.com/muleyo>
+
+pkgname=battlenet-linux
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Unofficial Battle.net launcher for Linux: updates, installs and starts Blizzard games through Proton'
+arch=(x86_64)
+url='https://github.com/muleyo/battlenet-linux'
+license=('MIT OR Apache-2.0')
+depends=(
+  gcc-libs
+  glibc
+  gtk3
+  webkit2gtk-4.1
+  fontconfig
+  libxkbcommon
+  libxkbcommon-x11
+  libxcb
+  libx11
+  libxcursor
+  wayland
+)
+makedepends=(
+  cargo
+  mingw-w64-gcc  # builds the small Windows helper that writes the game login (AUR)
+  pkgconf
+)
+optdepends=(
+  'proton-ge-custom-bin: a Proton runtime to start games with (any Proton in Steam or compatibilitytools.d works)'
+  'steam: Proton runtimes'
+  'wl-clipboard: copy your BattleTag on Wayland'
+  'xclip: copy your BattleTag on X11'
+  'libnotify: message notifications'
+  'libcanberra: sound for message notifications'
+)
+options=(!lto)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$srcdir=/build"  # keep the build directory out of the binaries
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$srcdir=/build"
+  cargo test --frozen --release --workspace
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/bnr target/release/bnr-gui target/release/bnr-login target/release/bnr-web -t "$pkgdir/usr/bin/"
+  install -Dm644 packaging/linux/bnr.desktop -t "$pkgdir/usr/share/applications/"
+  install -Dm644 packaging/linux/bnr.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
+  install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

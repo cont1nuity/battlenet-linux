@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Builds an x86_64 AppImage from the release binaries in target/release.
+#
+#   cargo build --release --locked --workspace
+#   packaging/appimage/build.sh
+#
+# Run it on the oldest distribution you want the image to work on (CI uses Ubuntu 22.04): the image carries GTK and
+# WebKitGTK but uses the host's glibc and graphics drivers. Needs curl, patchelf and the GTK 3 / WebKitGTK 4.1
+# development packages.
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+ROOT=$PWD
+VERSION=${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)}
+OUT=${OUT:-$ROOT/dist}
+TOOLS=$ROOT/build/tools
+APPDIR=$ROOT/build/AppDir
+
+mkdir -p "$TOOLS" "$OUT"
+fetch() {
+    [ -x "$TOOLS/$2" ] && return
+    curl -fsSL "$1" -o "$TOOLS/$2.part"
+    chmod +x "$TOOLS/$2.part"
+    mv "$TOOLS/$2.part" "$TOOLS/$2"
+}
+fetch https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage linuxdeploy
+fetch https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh linuxdeploy-plugin-gtk.sh
+fetch https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage appimagetool
+
+export PATH=$TOOLS:$PATH
+export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 DEPLOY_GTK_VERSION=3
+
+rm -rf "$APPDIR"
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/libexec/bnr"
+
+install -m755 target/release/bnr-gui target/release/bnr target/release/bnr-web target/release/bnr-login "$APPDIR/usr/bin/"
+install -m755 packaging/appimage/AppRun "$APPDIR/AppRun"
+
+# WebKit's own helper processes, copied to the same place relative to the AppDir as on the build machine.
+webprocess=$({ find /usr/lib /usr/lib64 /usr/libexec -type f -name WebKitWebProcess -path '*webkit2gtk-4.1*' 2>/dev/null || true; } | head -n1)
+[ -n "$webprocess" ] || { echo "WebKitWebProcess of webkit2gtk-4.1 not found" >&2; exit 1; }
+webdir=$(dirname "$webprocess")
+webrel=${webdir#/usr/}
+mkdir -p "$APPDIR/usr/$webrel"
+cp -a "$webdir"/. "$APPDIR/usr/$webrel/"
+rm -rf "$APPDIR/usr/$webrel/MiniBrowser" "$APPDIR/usr/$webrel/jsc"
+
+# Bundle the libraries the programs need. The WebKit helpers go through the same step as executables and are moved
+# afterwards.
+# SKIP_GTK_PLUGIN=1 is for trying the script on a distribution whose gdk-pixbuf has no loader directory (Arch).
+plugin=(--plugin gtk)
+[ -n "${SKIP_GTK_PLUGIN:-}" ] && plugin=()
+args=(--appdir "$APPDIR" "${plugin[@]}"
+      --executable "$APPDIR/usr/bin/bnr-gui" --executable "$APPDIR/usr/bin/bnr"
+      --executable "$APPDIR/usr/bin/bnr-web" --executable "$APPDIR/usr/bin/bnr-login"
+      --desktop-file packaging/linux/bnr.desktop --icon-file packaging/linux/bnr.svg)
+for helper in "$APPDIR/usr/$webrel"/WebKit*Process; do
+    [ -x "$helper" ] && args+=(--executable "$helper")
+done
+linuxdeploy "${args[@]}"
+
+# The web helpers keep to themselves in libexec; the wrappers in usr/bin start them with GTK set up (see helper-wrapper.sh).
+for name in bnr-web bnr-login; do
+    mv "$APPDIR/usr/bin/$name" "$APPDIR/usr/libexec/bnr/$name"
+    patchelf --set-rpath "\$ORIGIN/../../lib" "$APPDIR/usr/libexec/bnr/$name"
+    sed "s/@NAME@/$name/" packaging/appimage/helper-wrapper.sh > "$APPDIR/usr/bin/$name"
+    chmod +x "$APPDIR/usr/bin/$name"
+done
+
+# linuxdeploy copies executables into usr/bin; put the WebKit helpers back and point them at the bundled libraries.
+for helper in "$APPDIR/usr/$webrel"/WebKit*Process; do
+    name=$(basename "$helper")
+    rm -f "$APPDIR/usr/bin/$name"
+    rel=$(realpath --relative-to="$(dirname "$helper")" "$APPDIR/usr/lib")
+    patchelf --set-rpath "\$ORIGIN/$rel" "$helper"
+done
+for lib in "$APPDIR/usr/$webrel"/injected-bundle/*.so; do
+    [ -f "$lib" ] && patchelf --set-rpath "\$ORIGIN/$(realpath --relative-to="$(dirname "$lib")" "$APPDIR/usr/lib")" "$lib"
+done
+
+# libwebkit2gtk finds its helpers by an absolute /usr path baked in at build time. Make it relative ("/usr" and
+# "././" are the same length) to the working directory, which the web helpers set to <AppDir>/usr on start.
+for lib in "$APPDIR"/usr/lib/libwebkit2gtk-4.1.so*; do
+    [ -f "$lib" ] && [ ! -L "$lib" ] && sed -i -e 's|/usr|././|g' "$lib"
+done
+
+appimagetool --no-appstream "$APPDIR" "$OUT/battlenet-linux-$VERSION-x86_64.AppImage"
+echo "built $OUT/battlenet-linux-$VERSION-x86_64.AppImage"

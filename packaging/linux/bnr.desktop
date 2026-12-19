@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Battle.net
+GenericName=Game launcher
+Comment=Unofficial Battle.net launcher for Linux
+Exec=bnr-gui
+Icon=bnr
+Terminal=false
+Categories=Game;
+Keywords=battlenet;blizzard;wow;warcraft;proton;
+StartupWMClass=bnr

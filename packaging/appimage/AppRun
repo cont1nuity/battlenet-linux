@@ -1,0 +1,9 @@
+#!/bin/sh
+# `battlenet-linux.AppImage` starts the launcher; `battlenet-linux.AppImage cli ...` runs the command line tool.
+HERE="$(dirname "$(readlink -f "$0")")"
+export APPDIR="${APPDIR:-$HERE}"
+if [ "${1:-}" = "cli" ]; then
+    shift
+    exec "$HERE/usr/bin/bnr" "$@"
+fi
+exec "$HERE/usr/bin/bnr-gui" "$@"
