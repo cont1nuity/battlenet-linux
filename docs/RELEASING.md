@@ -98,3 +98,16 @@ packaging/appimage/build.sh        # writes dist/battlenet-linux-<version>-x86_6
 
 It needs `curl`, `patchelf` and the GTK 3 / WebKitGTK 4.1 development packages, and should be built on the oldest
 distribution it has to run on (the workflow uses Ubuntu 22.04).
+
+## An AppImage for testing
+
+To hand someone a build without releasing, run the *AppImage test build* workflow on the branch or commit you want:
+
+```sh
+gh workflow run appimage.yml --ref main
+gh run watch                 # then: gh run download <run id>
+```
+
+It builds on the same Ubuntu 22.04 as the releases. Do not send an AppImage built on a development machine: it bundles
+that machine's libraries, and distributions such as CachyOS compile theirs for newer processors (AVX-512), which crash with
+"illegal hardware instruction" on others. The download from a workflow run is a zip; unpack it and `chmod +x` the file.
