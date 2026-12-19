@@ -84,14 +84,13 @@ const GRIP: f64 = 6.0;
 
 /// The window's own title bar: the page's address (so it can be checked), then minimize, maximize and close,
 /// plus drag and resize handling because the window has no frame of its own.
-fn chrome(window: &std::rc::Rc<tao::window::Window>, vbox: &gtk::Box, title: &str) -> gtk::Entry {
+fn chrome(window: &std::rc::Rc<tao::window::Window>, vbox: &gtk::Box, title: &str) -> gtk::Label {
     let css = gtk::CssProvider::new();
     let _ = css.load_from_data(
         b"window, #bnr-root { background: #0b0e14; }
           #bnr-head { background: #0b0e14; padding: 4px 4px 6px 6px; }
           #bnr-head label { color: #e6e9ef; font-weight: 700; }
-          #bnr-url { background: #151a24; color: #cfd6e4; border: 1px solid #232a38; border-radius: 4px; padding: 5px 8px; min-height: 0; box-shadow: none; }
-          #bnr-url:focus { border-color: #148eff; }
+          #bnr-head #bnr-url { background: #151a24; color: #cfd6e4; font-weight: 400; border: 1px solid #232a38; border-radius: 4px; padding: 5px 8px; min-height: 0; }
           #bnr-head button { background: transparent; border: none; border-radius: 0; box-shadow: none; padding: 0; min-width: 46px; min-height: 32px; color: #e6e9ef; }
           #bnr-head button:hover { background: rgba(255,255,255,0.08); }
           #bnr-head button#bnr-close:hover { background: #c42b1c; }",
@@ -105,9 +104,11 @@ fn chrome(window: &std::rc::Rc<tao::window::Window>, vbox: &gtk::Box, title: &st
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.set_widget_name("bnr-head");
     let name = gtk::Label::new(Some(title));
-    let url = gtk::Entry::new();
+    // A label, not an entry: the address is only there to be read, it must not take focus or a click.
+    let url = gtk::Label::new(None);
     url.set_widget_name("bnr-url");
-    url.set_editable(false);
+    url.set_xalign(0.0);
+    url.set_ellipsize(gtk::pango::EllipsizeMode::End);
     url.set_hexpand(true);
     let lock = gtk::Image::from_icon_name(Some("channel-secure-symbolic"), gtk::IconSize::Menu);
     lock.set_widget_name("bnr-lock");
@@ -188,6 +189,14 @@ fn main() {
     if let Some(dir) = std::env::var_os("APPDIR") {
         let _ = std::env::set_current_dir(std::path::Path::new(&dir).join("usr"));
     }
+    // The launcher closing (tray Exit, a crash) must not leave a window behind: leave once the parent is gone.
+    let parent = std::os::unix::process::parent_id();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if std::os::unix::process::parent_id() != parent {
+            finish(1, "the launcher is gone");
+        }
+    });
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let silent = argv.iter().any(|a| a == "--silent");
     // Plain browsing of a Battle.net site (the shop): same cookies, nothing captured.
