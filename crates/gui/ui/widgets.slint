@@ -1,3 +1,5 @@
+import { ScrollView } from "std-widgets.slint";
+
 // Palette and small widgets in the style of the official Battle.net launcher.
 
 /// Text size factors from the settings: `scale` for the whole interface, `chat` on top of it for the messages.
@@ -295,21 +297,28 @@ export component HelpTip inherits Rectangle {
         changed has-hover => { if self.has-hover { tip.show(); } }
     }
     tip := PopupWindow {
-        x: -466px; y: -4px; width: 460px; height: 40px + root.items.length * 44px;
+        x: -466px; y: -4px; width: 460px; height: 40px + min(root.items.length * 44px, 480px);
         Rectangle {
             background: P.card; border-radius: 4px; border-width: 1px; border-color: #2a313f;
             VerticalLayout {
                 padding: 8px; spacing: 2px;
                 Text { text: root.heading; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; height: 22px; }
-                for it[i] in root.items: Rectangle {
-                    height: 42px; border-radius: 3px;
-                    background: item-ta.has-hover ? #ffffff14 : transparent;
+                // a long list scrolls inside the popup
+                ScrollView {
+                    vertical-stretch: 1;
                     VerticalLayout {
-                        padding-left: 8px; padding-right: 8px; alignment: center; spacing: 2px;
-                        Text { text: it.text; color: P.accent-hover; font-size: 13px * Fonts.scale; font-family: "monospace"; overflow: elide; }
-                        Text { text: it.desc; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+                        spacing: 2px; alignment: start;
+                        for it[i] in root.items: Rectangle {
+                            height: 42px; border-radius: 3px;
+                            background: item-ta.has-hover ? #ffffff14 : transparent;
+                            VerticalLayout {
+                                padding-left: 8px; padding-right: 8px; alignment: center; spacing: 2px;
+                                Text { text: it.text; color: P.accent-hover; font-size: 13px * Fonts.scale; font-family: "monospace"; overflow: elide; }
+                                Text { text: it.desc; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+                            }
+                            item-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.use(i); tip.close(); } }
+                        }
                     }
-                    item-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.use(i); tip.close(); } }
                 }
             }
         }
