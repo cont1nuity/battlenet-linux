@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- Fix the login window showing no login form on some graphics setups
+- Add a workflow for AppImage test builds
+
 ## 0.1.2
 
 - Pick up version from release
