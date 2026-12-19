@@ -94,5 +94,12 @@ for lib in "$APPDIR"/usr/lib/libwebkit2gtk-4.1.so*; do
     [ -f "$lib" ] && [ ! -L "$lib" ] && sed -i -e 's|/usr|././|g' "$lib"
 done
 
+# appimagetool wants a PNG icon in the top level of the AppDir (named like Icon= in the desktop file) and makes .DirIcon
+# from it; linuxdeploy only put the SVG into usr/share/icons.
+command -v rsvg-convert >/dev/null || { echo "rsvg-convert (librsvg) not found" >&2; exit 1; }
+rsvg-convert -w 256 -h 256 packaging/linux/bnet-client.svg -o "$APPDIR/bnet-client.png"
+mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+cp "$APPDIR/bnet-client.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/bnet-client.png"
+
 appimagetool --no-appstream "$APPDIR" "$OUT/battlenet-linux-$VERSION-x86_64.AppImage"
 echo "built $OUT/battlenet-linux-$VERSION-x86_64.AppImage"

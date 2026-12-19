@@ -71,14 +71,35 @@ fn parse_release(v: &Value) -> Result<Release> {
     })
 }
 
-/// The newest published release, or none when the project has not published one yet.
+/// A release is only worth offering once its files are up: it is published first and built afterwards, and a release
+/// whose build is still running (or failed) has nothing to install.
+fn complete(r: &Release) -> bool {
+    r.appimage.is_some() && r.sums.is_some()
+}
+
+/// The newest of the published releases that has its files, skipping drafts and pre-releases.
+fn pick(list: &Value) -> Option<Release> {
+    let mut best: Option<Release> = None;
+    for v in list.as_array()? {
+        if v["draft"].as_bool().unwrap_or(false) || v["prerelease"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let Some(r) = parse_release(v).ok().filter(complete) else { continue };
+        if best.as_ref().is_none_or(|b| newer(&r.version, &b.version)) {
+            best = Some(r);
+        }
+    }
+    best
+}
+
+/// The newest complete release, or none when there is not one (yet).
 pub(crate) async fn latest() -> Result<Option<Release>> {
-    let resp = client()?.get(format!("{}/releases/latest", api())).header("Accept", "application/vnd.github+json").timeout(Duration::from_secs(20)).send().await?;
+    let resp = client()?.get(format!("{}/releases?per_page=15", api())).header("Accept", "application/vnd.github+json").timeout(Duration::from_secs(20)).send().await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     let resp = resp.error_for_status().context("GitHub did not answer")?;
-    Ok(Some(parse_release(&serde_json::from_slice(&resp.bytes().await?)?)?))
+    Ok(pick(&serde_json::from_slice(&resp.bytes().await?)?))
 }
 
 /// Who has contributed to the repository, most active first.
@@ -181,6 +202,25 @@ mod tests {
         assert_eq!(r.version, "0.2.0");
         assert_eq!(r.appimage.unwrap().url, "https://x/a");
         assert_eq!(r.sums.unwrap().url, "https://x/s");
+    }
+
+    #[test]
+    fn a_release_without_its_files_is_not_offered() {
+        let asset = |n: &str| serde_json::json!({"name": n, "browser_download_url": format!("https://x/{n}"), "size": 1});
+        let rel = |tag: &str, assets: Vec<Value>| serde_json::json!({"tag_name": tag, "html_url": "https://x", "assets": assets});
+        let full = |tag: &str| rel(tag, vec![asset(&format!("b-{tag}-x86_64.AppImage")), asset("SHA256SUMS")]);
+        // the newest is still being built
+        let list = serde_json::json!([rel("v0.2.0", vec![]), full("v0.1.1"), full("v0.1.0")]);
+        assert_eq!(pick(&list).unwrap().version, "0.1.1");
+        // the files that are there must be the AppImage and the checksums
+        assert!(pick(&serde_json::json!([rel("v0.2.0", vec![asset("SHA256SUMS")])])).is_none());
+        assert!(pick(&serde_json::json!([])).is_none());
+        // drafts and pre-releases do not count
+        let mut draft = full("v0.3.0");
+        draft["draft"] = true.into();
+        let mut pre = full("v0.4.0");
+        pre["prerelease"] = true.into();
+        assert_eq!(pick(&serde_json::json!([draft, pre, full("v0.1.1")])).unwrap().version, "0.1.1");
     }
 
     #[test]
