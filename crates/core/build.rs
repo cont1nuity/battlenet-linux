@@ -6,7 +6,9 @@ fn main() {
     println!("cargo:rerun-if-changed=helper/bnet-token.c");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("bnet-token.exe");
     let ok = Command::new("x86_64-w64-mingw32-gcc")
-        .args(["-O2", "-s", "-o"])
+        // `-mwindows`: a program of the console kind gets a console window under Proton on Wayland (it flashes up with
+        // the exe's path as its title). Nothing is read from a console; the result goes to a file.
+        .args(["-O2", "-s", "-mwindows", "-o"])
         .arg(&out)
         .arg("helper/bnet-token.c")
         .args(["-lcrypt32", "-ladvapi32"])
