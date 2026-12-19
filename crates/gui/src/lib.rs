@@ -35,6 +35,16 @@ fn prefer_x11() -> Option<Option<std::ffi::OsString>> {
     Some(saved)
 }
 
+/// Names the window "bnet-client", the `StartupWMClass` of the desktop entries: that is how a desktop ties a window to
+/// its entry and so to its icon. Without it the window is named after the program (`bnet-client-gui`), matches no
+/// entry, and the desktop may pick another one that is called Battle.net.
+fn select_backend() -> Result<(), slint::PlatformError> {
+    use slint::winit_030::winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
+    slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|attrs| WindowAttributesExtWayland::with_name(WindowAttributesExtX11::with_name(attrs, "bnet-client", "bnet-client"), "bnet-client", "bnet-client"))
+        .select()
+}
+
 pub fn run() -> Result<(), slint::PlatformError> {
     let minimized = std::env::args().any(|a| a == "--minimized");
     let listener = match instance::claim(!minimized) {
@@ -45,8 +55,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
     bnet_core::login::migrate_logs();
     desktop::refresh_autostart();
     log_panics();
-    let _ = slint::set_xdg_app_id("bnet-client");
+    // The display to use is decided when the backend starts, so the X11 preference comes first.
     let wayland = prefer_x11();
+    select_backend()?;
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), true)));
     app.borrow_mut().start_social();
@@ -78,6 +89,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
 /// Opens the window with chat events already applied and no network, for previews and screenshots.
 pub fn run_preview(events: Vec<bnet_core::social::Event>) -> Result<(), slint::PlatformError> {
     let embed = prefer_x11().is_some();
+    select_backend()?;
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), false)));
     {
