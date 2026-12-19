@@ -153,7 +153,7 @@ export component GearButton inherits Rectangle {
     animate background { duration: Motion.quick; }
     Image {
         source: @image-url("gear.svg");
-        colorize: ta.has-hover ? white : P.weak;
+        colorize: ta.has-hover ? white : P.text;
         animate colorize { duration: Motion.quick; }
         width: 20px; height: 20px;
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
