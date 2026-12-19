@@ -1,0 +1,15 @@
+[package]
+name = "bnr-casc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Local CASC storage reader/writer (journal .idx + data.NNN archives + shmem)"
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+md-5 = { workspace = true }
+tempfile = { workspace = true }
