@@ -1,6 +1,8 @@
 //! Finds Blizzard games in the libraries of Faugus and Lutris, with what they know about running them: the Wine
 //! prefix, the Proton runner, environment variables and arguments.
-use crate::install::{faugus_games_files, prefix_of, scan_folder};
+use crate::install::{Install, faugus_games_files, prefix_of, products_of, scan_folder};
+use crate::wire::Msg;
+use bnet_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,9 @@ pub struct Imported {
     pub runner: Option<String>,
     pub env: BTreeMap<String, String>,
     pub args: Vec<String>,
+    /// Versions the official client has in this folder whose `.build.info` row it dropped (it does so while a version
+    /// waits for an update); `restore_rows` puts them back so this launcher can update and run them.
+    pub missing: Vec<BuildInfoRow>,
 }
 
 /// One game of the other launcher, before it is traced to an install.
@@ -197,10 +202,117 @@ fn lutris_entry(text: &str, file: &Path) -> Option<Entry> {
     Some(Entry { title, exe, prefix, runner, env, args: words(&field("args")) })
 }
 
-/// What an entry stands for: its own install, or for the Battle.net client the installs inside its prefix.
+/// The products in the official client's `product.db`, each with its install path (a Windows path such as
+/// `W:/Games/World of Warcraft`) and the build it has, as a `.build.info` row. A product install (field 1) has the
+/// product code (2), settings (3: install path 1, region 2) and a state (4.1: version 7, installed build config 14,
+/// tags 17). The row lacks the CDN keys: an update fills them in.
+fn agent_products(data: &[u8]) -> anyhow::Result<Vec<(String, BuildInfoRow)>> {
+    let db = Msg::parse(data)?;
+    let text = |m: Option<&Msg>, n: u32| m.and_then(|m| m.bytes(n).ok()).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+    Ok(db
+        .repeated_bytes(1)?
+        .into_iter()
+        .filter_map(|p| {
+            let p = Msg::parse(p).ok()?;
+            let settings = p.message(3).ok()?;
+            let base = p.message(4).and_then(|s| s.message(1)).ok();
+            let row = BuildInfoRow {
+                branch: text(Some(&settings), 2).to_lowercase(),
+                active: true,
+                build_key: text(base.as_ref(), 14),
+                cdn_key: String::new(),
+                install_key: None,
+                cdn_path: String::new(),
+                cdn_hosts: vec![],
+                cdn_servers: vec![],
+                tags: text(base.as_ref(), 17),
+                version: text(base.as_ref(), 7),
+                key_ring: None,
+                product: text(Some(&p), 2),
+            };
+            Some((text(Some(&settings), 1), row))
+        })
+        .collect())
+}
+
+/// A Windows path of the prefix as a path here, through the prefix's drive letters (`dosdevices/w:`); only when it is there.
+fn unix_path(prefix: &Path, win: &str) -> Option<PathBuf> {
+    let (drive, rest) = win.split_once(':')?;
+    let drive = drive.to_ascii_lowercase();
+    if drive.len() != 1 {
+        return None;
+    }
+    let mut p = prefix.join("dosdevices").join(format!("{drive}:"));
+    if drive == "c" && !p.exists() {
+        p = prefix.join("drive_c");
+    }
+    p.extend(rest.split(['/', '\\']).filter(|c| !c.is_empty()));
+    p.canonicalize().ok()
+}
+
+/// The installs the official client in `prefix` keeps track of, wherever they are (often another drive), each with
+/// the versions in it that its `.build.info` lost.
+fn agent_installs(prefix: &Path, log: &mut dyn FnMut(String)) -> Vec<(PathBuf, Vec<BuildInfoRow>)> {
+    let db = prefix.join("drive_c/ProgramData/Battle.net/Agent/product.db");
+    let products = match std::fs::read(&db).map_err(anyhow::Error::from).and_then(|d| agent_products(&d)) {
+        Ok(p) => p,
+        Err(e) => {
+            log(format!("client product list {}: {e:#}", db.display()));
+            return vec![];
+        }
+    };
+    let mut out: Vec<(PathBuf, Vec<BuildInfoRow>)> = Vec::new();
+    for (win, row) in products {
+        let Some(root) = unix_path(prefix, &win) else {
+            log(format!("client product list: {} in {win}, which is not there", row.product));
+            continue;
+        };
+        // The client's own folders have no `.build.info`; every version of WoW shares one folder.
+        let Ok(install) = Install::open(&root) else { continue };
+        let i = match out.iter().position(|(r, _)| *r == root) {
+            Some(i) => i,
+            None => {
+                out.push((root.clone(), vec![]));
+                out.len() - 1
+            }
+        };
+        let there = !row.product.starts_with("wow") || install.game_dir(&row.product).is_some();
+        // Diablo IV's `.build.info` leaves the Product cell empty: that row is this product, not a missing one.
+        let named = install.info.product(&row.product).is_some() || install.info.rows.iter().any(|r| r.product.is_empty());
+        if named || row.product.is_empty() {
+            log(format!("client product list: {} in {}", row.product, root.display()));
+        } else if row.build_key.is_empty() || !there {
+            log(format!("client product list: {} in {} has no build or no folder there, skipped", row.product, root.display()));
+        } else {
+            log(format!("client product list: {} {} in {} is not in its .build.info (waiting for an update), offered", row.product, row.version, root.display()));
+            out[i].1.push(row);
+        }
+    }
+    out.retain(|(root, missing)| !missing.is_empty() || !products_of(root).is_empty());
+    out
+}
+
+/// Writes the rows of `i.missing` into its `.build.info`, once; the old file is kept in `Data/.build.info.bnr-bak`.
+pub fn restore_rows(i: &Imported) -> anyhow::Result<()> {
+    let path = i.root.join(".build.info");
+    let mut info = BuildInfo::read(&path)?;
+    let before = info.rows.len();
+    for row in &i.missing {
+        if info.product(&row.product).is_none() {
+            info.rows.push(row.clone());
+        }
+    }
+    if info.rows.len() > before {
+        let _ = std::fs::copy(&path, i.root.join("Data").join(".build.info.bnr-bak"));
+        crate::update::write_replace(&path, info.render().as_bytes())?;
+    }
+    Ok(())
+}
+
+/// What an entry stands for: its own install, or for the Battle.net client the installs it knows of.
 fn installs_of(source: Source, e: &Entry, log: &mut dyn FnMut(String)) -> Vec<Imported> {
-    let client = e.exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("battle.net.exe"));
-    let make = |root: PathBuf, title: String| Imported {
+    let client = e.exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("battle.net.exe") || n.eq_ignore_ascii_case("battle.net launcher.exe"));
+    let make = |root: PathBuf, title: String, missing: Vec<BuildInfoRow>| Imported {
         source,
         title,
         prefix: e.prefix.clone().or_else(|| prefix_of(&root)),
@@ -209,6 +321,7 @@ fn installs_of(source: Source, e: &Entry, log: &mut dyn FnMut(String)) -> Vec<Im
         // The client's arguments are the client's (`--in-process-gpu`, `--exec=...`), not a game's.
         args: if client { vec![] } else { e.args.clone() },
         root,
+        missing,
     };
     if client {
         let Some(prefix) = &e.prefix else {
@@ -216,13 +329,19 @@ fn installs_of(source: Source, e: &Entry, log: &mut dyn FnMut(String)) -> Vec<Im
             return vec![];
         };
         log(format!("{}: \"{}\" is the Battle.net client, looking for games inside its prefix {}", source.name(), e.title, prefix.display()));
-        let found = scan_folder(prefix);
-        log(format!("{}: {} installs inside it", source.name(), found.len()));
+        let mut found: Vec<(PathBuf, Vec<BuildInfoRow>)> = scan_folder(prefix).into_iter().map(|f| (f.root, vec![])).collect();
+        for (root, missing) in agent_installs(prefix, log) {
+            match found.iter_mut().find(|(r, _)| *r == root) {
+                Some(f) => f.1 = missing,
+                None => found.push((root, missing)),
+            }
+        }
+        log(format!("{}: {} installs inside it or in its product list", source.name(), found.len()));
         return found
             .into_iter()
-            .map(|f| {
-                let title = f.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                make(f.root, title)
+            .map(|(root, missing)| {
+                let title = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                make(root, title, missing)
             })
             .collect();
     }
@@ -231,7 +350,7 @@ fn installs_of(source: Source, e: &Entry, log: &mut dyn FnMut(String)) -> Vec<Im
         Some(r) => log(format!("{}: \"{}\" runs {}, its install is {}", source.name(), e.title, e.exe.display(), r.display())),
         None => log(format!("{}: \"{}\" runs {}, no install (.build.info) above it: not a Blizzard game, or moved", source.name(), e.title, e.exe.display())),
     }
-    root.map(|r| make(r.to_path_buf(), e.title.clone())).into_iter().collect()
+    root.map(|r| make(r.to_path_buf(), e.title.clone(), vec![])).into_iter().collect()
 }
 
 /// Every Blizzard install the two launchers know about, Faugus first; an install is listed once.
@@ -247,8 +366,12 @@ pub fn discover_with(home: &Path, log: &mut dyn FnMut(String)) -> Vec<Imported> 
     for (source, entries) in [(Source::Faugus, faugus), (Source::Lutris, lutris)] {
         for e in &entries {
             for found in installs_of(source, e, log) {
-                if out.iter().any(|o| o.root == found.root) {
+                if let Some(o) = out.iter_mut().find(|o| o.root == found.root) {
                     log(format!("{}: {} was listed already", source.name(), found.root.display()));
+                    // A game's own entry may come before the client that knows of its lost versions.
+                    if o.missing.is_empty() {
+                        o.missing = found.missing;
+                    }
                 } else {
                     out.push(found);
                 }
@@ -305,6 +428,71 @@ mod tests {
         let own = &found[1];
         assert_eq!((own.title.as_str(), own.runner.clone(), own.args.clone()), ("Diablo", None, vec!["-console".to_string()]));
         assert_eq!(own.env.get("MANGOHUD").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn the_clients_product_list_leads_to_games_on_other_drives() {
+        use crate::wire::Writer;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        let prefix = home.join("Games/battlenet");
+        let games = home.join("mnt/Games");
+        install(&games.join("World of Warcraft"));
+        install(&games.join("Overwatch"));
+        // Diablo IV leaves the Product cell of its only row empty
+        install(&games.join("Diablo IV"));
+        let d4 = std::fs::read_to_string(games.join("Diablo IV/.build.info")).unwrap().replace("|wow\n", "|\n");
+        std::fs::write(games.join("Diablo IV/.build.info"), d4).unwrap();
+        // classic is installed but waits for an update, so the client took its row out of `.build.info`
+        let classic = games.join("World of Warcraft/_classic_");
+        std::fs::create_dir_all(&classic).unwrap();
+        std::fs::write(classic.join(".flavor.info"), "Product Flavor!STRING:0\nwow_classic\n").unwrap();
+        std::fs::create_dir_all(prefix.join("drive_c/ProgramData/Battle.net/Agent")).unwrap();
+        std::fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+        std::os::unix::fs::symlink(home.join("mnt"), prefix.join("dosdevices/w:")).unwrap();
+        let mut db = Writer::default();
+        let products = [
+            ("bna", "C:/Program Files (x86)/Battle.net", ""),
+            ("wow", "W:/Games/World of Warcraft", "aa"),
+            ("wow_classic", "W:/Games/World of Warcraft", "cc"),
+            ("wowt", "W:/Games/World of Warcraft", "dd"),
+            ("pro", "W:\\Games\\Overwatch", "ee"),
+            ("fenris", "W:/Games/Diablo IV", "aa"),
+            ("gone", "W:/Games/Gone", "ff"),
+        ];
+        for (code, path, build) in products {
+            db.message(1, |p| {
+                p.string(1, code);
+                p.string(2, code);
+                p.message(3, |s| {
+                    s.string(1, path);
+                    s.string(2, "eu");
+                });
+                p.message(4, |s| {
+                    s.message(1, |b| {
+                        b.varint(1, 1);
+                        b.string(7, "5.5.4.1");
+                        b.string(14, build);
+                        b.string(17, "Windows x86_64 EU? enUS speech?:Windows x86_64 EU? enUS text?");
+                    })
+                });
+            });
+        }
+        std::fs::write(prefix.join("drive_c/ProgramData/Battle.net/Agent/product.db"), &db.0).unwrap();
+        let yml = format!("game:\n  exe: drive_c/Program Files (x86)/Battle.net/Battle.net Launcher.exe\n  prefix: {}\nname: Battle.net\n", prefix.display());
+        std::fs::create_dir_all(home.join(".local/share/lutris/games")).unwrap();
+        std::fs::write(home.join(".local/share/lutris/games/battle-net.yml"), yml).unwrap();
+        let found = discover(home);
+        let games = games.canonicalize().unwrap();
+        assert_eq!(found.iter().map(|f| f.root.clone()).collect::<Vec<_>>(), [games.join("World of Warcraft"), games.join("Overwatch"), games.join("Diablo IV")]);
+        assert!(found[2].missing.is_empty(), "the empty Product cell is fenris");
+        assert!(found.iter().all(|f| f.prefix.as_deref() == Some(prefix.as_path())));
+        let wow = &found[0];
+        assert_eq!(wow.missing.iter().map(|r| (r.product.as_str(), r.build_key.as_str(), r.branch.as_str())).collect::<Vec<_>>(), [("wow_classic", "cc", "eu")], "wowt has no folder");
+        restore_rows(wow).unwrap();
+        restore_rows(wow).unwrap();
+        assert_eq!(products_of(&wow.root), ["wow", "wow_classic"]);
+        assert_eq!(Install::open(&wow.root).unwrap().info.rows.len(), 2, "written once");
     }
 
     #[test]
