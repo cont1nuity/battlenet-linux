@@ -168,7 +168,7 @@ pub async fn offer(remote: &Remote, region: &str, locale: &str, skip_packages: &
         let mtags: Vec<(String, u16)> = man.tags.iter().map(|t| (t.name.clone(), t.kind)).collect();
         let tags = choose_tags(&mtags, &info.tags, &skip, region, locale)?;
         let wanted = crate::select::Wanted::new(&mtags, &tags);
-        let sel: Vec<_> = man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t), &mtags)).collect();
+        let sel: Vec<_> = man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t))).collect();
         let bytes = sel.iter().map(|e| e.size).sum();
         return Ok(Offer { info, version: remote.version.versions_name.clone(), tags, bytes, files: sel.len() });
     }
@@ -178,7 +178,7 @@ pub async fn offer(remote: &Remote, region: &str, locale: &str, skip_packages: &
     let wanted = crate::select::Wanted::new(&mtags, &tags);
     let (mut bytes, mut files) = (0u64, 0usize);
     for e in &dl.entries {
-        if wanted.accepts(|t| dl.entry_has_tag(e, t), &mtags) {
+        if wanted.accepts(|t| dl.entry_has_tag(e, t)) {
             bytes += e.size;
             files += 1;
         }
@@ -249,7 +249,9 @@ pub async fn install(game: &Game, locale: &str, skip_packages: &[String], opts: 
     rep(Event::Log(format!("looking up {}", game.product)));
     let remote = fetch_remote(&game.region, &game.product).await?;
     let offer = offer(&remote, &game.region, locale, skip_packages).await?;
-    rep(Event::Log(format!("{} {}: {} files, {:.1} GiB to download", offer.info.dirname, offer.version, offer.files, offer.bytes as f64 / 1073741824.0)));
+    // Warcraft III and StarCraft: Remastered name no folder.
+    let name = if offer.info.dirname.is_empty() { crate::catalog::display_name(&game.product) } else { &offer.info.dirname };
+    rep(Event::Log(format!("{name} {}: {} files, {:.1} GiB to download", offer.version, offer.files, offer.bytes as f64 / 1073741824.0)));
     if !opts.dry_run && let Some(free) = free_space(&game.root) && free < offer.bytes + offer.bytes / 20 {
         bail!("not enough space in {}: {:.1} GiB needed, {:.1} GiB free", game.root.display(), offer.bytes as f64 / 1073741824.0, free as f64 / 1073741824.0);
     }
