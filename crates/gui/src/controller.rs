@@ -544,7 +544,7 @@ impl App {
     pub(crate) fn request_icons(&mut self) {
         let mut wanted: Vec<(String, PathBuf)> = Vec::new();
         for (n, g) in &self.cfg.games {
-            if let Some(exe) = Install::open(&g.root).ok().and_then(|i| i.game_dir(&g.product)).and_then(|d| launch::find_exe(&d, &g.product, g.exe.as_deref()).ok()) {
+            if let Some(exe) = Install::open(&g.root).ok().map(|i| i.play_dir(&g.product)).and_then(|d| launch::find_exe(&d, &g.product, g.exe.as_deref()).ok()) {
                 wanted.push((format!("game:{n}"), exe));
             }
         }
