@@ -249,7 +249,9 @@ pub async fn install(game: &Game, locale: &str, skip_packages: &[String], opts: 
     rep(Event::Log(format!("looking up {}", game.product)));
     let remote = fetch_remote(&game.region, &game.product).await?;
     let offer = offer(&remote, &game.region, locale, skip_packages).await?;
-    rep(Event::Log(format!("{} {}: {} files, {:.1} GiB to download", offer.info.dirname, offer.version, offer.files, offer.bytes as f64 / 1073741824.0)));
+    // Warcraft III and StarCraft: Remastered name no folder.
+    let name = if offer.info.dirname.is_empty() { crate::catalog::display_name(&game.product) } else { &offer.info.dirname };
+    rep(Event::Log(format!("{name} {}: {} files, {:.1} GiB to download", offer.version, offer.files, offer.bytes as f64 / 1073741824.0)));
     if !opts.dry_run && let Some(free) = free_space(&game.root) && free < offer.bytes + offer.bytes / 20 {
         bail!("not enough space in {}: {:.1} GiB needed, {:.1} GiB free", game.root.display(), offer.bytes as f64 / 1073741824.0, free as f64 / 1073741824.0);
     }
