@@ -22,7 +22,7 @@ depends=(
 )
 makedepends=(
   cargo
-  mingw-w64-gcc  # builds the small Windows helper that writes the game login (AUR)
+  mingw-w64-gcc  # builds the small Windows helper that writes the game login
   pkgconf
 )
 optdepends=(
