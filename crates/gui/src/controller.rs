@@ -432,6 +432,17 @@ impl App {
         }
     }
 
+    /// Keeps the window's size for the next start: only a real size, and while maximized the size it had before.
+    pub(crate) fn remember_window(&mut self, (w, h, maximized): (u32, u32, bool)) {
+        let s = &mut self.cfg.settings;
+        let (w, h) = if maximized { (s.window_width, s.window_height) } else { (w, h) };
+        if w < crate::ui::MIN_WINDOW.0 || h < crate::ui::MIN_WINDOW.1 || (s.window_width, s.window_height, s.window_maximized) == (w, h, maximized) {
+            return;
+        }
+        (s.window_width, s.window_height, s.window_maximized) = (w, h, maximized);
+        self.save();
+    }
+
     pub(crate) fn save(&mut self) {
         if let Err(e) = self.cfg.save(&self.cfg_path) {
             self.error = Some(format!("saving config: {e:#}"));

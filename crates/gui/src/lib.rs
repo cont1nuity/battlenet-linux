@@ -79,6 +79,17 @@ pub fn run() -> Result<(), slint::PlatformError> {
     win.global::<Social>().set_open(true);
     // Started at login: stay in the tray, if there is one to come back from.
     let hidden = minimized && app.borrow().tray.is_some();
+    // The size and state the window had last time.
+    {
+        let a = app.borrow();
+        let s = &a.cfg.settings;
+        if let Some((w, h)) = ui::saved_window_size(s) {
+            win.window().set_size(slint::LogicalSize::new(w as f32, h as f32));
+        }
+        if s.window_maximized {
+            win.window().set_maximized(true);
+        }
+    }
     if !hidden {
         win.show()?;
     }

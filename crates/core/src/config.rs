@@ -110,6 +110,13 @@ pub struct Settings {
     /// The version that ran last, to notice an update.
     #[serde(default)]
     pub last_seen_version: String,
+    /// The window's size when it was last changed, in logical pixels (0: never), and whether it was maximized.
+    #[serde(default)]
+    pub window_width: u32,
+    #[serde(default)]
+    pub window_height: u32,
+    #[serde(default)]
+    pub window_maximized: bool,
     /// Text size in percent: the whole interface, and the chat messages on top of that.
     #[serde(default = "hundred")]
     pub interface_text_percent: u32,
@@ -153,6 +160,9 @@ impl Default for Settings {
             animations: true,
             show_whats_new: true,
             last_seen_version: String::new(),
+            window_width: 0,
+            window_height: 0,
+            window_maximized: false,
             interface_text_percent: 100,
             chat_text_percent: 100,
         }

@@ -767,6 +767,15 @@ fn help_items(list: &[crate::help::Entry]) -> ModelRc<HelpItem> {
 }
 
 /// Loads the settings forms from the config; done when the dialog opens, not on every refresh, so typing is never overwritten.
+/// The smallest the window can be (the window's own minimum).
+pub(crate) const MIN_WINDOW: (u32, u32) = (900, 560);
+
+/// The size the window had last time, when it is a usable one.
+pub(crate) fn saved_window_size(s: &bnet_core::config::Settings) -> Option<(u32, u32)> {
+    let ok = |v: u32, min: u32| (min..=16_000).contains(&v);
+    (ok(s.window_width, MIN_WINDOW.0) && ok(s.window_height, MIN_WINDOW.1)).then_some((s.window_width, s.window_height))
+}
+
 /// Which parts of the window show, from the settings.
 fn apply_interface(app: &App, w: &MainWindow) {
     let s = &app.cfg.settings;
@@ -1732,8 +1741,25 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     let timer = slint::Timer::default();
     {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        // What the window's size was at the last look, and for how many looks it has stayed that.
+        let mut seen = (0u32, 0u32, false);
+        let mut steady = 0u32;
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
             let Some(win) = weak.upgrade() else { return };
+            // The size is kept once it has stopped changing (a drag on the edge is many sizes), not on every step.
+            if win.window().is_visible() && !win.window().is_minimized() {
+                let size = win.window().size();
+                let scale = win.window().scale_factor();
+                let now = ((size.width as f32 / scale).round() as u32, (size.height as f32 / scale).round() as u32, win.window().is_maximized());
+                if now != seen {
+                    (seen, steady) = (now, 0);
+                } else if steady < 10 {
+                    steady += 1;
+                    if steady == 10 {
+                        app.borrow_mut().remember_window(now);
+                    }
+                }
+            }
             let changed = {
                 let mut a = app.borrow_mut();
                 let changed = a.drain();
