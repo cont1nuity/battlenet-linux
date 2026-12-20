@@ -60,7 +60,7 @@ pub const REGIONS: &[(&str, &str)] = &[("us", "Americas (US)"), ("eu", "Europe (
 
 /// Where a product sits in a list: WoW versions in the order the official client shows them, then the rest as listed.
 pub fn product_order(product: &str) -> usize {
-    const WOW: [&str; 9] = ["wow", "wow_classic", "wow_classic_era", "wowf", "wowt", "wowxptr", "wow_beta", "wow_classic_ptr", "wow_classic_beta"];
+    const WOW: [&str; 11] = ["wow", "wow_classic", "wow_classic_era", "wow_anniversary", "wowf", "wowt", "wowxptr", "wow_beta", "wow_classic_ptr", "wow_classic_era_ptr", "wow_classic_beta"];
     WOW.iter().position(|p| *p == product).or_else(|| CATALOG.iter().position(|e| e.product == product).map(|i| 100 + i)).unwrap_or(1000)
 }
 
@@ -151,6 +151,8 @@ pub fn product_label(product: &str) -> String {
         "wowxptr" => "XPTR",
         "wow_beta" => "Beta",
         "wow_classic_ptr" => "Classic PTR",
+        "wow_classic_era_ptr" => "Classic Era PTR",
+        "wow_anniversary" => "Classic Anniversary",
         "wow_classic_beta" => "Classic Beta",
         other => return display_name(other).to_string(),
     }
@@ -190,6 +192,8 @@ pub fn game_title(product: &str, version: Option<&str>) -> String {
         "wowxptr" => "Test",
         "wow_beta" => "Beta",
         "wow_classic_ptr" => "Classic PTR",
+        "wow_classic_era_ptr" => "Classic Era PTR",
+        "wow_anniversary" => "Classic Anniversary",
         "wow_classic_beta" => "Classic Beta",
         other => return display_name(other).to_string(),
     };
@@ -219,6 +223,7 @@ mod tests {
         assert_eq!(game_title("wowf", Some("1.60.1.71542")), "WoW: Forever");
         assert_eq!(game_title("wow_classic", Some("5.5.1.1")), "WoW: MOP Classic");
         assert_eq!(game_title("wow_classic_era", None), "WoW: Classic Era");
+        assert_eq!((game_title("wow_anniversary", None), product_label("wow_classic_era_ptr")), ("WoW: Classic Anniversary".into(), "Classic Era PTR".into()));
         assert_eq!(game_title("fenris", None), "Diablo IV");
         assert_eq!((family_id("wow_classic_era"), family_id("fenris"), family_name("wow")), ("wow", "fenris", "World of Warcraft"));
         assert_eq!(families()[..2], ["wow", "fenris"]);
