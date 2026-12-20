@@ -291,6 +291,7 @@ fn chat_log(e: &social::Event) {
         social::Event::Online { .. } => "online".to_string(),
         social::Event::Verifying => "security check requested".to_string(),
         social::Event::Offline { reason, retrying } => format!("offline: {reason} (retrying: {retrying})"),
+        social::Event::Diag(line) => line.clone(),
         _ => return,
     };
     login::note_chat(&line);

@@ -205,7 +205,7 @@ impl Chats {
                 }
             }
             Event::Verifying => self.link = Link::Verifying,
-            Event::Failed(_) | Event::GameToken { .. } => self.dirty = false,
+            Event::Failed(_) | Event::Diag(_) | Event::GameToken { .. } => self.dirty = false,
             Event::Offline { reason, retrying } => {
                 self.link = Link::Offline { reason, retrying };
                 self.presence.clear();
@@ -259,6 +259,7 @@ impl Chats {
         let friends = self.friends.len();
         let with_avatar = self.friends.iter().filter(|f| self.presence.get(&f.id).is_some_and(|p| p.avatar.is_some())).count();
         let in_game = self.presence.values().filter(|p| p.game.is_some()).count();
+        let (with_note, with_since) = (self.friends.iter().filter(|f| f.note.is_some()).count(), self.friends.iter().filter(|f| f.since.is_some()).count());
         let mut games: std::collections::BTreeMap<&str, u32> = Default::default();
         for g in self.presence.values().filter_map(|p| p.game.as_deref()) {
             *games.entry(g).or_default() += 1;
@@ -266,7 +267,7 @@ impl Chats {
         let offline: Vec<&Pres> = self.friends.iter().filter_map(|f| self.presence.get(&f.id)).filter(|p| p.status == Status::Offline).collect();
         let ages: Vec<u64> = offline.iter().filter_map(|p| p.last_online).filter_map(|t| now_us.checked_sub(t)).map(|d| d / 3_600_000_000).collect();
         format!(
-            "presence: own avatar {:?}; {with_avatar}/{friends} friends with an avatar; {in_game} in a game {games:?}; {} offline, {} with a last-online time ({}..{} hours ago)",
+            "presence: own avatar {:?}; {with_avatar}/{friends} friends with an avatar; {in_game} in a game {games:?}; {with_note} with a note, {with_since} with a start date; {} offline, {} with a last-online time ({}..{} hours ago)",
             self.own_avatar,
             offline.len(),
             ages.len(),

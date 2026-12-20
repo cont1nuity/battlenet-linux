@@ -140,6 +140,8 @@ pub enum Event {
     Typing { peer: u64, typing: bool },
     /// A request failed; the connection is still up.
     Failed(String),
+    /// A line for the chat log about what the service sent (names and numbers of fields, never their contents).
+    Diag(String),
     /// The connection is gone; it is retried unless the saved login was refused.
     Offline { reason: String, retrying: bool },
     /// The login token the service made for a game, answering `Command::GameToken`.
@@ -405,7 +407,77 @@ fn parse_friend(m: &Msg) -> Result<Friend> {
     }
     // Nothing earlier than 2004 (Battle.net itself) can be a real start; zero means "not set".
     let since = m.opt_uint(6)?.filter(|t| *t > 1_072_915_200);
-    Ok(Friend { id: m.uint(1, None)?, battletag, name: m.opt_string(4)?, note: m.opt_string(7)?.filter(|n| !n.is_empty()), since, favorite, real_id: m.opt_uint(2)? == Some(2) })
+    // The note is an attribute of the friend (the note field of the record comes back empty).
+    let note = attribute_text(m, NOTE_ATTRIBUTE).filter(|n| !n.is_empty()).or(m.opt_string(7)?.filter(|n| !n.is_empty()));
+    Ok(Friend { id: m.uint(1, None)?, battletag, name: m.opt_string(4)?, note, since, favorite, real_id: m.opt_uint(2)? == Some(2) })
+}
+
+/// The attribute that holds the note kept on a friend.
+const NOTE_ATTRIBUTE: &str = "friend_note";
+
+/// The text of a named attribute of a friend record (letter case and underscores do not matter): `None` when the record
+/// does not name it, an empty text when it names it with nothing in it.
+fn attribute_text(record: &Msg, wanted: &str) -> Option<String> {
+    let plain = |s: &str| s.to_ascii_lowercase().replace('_', "");
+    record.messages(5).ok()?.iter().find_map(|a| {
+        let name = a.opt_string(1).ok().flatten()?;
+        (plain(&name) == plain(wanted)).then(|| a.opt_message(2).ok().flatten().and_then(|v| v.opt_string(4).ok().flatten()).unwrap_or_default())
+    })
+}
+
+/// What a batch of friend records holds, field by field and attribute by attribute: which numbers and kinds there are and
+/// in how many records. Only numbers and attribute names, never a value, so the line is safe to share.
+fn record_shape(records: &[Msg]) -> String {
+    use crate::wire::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut fields: BTreeMap<u32, (usize, char)> = BTreeMap::new();
+    let mut attrs: BTreeMap<String, (usize, BTreeSet<u32>)> = BTreeMap::new();
+    for r in records {
+        for (n, values) in &r.f {
+            let kind = match values.first() {
+                Some(Value::Varint(_)) => 'v',
+                Some(Value::Bytes(_)) => 'b',
+                _ => 'f',
+            };
+            let e = fields.entry(*n).or_insert((0, kind));
+            e.0 += 1;
+        }
+        for a in r.messages(5).unwrap_or_default() {
+            let name = a.opt_string(1).ok().flatten().unwrap_or_default();
+            let e = attrs.entry(name).or_default();
+            e.0 += 1;
+            if let Ok(Some(v)) = a.opt_message(2) {
+                e.1.extend(v.f.keys().copied());
+            }
+        }
+    }
+    let fields: Vec<String> = fields.iter().map(|(n, (c, k))| format!("{n}{k}x{c}")).collect();
+    let attrs: Vec<String> = attrs.iter().map(|(n, (c, v))| format!("{n:?}x{c} value field {v:?}")).collect();
+    format!("{} records; fields [{}]; attributes [{}]", records.len(), fields.join(" "), attrs.join(", "))
+}
+
+/// A friend as a change notification describes them. Such a record may leave out what only the list carries (the note,
+/// the day the friendship began, the real name, the Favorites group); what the list gave then stays. The note's attribute
+/// with an empty text is a removal and is taken as it is.
+fn merged(old: Option<&Friend>, mut new: Friend, record: &Msg) -> Friend {
+    if let Some(old) = old {
+        let names_group = record.messages(5).is_ok_and(|attrs| attrs.iter().any(|a| a.opt_string(1).ok().flatten().is_some_and(|n| n.eq_ignore_ascii_case("group_membership"))));
+        if !names_group {
+            new.favorite = old.favorite;
+        }
+        // Only a record that carries a note, or names the note's attribute (empty: removed), changes it.
+        let sets_note = attribute_text(record, NOTE_ATTRIBUTE).is_some() || new.note.is_some();
+        if !sets_note {
+            new.note = old.note.clone();
+        }
+        if !record.has(6) {
+            new.since = old.since;
+        }
+        if !record.has(4) {
+            new.name = old.name.clone();
+        }
+    }
+    new
 }
 
 fn user_name(m: &Msg) -> Result<String> {
@@ -694,7 +766,13 @@ async fn command<W: AsyncWrite + Unpin>(c: &mut Conn<W>, cmd: Command) -> Result
         Command::SetNote { id, note } => {
             let mut w = Writer::default();
             w.varint(1, id);
-            w.message(2, |o| o.string(2, &note));
+            // The note is an attribute of the friend, as the official client keeps it.
+            w.message(2, |o| {
+                o.message(1, |a| {
+                    a.string(1, NOTE_ATTRIBUTE);
+                    a.message(2, |v| v.string(4, &note));
+                });
+            });
             c.call(SVC_FRIENDS, 14, &w.0, Pending::Note { id, note }).await
         }
         Command::RealId { id } => {
@@ -869,8 +947,10 @@ async fn response<W: AsyncWrite + Unpin>(c: &mut Conn<W>, p: Pending, status: u6
                 return Err(status_error("loading friends", status));
             }
             let m = Msg::parse(body)?;
-            for f in m.messages(1)? {
-                c.friends.push(parse_friend(&f)?);
+            let records = m.messages(1)?;
+            emit(Event::Diag(format!("friends page: {}", record_shape(&records))));
+            for f in &records {
+                c.friends.push(parse_friend(f)?);
             }
             let cont = m.opt_uint(2)?.unwrap_or(0);
             if cont != 0 && c.friends.len() < MAX_PAGES * 200 {
@@ -999,8 +1079,15 @@ fn friends_note<W>(c: &mut Conn<W>, method: u64, body: &[u8], emit: &(dyn Fn(Eve
     let m = Msg::parse(body)?;
     match method {
         1 => {
-            for f in m.messages(2)? {
-                let f = parse_friend(&f)?;
+            // The first few, to see what a notification carries.
+            static SHOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let records = m.messages(2)?;
+            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                emit(Event::Diag(format!("friend notification: {}", record_shape(&records))));
+            }
+            for record in records {
+                let new = parse_friend(&record)?;
+                let f = merged(c.friends.iter().find(|x| x.id == new.id), new, &record);
                 c.friends.retain(|x| x.id != f.id);
                 c.friends.push(f.clone());
                 emit(Event::FriendAdded(f));
@@ -1199,12 +1286,93 @@ mod tests {
             w.varint(2, 1);
             w.string(3, "Tag#1");
             w.varint(6, since);
-            w.string(7, "met in a raid");
+            // The service leaves the record's own note empty and keeps the note as an attribute.
+            w.string(7, "");
+            w.message(5, |a| {
+                a.string(1, "friend_note");
+                a.message(2, |v| v.string(4, "met in a raid"));
+            });
             parse_friend(&Msg::parse(&w.0).unwrap()).unwrap()
         };
         let f = record(1_700_000_000);
         assert_eq!((f.since, f.note.as_deref()), (Some(1_700_000_000), Some("met in a raid")));
         assert_eq!(record(0).since, None, "zero is not a date");
+        // A note in the record's own field still counts, and an empty one is no note.
+        let mut w = Writer::default();
+        w.varint(1, 7);
+        w.string(3, "Tag#1");
+        w.string(7, "plain");
+        assert_eq!(parse_friend(&Msg::parse(&w.0).unwrap()).unwrap().note.as_deref(), Some("plain"));
+        let mut w = Writer::default();
+        w.varint(1, 7);
+        w.string(3, "Tag#1");
+        w.string(7, "");
+        assert_eq!(parse_friend(&Msg::parse(&w.0).unwrap()).unwrap().note, None);
+    }
+
+    #[test]
+    fn a_change_notification_keeps_what_only_the_list_carries() {
+        let record = |fill: &dyn Fn(&mut Writer)| {
+            let mut w = Writer::default();
+            w.varint(1, 7);
+            w.varint(2, 2);
+            w.string(3, "Tag#1");
+            fill(&mut w);
+            Msg::parse(&w.0).unwrap()
+        };
+        let note_attr = |w: &mut Writer, text: &str| {
+            w.message(5, |a| {
+                a.string(1, "friend_note");
+                a.message(2, |v| v.string(4, text));
+            })
+        };
+        let listed = parse_friend(&record(&|w| {
+            w.string(4, "Real Name");
+            w.varint(6, 1_700_000_000);
+            note_attr(w, "met in a raid");
+        }))
+        .unwrap();
+        // The notification says nothing of them: all three stay.
+        let bare = record(&|_| {});
+        let kept = merged(Some(&listed), parse_friend(&bare).unwrap(), &bare);
+        assert_eq!((kept.note.as_deref(), kept.since, kept.name.as_deref()), (Some("met in a raid"), Some(1_700_000_000), Some("Real Name")));
+        // An empty note attribute is the note being removed; a new one replaces the old.
+        let cleared = record(&|w| note_attr(w, ""));
+        assert_eq!(merged(Some(&listed), parse_friend(&cleared).unwrap(), &cleared).note, None);
+        let changed = record(&|w| note_attr(w, "new"));
+        assert_eq!(merged(Some(&listed), parse_friend(&changed).unwrap(), &changed).note.as_deref(), Some("new"));
+        // Someone not listed yet is taken as they come.
+        assert_eq!(merged(None, parse_friend(&bare).unwrap(), &bare).note, None);
+        // Favorites too: only a record that names the group can change it.
+        let fav = Friend { favorite: true, ..listed.clone() };
+        assert!(merged(Some(&fav), parse_friend(&bare).unwrap(), &bare).favorite);
+        let left = record(&|w| {
+            w.message(5, |a| {
+                a.string(1, "group_membership");
+                a.message(2, |v| v.varint(6, 0));
+            })
+        });
+        assert!(!merged(Some(&fav), parse_friend(&left).unwrap(), &left).favorite);
+    }
+
+    #[test]
+    fn the_shape_of_friend_records_names_fields_but_never_values() {
+        let one = |note: Option<&str>| {
+            let mut w = Writer::default();
+            w.varint(1, 7);
+            w.string(3, "Secret#1234");
+            w.message(5, |a| {
+                a.string(1, "group_membership");
+                a.message(2, |v| v.varint(6, 1));
+            });
+            if let Some(n) = note {
+                w.string(7, n);
+            }
+            Msg::parse(&w.0).unwrap()
+        };
+        let line = record_shape(&[one(None), one(Some("private words"))]);
+        assert_eq!(line, "2 records; fields [1vx2 3bx2 5bx2 7bx1]; attributes [\"group_membership\"x2 value field {6}]");
+        assert!(!line.contains("Secret") && !line.contains("private"));
     }
 
     const ME: u64 = 424242;
@@ -1425,11 +1593,17 @@ mod tests {
                     let m = Msg::parse(&body).unwrap();
                     assert_eq!(m.uint(1, None).unwrap(), FRIEND);
                     let options = m.message(2).unwrap();
-                    if options.has(2) {
-                        assert_eq!(options.bytes(2).unwrap(), b"met in a raid", "the note goes in field 2 of the options");
-                        assert!(!options.has(1), "and nothing else changes");
+                    let attrs = options.messages(1).unwrap();
+                    if attrs.iter().any(|a| a.opt_string(1).unwrap().as_deref() == Some("friend_note")) {
+                        assert_eq!(attrs.len(), 1, "nothing else changes");
+                        assert_eq!(attrs[0].message(2).unwrap().bytes(4).unwrap(), b"met in a raid", "the note is the attribute's text");
+                        s.write_all(&ok(&[])).await.unwrap();
+                        // The service then tells of the change in a bare record, with no note in it.
+                        let mut n = Writer::default();
+                        n.bytes(2, &friend(FRIEND, "Alice#1111"));
+                        s.write_all(&frame(1, 0, Some(SVC_FRIENDS_LISTENER[0]), &n.0)).await.unwrap();
+                        continue;
                     } else {
-                        let attrs = options.messages(1).unwrap();
                         let seen: Vec<_> = attrs.iter().map(|a| (a.opt_string(1).unwrap().unwrap(), a.message(2).unwrap().uint(6, None).unwrap())).collect();
                         assert_eq!(seen, vec![("group_membership".to_string(), 1), ("GroupMembership".to_string(), 1)]);
                     }
@@ -1564,6 +1738,8 @@ mod tests {
         cmd.send(Command::SetNote { id: FRIEND, note: "met in a raid".into() }).unwrap();
         let events = collect_until(&mut rx, |e| matches!(e, Event::FriendAdded(_))).await;
         assert!(matches!(events.last(), Some(Event::FriendAdded(f)) if f.id == FRIEND && f.note.as_deref() == Some("met in a raid") && f.favorite), "{events:?}");
+        let events = collect_until(&mut rx, |e| matches!(e, Event::FriendAdded(_))).await;
+        assert!(matches!(events.last(), Some(Event::FriendAdded(f)) if f.id == FRIEND && f.note.as_deref() == Some("met in a raid") && f.favorite), "a bare notification must not wipe the note: {events:?}");
         cmd.send(Command::RealId { id: FRIEND }).unwrap();
         // The fake server asserts the request; a failed assertion drops the connection.
         assert!(tokio::time::timeout(Duration::from_millis(300), async { while let Some(e) = rx.recv().await { assert!(!matches!(e, Event::Offline { .. } | Event::Failed(_)), "{e:?}") } }).await.is_err());
