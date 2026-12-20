@@ -168,7 +168,7 @@ pub async fn offer(remote: &Remote, region: &str, locale: &str, skip_packages: &
         let mtags: Vec<(String, u16)> = man.tags.iter().map(|t| (t.name.clone(), t.kind)).collect();
         let tags = choose_tags(&mtags, &info.tags, &skip, region, locale)?;
         let wanted = crate::select::Wanted::new(&mtags, &tags);
-        let sel: Vec<_> = man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t), &mtags)).collect();
+        let sel: Vec<_> = man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t))).collect();
         let bytes = sel.iter().map(|e| e.size).sum();
         return Ok(Offer { info, version: remote.version.versions_name.clone(), tags, bytes, files: sel.len() });
     }
@@ -178,7 +178,7 @@ pub async fn offer(remote: &Remote, region: &str, locale: &str, skip_packages: &
     let wanted = crate::select::Wanted::new(&mtags, &tags);
     let (mut bytes, mut files) = (0u64, 0usize);
     for e in &dl.entries {
-        if wanted.accepts(|t| dl.entry_has_tag(e, t), &mtags) {
+        if wanted.accepts(|t| dl.entry_has_tag(e, t)) {
             bytes += e.size;
             files += 1;
         }
