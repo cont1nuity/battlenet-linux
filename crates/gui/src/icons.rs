@@ -33,8 +33,7 @@ pub fn exe_icon(exe: &Path) -> Option<RawIcon> {
         return Some(to_color_image(&img));
     }
     let data = std::fs::read(exe).ok()?;
-    let ico = ico_bytes(&data)?;
-    let img = image::load_from_memory_with_format(&ico, image::ImageFormat::Ico).ok()?;
+    let img = ico_bytes(&data).into_iter().find_map(|ico| image::load_from_memory_with_format(&ico, image::ImageFormat::Ico).ok())?;
     if let Some(c) = cache {
         if let Some(dir) = c.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -76,21 +75,28 @@ fn to_color_image(img: &image::DynamicImage) -> RawIcon {
     RawIcon { w: rgba.width(), h: rgba.height(), rgba: rgba.into_raw() }
 }
 
-macro_rules! first_icon {
+// Every icon group as an .ico file. A group can come out broken: the classic PTRs keep each icon id in two languages
+// with different pictures, and the group is put together from the other language's, so the caller tries them in turn.
+macro_rules! icon_groups {
     ($pe:ident, $file:expr) => {{
         use pelite::$pe::Pe;
-        let res = $file.resources().ok()?;
-        let (_, group) = res.icons().filter_map(Result::ok).next()?;
-        let mut out = Vec::new();
-        group.write(&mut out).ok()?;
-        Some(out)
+        let Ok(res) = $file.resources() else { return vec![] };
+        res.icons()
+            .filter_map(Result::ok)
+            .filter_map(|(_, group)| {
+                let mut out = Vec::new();
+                group.write(&mut out).ok()?;
+                Some(out)
+            })
+            .collect()
     }};
 }
 
-fn ico_bytes(data: &[u8]) -> Option<Vec<u8>> {
-    match pelite::PeFile::from_bytes(data).ok()? {
-        pelite::PeFile::T64(f) => first_icon!(pe64, f),
-        pelite::PeFile::T32(f) => first_icon!(pe32, f),
+fn ico_bytes(data: &[u8]) -> Vec<Vec<u8>> {
+    match pelite::PeFile::from_bytes(data) {
+        Ok(pelite::PeFile::T64(f)) => icon_groups!(pe64, f),
+        Ok(pelite::PeFile::T32(f)) => icon_groups!(pe32, f),
+        Err(_) => vec![],
     }
 }
 
