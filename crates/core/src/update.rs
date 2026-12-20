@@ -5,7 +5,7 @@ use crate::select::Wanted;
 use crate::throttle::RateLimiter;
 use anyhow::{Context, Result, bail};
 use bnet_casc::Storage;
-use bnet_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
+use bnet_ngdp::buildinfo::BuildInfoRow;
 use bnet_ngdp::cdn::{CdnClient, Kind};
 use bnet_ngdp::patch::{CdnEntry, PatchClient, VersionEntry};
 use bnet_tact::archive_index::ArchiveIndex;
@@ -412,7 +412,7 @@ fn save_configs(inst: &Install, v: &VersionEntry, bc: &str, cc: &str) -> Result<
 }
 
 fn rewrite_build_info(inst: &Install, game: &Game, v: &VersionEntry, cdn: &CdnEntry) -> Result<()> {
-    let mut info = BuildInfo::read(&inst.root.join(".build.info"))?;
+    let mut info = crate::install::read_build_info(&inst.root)?;
     let row = info.rows.iter_mut().find(|r| r.product == game.product).context("product row vanished")?;
     row.build_key = v.build_config.clone();
     row.cdn_key = v.cdn_config.clone();
@@ -595,6 +595,25 @@ pub fn game_running(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_records_its_build_in_a_row_without_a_product_name() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let header = "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0";
+        std::fs::write(root.join(".build.info"), format!("{header}\nus|1|aa|bb||0|tpr/fenris|h|s|tags||t|1.0||\n")).unwrap();
+        let mut db = crate::wire::Writer::default();
+        db.string(2, "fenris");
+        std::fs::write(root.join(".product.db"), &db.0).unwrap();
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+        let inst = Install::open(root).unwrap();
+        let game = Game { product: "fenris".into(), root: root.into(), region: "us".into(), prefix: None, runtime: None, launcher: crate::config::Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None };
+        let v = VersionEntry { region: "us".into(), build_config: "cc".into(), cdn_config: "dd".into(), key_ring: None, build_id: 2, versions_name: "2.0".into(), product_config: None };
+        let cdn = CdnEntry { name: "us".into(), path: "tpr/fenris".into(), hosts: vec!["h".into()], servers: vec![], config_path: String::new() };
+        rewrite_build_info(&inst, &game, &v, &cdn).unwrap();
+        let row = Install::open(root).unwrap().row("fenris").unwrap().clone();
+        assert_eq!((row.build_key.as_str(), row.cdn_key.as_str(), row.version.as_str()), ("cc", "dd", "2.0"));
+    }
 
     #[test]
     fn replacing_a_file_works_in_a_folder_that_takes_no_new_files() {
