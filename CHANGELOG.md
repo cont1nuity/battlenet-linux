@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.8
+
+- Move the game name below the art on the game page
+- Log where games are looked for and what an import adds
+- Remember the window size and restore it at launch
+- Move Play, Options and the account selection to the bottom of the game page, and let Play close a running game
+- Make Report an issue open a prefilled issue with anonymized logs
+- Fix copying to the clipboard when wl-copy is installed on an X11 session
+- Add a right-click option to set a note on a friend
+- Show a tooltip on friends after 2 seconds with your note and how long you've been friends
+- Show a name and icon for games friends play that the launcher can't install, like Diablo Immortal
+
 ## 0.1.7
 
 - Stop a console window from flashing up when the login helper runs under Proton
