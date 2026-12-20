@@ -615,7 +615,7 @@ export component MainWindow inherits Window {
                 }
                 if root.selected >= 0: VerticalLayout {
                     Rectangle {
-                        height: 260px;
+                        height: 250px;
                         clip: true;
                         background: @linear-gradient(180deg, #14487a 0%, #0e1117 100%);
                         // The art keeps about the same size whatever the window width: it fills a narrow page, and on a wide one
@@ -646,18 +646,22 @@ export component MainWindow inherits Window {
                             animate opacity { duration: Motion.medium; easing: ease-out; }
                             background: @linear-gradient(180deg, #0e111700 0%, #0e1117b0 65%, #0e1117 100%);
                         }
-                        if root.has-page-icon: Image { x: 40px; y: parent.height - 70px; source: root.page-icon; width: 52px; height: 52px; image-fit: contain; }
-                        Text { x: root.has-page-icon ? 106px : 40px; y: parent.height - 68px; text: root.page-title; color: white; font-size: 40px * Fonts.scale; font-weight: 400; }
+                    }
+                    // The name sits below the art, so it stays clear of the picture.
+                    Rectangle {
+                        height: 58px;
+                        if root.has-page-icon: Image { x: 40px; y: 3px; source: root.page-icon; width: 52px; height: 52px; image-fit: contain; }
+                        Text { x: root.has-page-icon ? 106px : 40px; y: 0px; height: 58px; vertical-alignment: center; text: root.page-title; color: white; font-size: 40px * Fonts.scale; font-weight: 400; }
                     }
                     // The controls sit at the bottom, in the order the official launcher has them: version, Play, Options, account.
                     Rectangle {
                         vertical-stretch: 1;
                         HorizontalLayout {
-                            padding-left: 40px; padding-top: 8px; padding-bottom: 36px;
+                            padding-left: 40px; padding-bottom: 28px;
                             alignment: start;
                             VerticalLayout {
                                 width: 400px;
-                                spacing: 10px;
+                                spacing: 8px;
                                 alignment: end;
                                 if root.progress-visible: Progress { value: root.progress-value; text: root.progress-text; }
                                 if !root.progress-visible: Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
