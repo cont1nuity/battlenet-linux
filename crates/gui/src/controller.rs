@@ -350,6 +350,8 @@ impl App {
             }
             version_changed = true;
         }
+        // Games imported before this was done at import still lack their executable.
+        let filled = error.is_none() && bnet_core::import::fill_from_client(&mut cfg);
         let mut app = Self {
             selected: None,
             limiter: RateLimiter::new(cfg.settings.effective_limit(false)),
@@ -412,7 +414,7 @@ impl App {
             whats_new,
             app_icon: None,
         };
-        if version_changed {
+        if version_changed || filled {
             app.save();
         }
         let send = app.sender();
@@ -1492,7 +1494,7 @@ impl App {
         let mut log = |l: String| login::note_import(&l);
         log("the add dialog opened: looking for installs and for games in Faugus and Lutris".into());
         let found = bnet_core::import::discover_with(&home, &mut log);
-        let imports: Vec<_> = found.into_iter().filter(|i| !self.fully_added(&i.root)).collect();
+        let imports: Vec<_> = found.into_iter().filter(|i| !self.fully_added(&i.root) || i.missing.iter().any(|r| !self.has_game(&i.root, &r.product))).collect();
         log(format!("import: {} offered (the rest are in the list already)", imports.len()));
         let detected = find_installs_with(&mut log);
         let faugus = bnet_core::install::faugus_battlenet_prefix_with(&home, &mut log);
@@ -1571,6 +1573,7 @@ impl App {
         }
         if let Some(first) = added.first() {
             self.selected = Some(first.clone());
+            bnet_core::import::fill_from_client(&mut self.cfg);
             self.save();
             for n in added.clone() {
                 self.check(&n);
@@ -1618,6 +1621,13 @@ impl App {
     /// Adds one install found in another launcher, with the settings it ran with there.
     pub(crate) fn import_one(&mut self, index: usize) -> bool {
         let Some(item) = self.add.as_ref().and_then(|f| f.imports.get(index)).cloned() else { return false };
+        if !item.missing.is_empty() {
+            let products = item.missing.iter().map(|r| r.product.as_str()).collect::<Vec<_>>().join(" ");
+            match bnet_core::import::restore_rows(&item) {
+                Ok(()) => login::note_import(&format!("import: put {products} back into {}/.build.info, from the official client's product list", item.root.display())),
+                Err(e) => login::note_import(&format!("import: could not put {products} back into {}/.build.info: {e:#}", item.root.display())),
+            }
+        }
         let found = bnet_core::install::scan_folder(&item.root);
         login::note_import(&format!("import: \"{}\" from {}, {} holds {} installs", item.title, item.source.name(), item.root.display(), found.len()));
         let added = self.add_folder(&found, None, "eu", Some(&item));
@@ -1674,6 +1684,7 @@ impl App {
                 };
                 self.cfg.games.insert(f.name.clone(), game);
                 self.cfg.apply_settings();
+                bnet_core::import::fill_from_client(&mut self.cfg);
                 self.selected = Some(f.name.clone());
                 self.save();
                 self.check(&f.name);
