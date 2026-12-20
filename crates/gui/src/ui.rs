@@ -1071,6 +1071,12 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         }
     });
     w.on_show_logs(|| bnet_core::launch::open_with_desktop(bnet_core::login::logs_dir()));
+    on!(on_report_issue, |a, win| {
+        let (url, full, path) = a.issue_report();
+        copy_to_clipboard(&full);
+        bnet_core::login::open_browser(&url);
+        win.set_report_status(ss(format!("The issue page is open. The log, with names and folders replaced, is on your clipboard and saved as {}", path.display())));
+    });
     on!(on_show_files, |a, win| {
         if let Some(g) = a.selected.as_ref().and_then(|n| a.cfg.games.get(n)) {
             bnet_core::launch::open_with_desktop(&g.root);

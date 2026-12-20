@@ -29,6 +29,7 @@ md-5.workspace = true
 hex.workspace = true
 bytes = "1"
 toml = "0.8"
+regex = "1"
 serde_json.workspace = true
 serde_yaml_ng = "0.10"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

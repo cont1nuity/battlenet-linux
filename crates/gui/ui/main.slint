@@ -477,6 +477,8 @@ export component MainWindow inherits Window {
     // pick a folder with the desktop's dialog: 0 install folder, 1 existing install, 2 add-dialog prefix, 3 game settings prefix
     callback browse(int);
     callback show-logs();
+    callback report-issue();
+    in-out property <string> report-status;
     callback add-pick-detected(int);
     callback add-root-edited();
     callback add-confirm();
@@ -852,9 +854,10 @@ export component MainWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 10px; alignment: start;
-                        Btn { text: "Report an issue"; width: 150px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.open-link(root.repo-url + "/issues"); } }
+                        Btn { text: "Report an issue"; width: 150px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.report-issue(); } }
                         Btn { text: "Show logs"; width: 110px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.show-logs(); } }
                     }
+                    if root.report-status != "": Text { text: root.report-status; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
                     Text { text: "Updates"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     HorizontalLayout {
                         spacing: 10px; alignment: start;

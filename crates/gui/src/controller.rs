@@ -969,6 +969,24 @@ impl App {
         }
     }
 
+    /// The bug report: system facts and the newest log lines with names, folders and tokens replaced. Returns the address
+    /// that opens a new issue with a short version filled in, the whole text, and the file it was saved to.
+    pub(crate) fn issue_report(&self) -> (String, String, PathBuf) {
+        use bnet_core::report;
+        let mut names: Vec<String> = Vec::new();
+        for tag in self.chat.me.iter().chain(self.chat.friends.iter().map(|f| &f.battletag)) {
+            names.extend(tag.split('#').next().map(str::to_string));
+        }
+        names.extend(self.chat.friends.iter().filter_map(|f| f.name.clone()));
+        let facts = report::Facts::current(&self.cfg, names, Some(self.chat.own_id).filter(|i| *i != 0));
+        let scrub = report::Scrubber::new(&facts);
+        let system = report::system_summary(crate::selfupdate::VERSION, std::env::var_os("APPIMAGE").is_some(), &self.cfg);
+        let r = report::build(&login::logs_dir(), &system, &scrub, 6500);
+        let path = login::logs_dir().join("issue-report.txt");
+        let _ = std::fs::write(&path, &r.full);
+        (report::issue_url(crate::selfupdate::REPOSITORY, &r.body), r.full, path)
+    }
+
     /// One of the friend options (the menu of a row or of a conversation).
     pub(crate) fn friend_action(&mut self, id: u64, action: &str) {
         match action {
