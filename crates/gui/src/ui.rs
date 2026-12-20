@@ -218,7 +218,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             Some(GameState { check: Check::Failed(_), .. }) => ("Check failed".to_string(), BAD),
             _ => (String::new(), WEAK),
         };
-        let icon = app.icons.get(&format!("game:{n}"));
+        let icon = app.icons.get(&format!("game:{n}")).or_else(|| app.icons.get(&format!("web:{}", g.product)));
         GameRow {
             kind: 1,
             name: ss(n.as_str()),
