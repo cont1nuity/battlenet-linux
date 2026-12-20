@@ -397,7 +397,7 @@ fn game_look(app: &App, program: Option<&str>, activity: &str) -> (Option<slint:
     let idle = ["away", "busy", "in app"].iter().any(|s| activity.trim().eq_ignore_ascii_case(s));
     let Some(code) = program.filter(|_| !idle) else { return (None, String::new(), Color::default()) };
     let entry = bnet_core::catalog::CATALOG.iter().find(|e| e.program.eq_ignore_ascii_case(code));
-    // A game the launcher cannot install (Diablo Immortal, Call of Duty) is still named, with its picture where there is one.
+    // A game the launcher cannot install (Call of Duty, say) is still named, with its picture where there is one.
     let other = if entry.is_none() { bnet_core::catalog::other_game(code) } else { None };
     // Every WoW reports the same program; the activity tells which one it is, and the icon is that game's own.
     let product = entry.map(|e| if bnet_core::catalog::family_id(e.product) == "wow" { bnet_core::catalog::wow_product_of(activity) } else { e.product }).or_else(|| other.map(|o| o.product));
