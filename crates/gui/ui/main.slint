@@ -569,6 +569,10 @@ export component MainWindow inherits Window {
             Rectangle {
                 width: 270px;
                 background: P.sidebar;
+                // Wheel and scrollbar only: a drag in the list moves a favorite.
+                ScrollView {
+                mouse-drag-pan-enabled: false;
+                horizontal-scrollbar-policy: always-off;
                 VerticalLayout {
                     alignment: start;
                     padding-top: 14px;
@@ -602,6 +606,7 @@ export component MainWindow inherits Window {
                         height: 56px;
                         Btn { x: 14px; y: 12px; width: 112px * Fonts.scale; height: 32px; text: "+  Add a game"; font-size: 13px * Fonts.scale; clicked => { root.add-game-open(); } }
                     }
+                }
                 }
             }
             Rectangle { width: 1px; background: P.line; }
