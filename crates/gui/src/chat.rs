@@ -33,6 +33,10 @@ pub(crate) struct Row {
     pub(crate) friend: bool,
     pub(crate) avatar: Option<u32>,
     pub(crate) game: Option<String>,
+    /// The note kept on a friend, and how long they have been one ("Friends for 2 years"), with the day it began.
+    pub(crate) note: String,
+    pub(crate) since: String,
+    pub(crate) since_date: String,
     /// On a header: its key, for folding the group.
     pub(crate) key: &'static str,
     pub(crate) expanded: bool,
@@ -361,7 +365,8 @@ impl Chats {
                     (Status::Online, None) => "Online".into(),
                 }
             };
-            let row = Row { kind: RowKind::Friend, id: f.id, name: label(f, &counts), sub, status: p.status, unread, favorite: f.favorite, real_id: f.real_id, friend: true, avatar: p.avatar, game: p.game.clone(), key: "", expanded: false };
+            let (since, since_date) = f.since.and_then(|t| friendship(now_us, t)).unwrap_or_default();
+            let row = Row { kind: RowKind::Friend, id: f.id, name: label(f, &counts), sub, status: p.status, unread, favorite: f.favorite, real_id: f.real_id, friend: true, avatar: p.avatar, game: p.game.clone(), note: f.note.clone().unwrap_or_default(), since, since_date, key: "", expanded: false };
             let online = p.status != Status::Offline;
             if f.favorite {
                 fav_online += u32::from(online);
@@ -431,7 +436,7 @@ impl Chats {
                     Some(m) => format!("{}{}", if m.from == self.own_id { "You: " } else { "" }, m.text.lines().next().unwrap_or("")),
                     None => ago(now_us, when).map_or(String::new(), |d| format!("{d} ago")),
                 };
-                let row = Row { kind: RowKind::Friend, id, name, sub, status: p.status, unread: self.unread.get(&id).copied().unwrap_or(0), favorite: friend.is_some_and(|f| f.favorite), real_id: friend.is_some_and(|f| f.real_id), friend: friend.is_some(), avatar: p.avatar, game: p.game.clone(), key: "", expanded: false };
+                let row = Row { kind: RowKind::Friend, id, name, sub, status: p.status, unread: self.unread.get(&id).copied().unwrap_or(0), favorite: friend.is_some_and(|f| f.favorite), real_id: friend.is_some_and(|f| f.real_id), friend: friend.is_some(), avatar: p.avatar, game: p.game.clone(), note: String::new(), since: String::new(), since_date: String::new(), key: "", expanded: false };
                 Some((when, row))
             })
             .collect();
@@ -441,7 +446,7 @@ impl Chats {
 }
 
 fn request_row(kind: RowKind, i: &Invite, sub: &str) -> Row {
-    Row { kind, id: i.id, name: i.name.clone(), sub: sub.into(), status: Status::Offline, unread: 0, favorite: false, real_id: false, friend: false, avatar: None, game: None, key: "", expanded: false }
+    Row { kind, id: i.id, name: i.name.clone(), sub: sub.into(), status: Status::Offline, unread: 0, favorite: false, real_id: false, friend: false, avatar: None, game: None, note: String::new(), since: String::new(), since_date: String::new(), key: "", expanded: false }
 }
 
 /// "3 hours", "9 days": how long ago a time in microseconds was, in the largest unit that fits; `None` for the future.
@@ -456,6 +461,25 @@ fn ago(now_us: u64, then_us: u64) -> Option<String> {
         _ => (secs / 31_536_000, "year"),
     };
     Some(format!("{n} {unit}{}", if n == 1 { "" } else { "s" }))
+}
+
+/// How long a friendship has lasted ("Friends for 2 years and 3 months") and the day it began ("Since 12.03.2024"); `None`
+/// for a start that cannot be right.
+fn friendship(now_us: u64, since_s: u64) -> Option<(String, String)> {
+    use chrono::Local;
+    let days = (now_us / 1_000_000).checked_sub(since_s)? / 86_400;
+    let plural = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    let span = match days {
+        0 => "less than a day".to_string(),
+        1..=29 => plural(days, "day"),
+        30..=364 => plural(days / 30, "month"),
+        _ => match (days % 365 / 30).min(11) {
+            0 => plural(days / 365, "year"),
+            m => format!("{} and {}", plural(days / 365, "year"), plural(m, "month")),
+        },
+    };
+    let date = chrono::DateTime::from_timestamp(i64::try_from(since_s).ok()?, 0)?.with_timezone(&Local).format("%d.%m.%Y");
+    Some((format!("Friends for {span}"), format!("Since {date}")))
 }
 
 /// Same, but nothing for a time that cannot be right (zero or far in the past).
@@ -502,7 +526,7 @@ fn label(f: &Friend, counts: &HashMap<String, u32>) -> String {
 }
 
 fn header(key: &'static str, text: String, expanded: bool) -> Row {
-    Row { kind: RowKind::Header, id: 0, name: text, sub: String::new(), status: Status::Offline, unread: 0, favorite: false, real_id: false, friend: false, avatar: None, game: None, key, expanded }
+    Row { kind: RowKind::Header, id: 0, name: text, sub: String::new(), status: Status::Offline, unread: 0, favorite: false, real_id: false, friend: false, avatar: None, game: None, note: String::new(), since: String::new(), since_date: String::new(), key, expanded }
 }
 
 #[cfg(test)]
@@ -514,7 +538,7 @@ mod tests {
     }
 
     fn friend(id: u64, tag: &str) -> Friend {
-        Friend { id, battletag: tag.into(), name: None, note: None, favorite: false, real_id: false }
+        Friend { id, battletag: tag.into(), name: None, note: None, since: None, favorite: false, real_id: false }
     }
 
     fn chat(peer: u64, from: u64, text: &str, t: u64, pos: u64) -> Chat {
@@ -688,5 +712,19 @@ mod tests {
         c.apply(Event::Offline { reason: "gone".into(), retrying: true });
         assert_eq!(c.status_of(11), Status::Offline);
         assert!(matches!(c.link, Link::Offline { retrying: true, .. }));
+    }
+
+    #[test]
+    fn a_friendship_is_told_in_its_largest_units() {
+        let day = 86_400u64;
+        let now = 1_900_000_000 * 1_000_000u64;
+        let span = |days: u64| friendship(now, 1_900_000_000 - days * day).map(|(s, _)| s);
+        assert_eq!(span(0).as_deref(), Some("Friends for less than a day"));
+        assert_eq!(span(1).as_deref(), Some("Friends for 1 day"));
+        assert_eq!(span(45).as_deref(), Some("Friends for 1 month"));
+        assert_eq!(span(365).as_deref(), Some("Friends for 1 year"));
+        assert_eq!(span(800).as_deref(), Some("Friends for 2 years and 2 months"));
+        assert_eq!(span(2 * 365 + 364).as_deref(), Some("Friends for 2 years and 11 months"), "a month count never reaches 12");
+        assert_eq!(friendship(now, 1_900_000_000 + 5), None, "a start in the future cannot be right");
     }
 }

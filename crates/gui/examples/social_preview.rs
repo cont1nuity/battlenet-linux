@@ -46,13 +46,13 @@ fn main() -> Result<(), slint::PlatformError> {
     c.save(&cfg.join("bnet-client/config.toml")).unwrap();
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
-    let f = |id, tag: &str| Friend { id, battletag: tag.into(), name: None, note: None, favorite: id % 2 == 0, real_id: false };
+    let f = |id, tag: &str| Friend { id, battletag: tag.into(), name: None, note: None, since: None, favorite: id % 2 == 0, real_id: false };
     let p = |account, status, activity: Option<&str>, avatar, ago_h: Option<u64>| Event::Presence { account, status, activity: activity.map(String::from), avatar, last_online: ago_h.map(|h| now - h * 3_600_000_000), game: activity.and_then(|a| if a.starts_with("World") { Some("WoW".to_string()) } else if a == "Hearthstone" { Some("WTCG".to_string()) } else if a.starts_with("Inferno") { Some("ANBS".to_string()) } else { None }) };
     let m = |peer, from, text: &str, t, p| Chat { peer, from, text: text.into(), time_us: t, position: p };
     let events = vec![
         p(1, Status::Online, None, Some(1), None),
         Event::Online { account: 1, battletag: Some("Preview#0001".into()) },
-        Event::Friends(vec![f(10, "Aria#1111"), f(11, "Brom#2222"), f(12, "Cato#3333"), f(13, "Dara#4444"), f(14, "Eliot#5555"), f(15, "Faye#6666")]),
+        Event::Friends(vec![Friend { note: Some("Met in a Mythic+ run, plays a healer".into()), since: Some(now / 1_000_000 - 800 * 86_400), ..f(10, "Aria#1111") }, Friend { since: Some(now / 1_000_000 - 9 * 86_400), ..f(11, "Brom#2222") }, f(12, "Cato#3333"), f(13, "Dara#4444"), f(14, "Eliot#5555"), f(15, "Faye#6666")]),
         p(10, Status::Online, Some("World of Warcraft - Stormwind City"), Some(38), None),
         p(11, Status::Online, Some("In App"), Some(225), None),
         p(12, Status::Online, Some("Inferno XV - Westmarch - Pools of Hatred"), Some(408), None),

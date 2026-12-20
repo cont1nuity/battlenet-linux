@@ -49,6 +49,8 @@ pub struct Friend {
     pub battletag: String,
     pub name: Option<String>,
     pub note: Option<String>,
+    /// When the friendship began, in seconds since 1970, when the service says so.
+    pub since: Option<u64>,
     /// In the Favorites group.
     pub favorite: bool,
     /// A Real ID friend (the full name is known), not only a BattleTag one.
@@ -398,7 +400,9 @@ fn parse_friend(m: &Msg) -> Result<Friend> {
             favorite |= a.opt_message(2)?.and_then(|v| v.opt_uint(6).ok().flatten()).is_some_and(|g| g & 1 == 1);
         }
     }
-    Ok(Friend { id: m.uint(1, None)?, battletag, name: m.opt_string(4)?, note: m.opt_string(7)?.filter(|n| !n.is_empty()), favorite, real_id: m.opt_uint(2)? == Some(2) })
+    // Nothing earlier than 2004 (Battle.net itself) can be a real start; zero means "not set".
+    let since = m.opt_uint(6)?.filter(|t| *t > 1_072_915_200);
+    Ok(Friend { id: m.uint(1, None)?, battletag, name: m.opt_string(4)?, note: m.opt_string(7)?.filter(|n| !n.is_empty()), since, favorite, real_id: m.opt_uint(2)? == Some(2) })
 }
 
 fn user_name(m: &Msg) -> Result<String> {
@@ -1168,6 +1172,22 @@ mod tests {
     use super::*;
     use crate::wire::RESPONSE_SERVICE;
     use tokio::io::{DuplexStream, duplex};
+
+    #[test]
+    fn a_friend_record_carries_its_note_and_the_day_it_began() {
+        let record = |since: u64| {
+            let mut w = Writer::default();
+            w.varint(1, 7);
+            w.varint(2, 1);
+            w.string(3, "Tag#1");
+            w.varint(6, since);
+            w.string(7, "met in a raid");
+            parse_friend(&Msg::parse(&w.0).unwrap()).unwrap()
+        };
+        let f = record(1_700_000_000);
+        assert_eq!((f.since, f.note.as_deref()), (Some(1_700_000_000), Some("met in a raid")));
+        assert_eq!(record(0).since, None, "zero is not a date");
+    }
 
     const ME: u64 = 424242;
     const FRIEND: u64 = 1001;

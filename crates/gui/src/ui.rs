@@ -494,6 +494,9 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
             has_game_icon: look.0.is_some(),
             game_initials: ss(look.1),
             game_tint: look.2,
+            note: ss(r.note),
+            since: ss(r.since),
+            since_date: ss(r.since_date),
             key: ss(r.key),
             expanded: r.expanded,
         }

@@ -52,6 +52,26 @@ export global Menu {
     }
 }
 
+/// The hover tip of a friend (see `TipLayer`): where its row is, and what it says.
+export global Tip {
+    in-out property <bool> open;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <string> name;
+    in-out property <string> note;
+    in-out property <string> since;
+    in-out property <string> since-date;
+    public function show(px: length, py: length, n: string, no: string, si: string, sd: string) {
+        Tip.x = px;
+        Tip.y = py;
+        Tip.name = n;
+        Tip.note = no;
+        Tip.since = si;
+        Tip.since-date = sd;
+        Tip.open = true;
+    }
+}
+
 export global P {
     out property <color> bg: #0e1117;
     out property <color> topbar: #090b10;

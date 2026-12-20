@@ -1,6 +1,6 @@
 import { CheckBox, SpinBox, ComboBox, LineEdit, TextEdit, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
 import { P, Fonts, Motion, Menu, Link, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
-import { FriendsPanel, Social, FriendRow, ChatMsg, MenuLayer } from "social.slint";
+import { FriendsPanel, Social, FriendRow, ChatMsg, MenuLayer, TipLayer } from "social.slint";
 import { ChatsWindow } from "chats.slint";
 export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion, Menu }
 
@@ -1028,6 +1028,9 @@ export component MainWindow inherits Window {
             }
         }
     }
+
+    // ===== the tip of a friend the mouse rests on =====
+    TipLayer { width: root.width; height: root.height; }
 
     // ===== menus: drawn over everything, they fade in and out =====
     MenuLayer {
