@@ -422,16 +422,21 @@ fn app_web(a: &Rc<RefCell<App>>, line: String) {
 fn copy_to_clipboard(text: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    for (bin, args) in [("wl-copy", &[][..]), ("xclip", &["-selection", "clipboard"][..]), ("xsel", &["--clipboard", "--input"][..])] {
-        let Ok(mut child) = Command::new(bin).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { continue };
-        if let Some(mut si) = child.stdin.take() {
-            let _ = si.write_all(text.as_bytes());
+    let text = text.to_string();
+    // Off the window's thread: a long text takes a moment to hand over.
+    std::thread::spawn(move || {
+        for (bin, args) in [("wl-copy", &[][..]), ("xclip", &["-selection", "clipboard"][..]), ("xsel", &["--clipboard", "--input"][..])] {
+            let Ok(mut child) = Command::new(bin).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { continue };
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(text.as_bytes());
+            }
+            // Each hands the text to a copy of itself in the background and exits; one without a display of its kind
+            // (wl-copy on X11) fails, and the next is tried.
+            if child.wait().is_ok_and(|s| s.success()) {
+                return;
+            }
         }
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        return;
-    }
+    });
 }
 
 fn now_us() -> u64 {
