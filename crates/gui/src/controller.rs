@@ -1,6 +1,6 @@
 use slint::ComponentHandle;
 use bnet_core::config::{AfterLaunch, Config, Game, Launcher, config_path};
-use bnet_core::install::{Install, find_installs};
+use bnet_core::install::{Install, find_installs_with};
 use bnet_core::throttle::RateLimiter;
 use bnet_core::update::{self, Event, Options};
 use bnet_core::social::{self, Social};
@@ -1488,8 +1488,14 @@ impl App {
 
     pub(crate) fn add_open(&mut self) {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let imports = bnet_core::import::discover(&home).into_iter().filter(|i| !self.fully_added(&i.root)).collect();
-        self.add = Some(AddForm { product: "wow".into(), region: "eu".into(), detected: find_installs(), faugus: bnet_core::install::faugus_battlenet_prefix(), imports, ..Default::default() });
+        let mut log = |l: String| login::note_import(&l);
+        log("the add dialog opened: looking for installs and for games in Faugus and Lutris".into());
+        let found = bnet_core::import::discover_with(&home, &mut log);
+        let imports: Vec<_> = found.into_iter().filter(|i| !self.fully_added(&i.root)).collect();
+        log(format!("import: {} offered (the rest are in the list already)", imports.len()));
+        let detected = find_installs_with(&mut log);
+        let faugus = bnet_core::install::faugus_battlenet_prefix_with(&home, &mut log);
+        self.add = Some(AddForm { product: "wow".into(), region: "eu".into(), detected, faugus, imports, ..Default::default() });
     }
 
     /// Every version in the install folder is in the list already.
@@ -1510,12 +1516,27 @@ impl App {
         let mut added = Vec::new();
         for f in found {
             let root = f.root.canonicalize().unwrap_or_else(|_| f.root.clone());
-            let Ok(install) = Install::open(&root) else { continue };
-            for product in &f.products {
-                if self.has_game(&root, product) {
+            let install = match Install::open(&root) {
+                Ok(i) => i,
+                Err(e) => {
+                    login::note_import(&format!("add: could not read the install in {}: {e:#}", root.display()));
                     continue;
                 }
-                let prefix = prefix.map(Path::to_path_buf).or_else(|| from.and_then(|i| i.prefix.clone())).or_else(|| bnet_core::install::prefix_of(&root)).unwrap_or_else(|| self.default_prefix(product));
+            };
+            for product in &f.products {
+                if self.has_game(&root, product) {
+                    login::note_import(&format!("add: {product} in {} is in the list already", root.display()));
+                    continue;
+                }
+                let (prefix, why) = if let Some(p) = prefix {
+                    (p.to_path_buf(), "chosen in the dialog")
+                } else if let Some(p) = from.and_then(|i| i.prefix.clone()) {
+                    (p, "the prefix it had in the other launcher")
+                } else if let Some(p) = bnet_core::install::prefix_of(&root) {
+                    (p, "the prefix the install sits in")
+                } else {
+                    (self.default_prefix(product), "this launcher's own prefix")
+                };
                 let _ = std::fs::create_dir_all(&prefix);
                 let family = bnet_core::catalog::family_id(product).to_string();
                 let first_of_kind = !self.cfg.games.values().any(|g| bnet_core::catalog::family_id(&g.product) == family);
@@ -1527,6 +1548,12 @@ impl App {
                     Game { product: product.clone(), root: root.clone(), region: region.clone(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None },
                 );
                 self.cfg.apply_settings();
+                login::note_import(&format!(
+                    "add: {product} as \"{name}\", install {}, region {region}, prefix {} ({why}){}",
+                    root.display(),
+                    prefix.display(),
+                    from.map_or(String::new(), |i| format!(", imported from {} (\"{}\"{})", i.source.name(), i.title, if first_of_kind { ", its settings are taken" } else { "" })),
+                ));
                 if let (true, Some(i)) = (first_of_kind, from) {
                     let mut s = self.cfg.settings_of(&family);
                     s.region = region;
@@ -1574,6 +1601,7 @@ impl App {
     /// "Add all versions" of the existing-install form: every version in the folder, or in the folders below it.
     pub(crate) fn add_all(&mut self, f: &AddForm) -> bool {
         let found = bnet_core::install::scan_folder(Path::new(f.root.trim()));
+        login::note_import(&format!("add all: {} holds {} installs ({})", f.root.trim(), found.len(), found.iter().map(|i| i.products.join(" ")).collect::<Vec<_>>().join("; ")));
         if found.is_empty() {
             self.error = Some(format!("no Blizzard game found in {}", f.root.trim()));
             return false;
@@ -1590,6 +1618,7 @@ impl App {
     pub(crate) fn import_one(&mut self, index: usize) -> bool {
         let Some(item) = self.add.as_ref().and_then(|f| f.imports.get(index)).cloned() else { return false };
         let found = bnet_core::install::scan_folder(&item.root);
+        login::note_import(&format!("import: \"{}\" from {}, {} holds {} installs", item.title, item.source.name(), item.root.display(), found.len()));
         let added = self.add_folder(&found, None, "eu", Some(&item));
         if added.is_empty() {
             self.error = Some(format!("{} is in the list already", item.title));
@@ -1624,8 +1653,10 @@ impl App {
         match Install::open(&root).and_then(|i| i.row(&f.product).map(|_| ())) {
             Ok(()) => {
                 // No prefix given (an install moved over from Windows, say): make one of our own.
-                let prefix = if f.prefix.trim().is_empty() { self.default_prefix(&f.product) } else { PathBuf::from(f.prefix.trim()) };
+                let own = f.prefix.trim().is_empty();
+                let prefix = if own { self.default_prefix(&f.product) } else { PathBuf::from(f.prefix.trim()) };
                 let _ = std::fs::create_dir_all(&prefix);
+                login::note_import(&format!("add: {} as \"{}\", install {}, region {}, prefix {} ({})", f.product, f.name, root.display(), f.region, prefix.display(), if own { "none given, this launcher's own" } else { "given in the dialog" }));
                 let game = Game {
                     launcher_login: f.product.starts_with("wow"),
                     product: f.product,
@@ -1648,6 +1679,7 @@ impl App {
                 true
             }
             Err(e) => {
+                login::note_import(&format!("add: {} in {} was refused: {e:#}", f.product, root.display()));
                 self.error = Some(format!("{e:#}"));
                 false
             }

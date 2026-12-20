@@ -95,17 +95,27 @@ fn env_of(line: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn faugus_entries(home: &Path) -> Vec<Entry> {
-    let Some(list) = faugus_games_files(home).iter().find_map(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return vec![] };
+fn faugus_entries(home: &Path, log: &mut dyn FnMut(String)) -> Vec<Entry> {
+    let files = faugus_games_files(home);
+    for f in &files {
+        log(format!("Faugus: game list {} {}", f.display(), if f.is_file() { "is there" } else { "is not there" }));
+    }
+    let Some((file, list)) = files.iter().find_map(|f| Some((f, std::fs::read_to_string(f).ok()?))).and_then(|(f, t)| Some((f, serde_json::from_str::<Value>(&t).ok()?))) else {
+        log("Faugus: no readable game list".into());
+        return vec![];
+    };
+    log(format!("Faugus: reading {}", file.display()));
     let text = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_string();
     let on = |e: &Value, k: &str| e.get(k).is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_str().is_some_and(|s| !s.trim().is_empty())));
-    list.as_array()
+    let entries: Vec<Entry> = list
+        .as_array()
         .map(|a| a.iter().collect::<Vec<_>>())
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| {
             let exe = text(e, "path");
             if exe.is_empty() {
+                log(format!("Faugus: \"{}\" has no program path, skipped", text(e, "title")));
                 return None;
             }
             let mut env = env_of(&text(e, "launch_arguments"));
@@ -116,7 +126,9 @@ fn faugus_entries(home: &Path) -> Vec<Entry> {
             let prefix = Some(text(e, "prefix")).filter(|p| !p.is_empty()).map(PathBuf::from);
             Some(Entry { title: text(e, "title"), exe: PathBuf::from(exe), prefix, runner, env, args: words(&text(e, "game_arguments")) })
         })
-        .collect()
+        .collect();
+    log(format!("Faugus: {} games in the list", entries.len()));
+    entries
 }
 
 /// Lutris keeps one YAML file per game; the folders are where its settings say, or the usual ones (also the Flatpak's).
@@ -125,15 +137,31 @@ fn lutris_dirs(home: &Path) -> Vec<PathBuf> {
     vec![home.join(".config/lutris/games"), home.join(".local/share/lutris/games"), flatpak.join("config/lutris/games"), flatpak.join("data/lutris/games")]
 }
 
-fn lutris_entries(home: &Path) -> Vec<Entry> {
-    let mut files: Vec<PathBuf> = lutris_dirs(home)
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flat_map(|rd| rd.flatten().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "yml" || x == "yaml"))
-        .collect();
+fn lutris_entries(home: &Path, log: &mut dyn FnMut(String)) -> Vec<Entry> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for d in lutris_dirs(home) {
+        match std::fs::read_dir(&d) {
+            Ok(rd) => {
+                let found: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "yml" || x == "yaml")).collect();
+                log(format!("Lutris: {} has {} game files", d.display(), found.len()));
+                files.extend(found);
+            }
+            Err(_) => log(format!("Lutris: {} is not there", d.display())),
+        }
+    }
     files.sort();
-    files.into_iter().filter_map(|f| lutris_entry(&std::fs::read_to_string(&f).ok()?, &f)).collect()
+    let entries: Vec<Entry> = files
+        .into_iter()
+        .filter_map(|f| {
+            let entry = std::fs::read_to_string(&f).ok().and_then(|t| lutris_entry(&t, &f));
+            if entry.is_none() {
+                log(format!("Lutris: {} skipped (unreadable, or no game with a program in it)", f.display()));
+            }
+            entry
+        })
+        .collect();
+    log(format!("Lutris: {} games read", entries.len()));
+    entries
 }
 
 fn lutris_entry(text: &str, file: &Path) -> Option<Entry> {
@@ -170,7 +198,7 @@ fn lutris_entry(text: &str, file: &Path) -> Option<Entry> {
 }
 
 /// What an entry stands for: its own install, or for the Battle.net client the installs inside its prefix.
-fn installs_of(source: Source, e: &Entry) -> Vec<Imported> {
+fn installs_of(source: Source, e: &Entry, log: &mut dyn FnMut(String)) -> Vec<Imported> {
     let client = e.exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("battle.net.exe"));
     let make = |root: PathBuf, title: String| Imported {
         source,
@@ -183,28 +211,51 @@ fn installs_of(source: Source, e: &Entry) -> Vec<Imported> {
         root,
     };
     if client {
-        return e.prefix.iter().flat_map(|p| scan_folder(p)).map(|f| {
-            let title = f.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            make(f.root, title)
-        })
-        .collect();
+        let Some(prefix) = &e.prefix else {
+            log(format!("{}: \"{}\" is the Battle.net client but has no prefix to look inside", source.name(), e.title));
+            return vec![];
+        };
+        log(format!("{}: \"{}\" is the Battle.net client, looking for games inside its prefix {}", source.name(), e.title, prefix.display()));
+        let found = scan_folder(prefix);
+        log(format!("{}: {} installs inside it", source.name(), found.len()));
+        return found
+            .into_iter()
+            .map(|f| {
+                let title = f.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                make(f.root, title)
+            })
+            .collect();
     }
     let root = e.exe.ancestors().skip(1).find(|a| a.join(".build.info").is_file());
+    match root {
+        Some(r) => log(format!("{}: \"{}\" runs {}, its install is {}", source.name(), e.title, e.exe.display(), r.display())),
+        None => log(format!("{}: \"{}\" runs {}, no install (.build.info) above it: not a Blizzard game, or moved", source.name(), e.title, e.exe.display())),
+    }
     root.map(|r| make(r.to_path_buf(), e.title.clone())).into_iter().collect()
 }
 
 /// Every Blizzard install the two launchers know about, Faugus first; an install is listed once.
 pub fn discover(home: &Path) -> Vec<Imported> {
+    discover_with(home, &mut |_| {})
+}
+
+/// Same, telling `log` every place it looked in and what it made of each game.
+pub fn discover_with(home: &Path, log: &mut dyn FnMut(String)) -> Vec<Imported> {
     let mut out: Vec<Imported> = Vec::new();
-    for (source, entries) in [(Source::Faugus, faugus_entries(home)), (Source::Lutris, lutris_entries(home))] {
+    let faugus = faugus_entries(home, log);
+    let lutris = lutris_entries(home, log);
+    for (source, entries) in [(Source::Faugus, faugus), (Source::Lutris, lutris)] {
         for e in &entries {
-            for found in installs_of(source, e) {
-                if !out.iter().any(|o| o.root == found.root) {
+            for found in installs_of(source, e, log) {
+                if out.iter().any(|o| o.root == found.root) {
+                    log(format!("{}: {} was listed already", source.name(), found.root.display()));
+                } else {
                     out.push(found);
                 }
             }
         }
     }
+    log(format!("import: {} installs in all", out.len()));
     out
 }
 

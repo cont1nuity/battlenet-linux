@@ -426,6 +426,11 @@ pub fn note_chat(line: &str) {
     append_log("chat.log", line);
 }
 
+/// One line in `import.log`: where games were looked for and what each step found, when the add dialog or an import ran.
+pub fn note_import(line: &str) {
+    append_log("import.log", &redact_tokens(line));
+}
+
 /// One line in `launcher.log`: how the launcher started and how a login went. It is written even when the login
 /// window never starts, so a report always has something to go on. Tokens are blanked.
 pub fn note_launcher(line: &str) {

@@ -85,9 +85,21 @@ pub fn faugus_battlenet_prefix() -> Option<PathBuf> {
 }
 
 fn faugus_battlenet_prefix_in(home: &Path) -> Option<PathBuf> {
+    faugus_battlenet_prefix_with(home, &mut |_| {})
+}
+
+/// Same, telling `log` where it looked and what decided.
+pub fn faugus_battlenet_prefix_with(home: &Path, log: &mut dyn FnMut(String)) -> Option<PathBuf> {
     let base = faugus_base(home);
+    log(format!("Faugus prefixes: looking in {}", base.display()));
     let is_prefix = |p: &Path| p.join("drive_c").is_dir();
-    let listed = faugus_games_files(home).iter().find_map(|g| std::fs::read_to_string(g).ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| {
+    let files = faugus_games_files(home);
+    let readable = files.iter().find(|g| std::fs::read_to_string(g).is_ok());
+    log(match readable {
+        Some(f) => format!("Faugus game list: {}", f.display()),
+        None => format!("Faugus game list: none of {} places has one", files.len()),
+    });
+    let listed = readable.and_then(|g| std::fs::read_to_string(g).ok()).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| {
         v.as_array()?.iter().find_map(|e| {
             let field = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_lowercase();
             let is_battlenet = field("path").ends_with("battle.net.exe") || field("title").replace(['.', ' ', '-'], "").contains("battlenet");
@@ -95,13 +107,21 @@ fn faugus_battlenet_prefix_in(home: &Path) -> Option<PathBuf> {
             (is_battlenet && is_prefix(&prefix)).then_some(prefix)
         })
     });
-    listed.or_else(|| {
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&base).ok()?.flatten().map(|e| e.path()).filter(|p| is_prefix(p)).collect();
-        dirs.sort();
-        let named = dirs.iter().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("battlenet"))).cloned();
-        let with_client = dirs.iter().find(|p| p.join("drive_c/Program Files (x86)/Battle.net").is_dir()).cloned();
-        with_client.or(named)
-    })
+    if let Some(p) = &listed {
+        log(format!("Faugus Battle.net prefix: {} (the prefix of its Battle.net entry)", p.display()));
+        return listed;
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&base).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_prefix(p)).collect();
+    dirs.sort();
+    log(format!("Faugus prefixes found: {}", dirs.len()));
+    let named = dirs.iter().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("battlenet"))).cloned();
+    let with_client = dirs.iter().find(|p| p.join("drive_c/Program Files (x86)/Battle.net").is_dir()).cloned();
+    let pick = with_client.clone().or(named);
+    match &pick {
+        Some(p) => log(format!("Faugus Battle.net prefix: {} ({})", p.display(), if with_client.is_some() { "the official client is inside" } else { "named battlenet" })),
+        None => log("Faugus Battle.net prefix: none".into()),
+    }
+    pick
 }
 
 /// The products of the install in `root` that are really there: listed in `.build.info` with a build, and for WoW with
@@ -154,7 +174,13 @@ pub fn prefix_of(root: &Path) -> Option<PathBuf> {
 
 /// Install roots (directories with a `.build.info`) in the usual Wine/Faugus/Games locations.
 pub fn find_installs() -> Vec<PathBuf> {
+    find_installs_with(&mut |_| {})
+}
+
+/// Same, telling `log` each folder it looked in and what it found.
+pub fn find_installs_with(log: &mut dyn FnMut(String)) -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        log("installs: no home folder to look from".into());
         return vec![];
     };
     let mut parents = vec![home.join("Games"), home.join("Games").join("battlenet")];
@@ -171,14 +197,20 @@ pub fn find_installs() -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     for parent in parents {
-        let Ok(rd) = std::fs::read_dir(&parent) else { continue };
+        let Ok(rd) = std::fs::read_dir(&parent) else {
+            log(format!("installs: {} is not there", parent.display()));
+            continue;
+        };
+        let before = out.len();
         for e in rd.flatten() {
             let p = e.path();
             if p.join(".build.info").is_file() && !out.contains(&p) {
                 out.push(p);
             }
         }
+        log(format!("installs: looked in {}, {} found", parent.display(), out.len() - before));
     }
+    log(format!("installs: {} in all", out.len()));
     out
 }
 
