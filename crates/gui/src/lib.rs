@@ -127,6 +127,10 @@ pub fn run_preview(events: Vec<bnet_core::social::Event>) -> Result<(), slint::P
         });
         slint::Timer::single_shot(std::time::Duration::from_secs(14), move || weak.upgrade().iter().for_each(|w| w.set_nav_page(0)));
     }
+    // `BNET_CLIENT_PREVIEW_RUNNING=1` shows the page of a game that is running (Play turns into Close Game).
+    if std::env::var_os("BNET_CLIENT_PREVIEW_RUNNING").is_some() {
+        app.borrow_mut().states.entry("wow".into()).or_default().running = true;
+    }
     win.show()?;
     X11_EMBED.store(embed, std::sync::atomic::Ordering::Relaxed);
     slint::run_event_loop_until_quit()?;

@@ -295,7 +295,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_version_warn(can_update);
         let not_installed = matches!(st.map(|s| &s.check), Some(Check::NotInstalled));
         let (label, enabled) = if running {
-            ("Playing", false)
+            (if stopping { "Closing..." } else { "Close Game" }, !stopping)
         } else if updating {
             (if not_installed { "Installing" } else { "Updating" }, false)
         } else if not_installed {
@@ -308,8 +308,6 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_primary_label(ss(label));
         w.set_primary_enabled(enabled);
         w.set_show_close_game(running);
-        w.set_close_game_label(ss(if stopping { "Closing..." } else { "Close Game" }));
-        w.set_close_game_enabled(!stopping);
         w.set_show_cancel(updating);
         w.set_repair_enabled(!running && !updating && !not_installed);
         w.set_check_enabled(!updating && !checking);
