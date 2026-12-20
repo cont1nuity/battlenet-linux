@@ -27,6 +27,34 @@ pub fn find(product: &str) -> Option<&'static Entry> {
     CATALOG.iter().find(|e| e.product == product)
 }
 
+/// A game a friend can be playing that this launcher cannot install. Known by name so the badge reads right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Other {
+    pub program: &'static str,
+    /// Stands in for a product id where a picture is cached.
+    pub product: &'static str,
+    pub name: &'static str,
+}
+
+pub const OTHER_GAMES: &[Other] = &[
+    Other { program: "ANBS", product: "anbs", name: "Diablo Immortal" },
+    Other { program: "RTRO", product: "rtro", name: "Blizzard Arcade Collection" },
+    Other { program: "D1", product: "d1", name: "Diablo" },
+    Other { program: "D2", product: "d2", name: "Diablo II" },
+    Other { program: "W2", product: "w2", name: "Warcraft II" },
+    Other { program: "W2R", product: "w2r", name: "Warcraft II Remastered" },
+    Other { program: "WoWC", product: "wow_classic", name: "World of Warcraft Classic" },
+    Other { program: "VIPR", product: "vipr", name: "Call of Duty: Black Ops 4" },
+    Other { program: "ODIN", product: "odin", name: "Call of Duty: Modern Warfare" },
+    Other { program: "LAZR", product: "lazr", name: "Call of Duty: Modern Warfare 2 Campaign Remastered" },
+    Other { program: "ZEUS", product: "zeus", name: "Call of Duty: Black Ops Cold War" },
+    Other { program: "FORE", product: "fore", name: "Call of Duty: Vanguard" },
+];
+
+pub fn other_game(program: &str) -> Option<&'static Other> {
+    OTHER_GAMES.iter().find(|o| o.program.eq_ignore_ascii_case(program))
+}
+
 /// Regions a game can be played in: code, name.
 pub const REGIONS: &[(&str, &str)] = &[("us", "Americas (US)"), ("eu", "Europe (EU)"), ("kr", "Korea (KR)"), ("tw", "Taiwan (TW)"), ("cn", "China (CN)")];
 
@@ -84,6 +112,8 @@ pub fn icon_url(product: &str) -> Option<&'static str> {
         "s1" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blte2114932bc6a3b4b/60db86c94ff91563ab257a00/starcraft-remastered.svg",
         "w3" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt750d7977de72501b/6722c7987e4dc1f0272fcd85/game_icon_w3r.svg",
         "w1r" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt48638c7680ef18e5/6722c0891dee47f43a0cdd08/game_icon_w1r.svg",
+        "anbs" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt989ffb415ea874fa/6081aad335bb4d0cbd9c064b/D_Immortal_Icon.svg",
+        "rtro" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt8afa8b478d33ba78/60300f9602ccfb4d0f6720b1/icon_game_BlizzardArcade.svg",
         _ => return None,
     })
 }
@@ -108,7 +138,7 @@ pub fn background_url(product: &str) -> Option<&'static str> {
 }
 
 /// The products that have a picture to download.
-pub const ICON_PRODUCTS: [&str; 14] = ["wow", "wowf", "wow_classic", "wow_classic_era", "hsb", "fenris", "d3", "osi", "hero", "pro", "s2", "s1", "w3", "w1r"];
+pub const ICON_PRODUCTS: [&str; 16] = ["wow", "wowf", "wow_classic", "wow_classic_era", "hsb", "fenris", "d3", "osi", "hero", "pro", "s2", "s1", "w3", "w1r", "anbs", "rtro"];
 
 /// A product id in plain words, for picking one in a list: "wow" is Retail, "wowf" is Forever.
 pub fn product_label(product: &str) -> String {
@@ -197,6 +227,14 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), CATALOG.len());
+    }
+
+    #[test]
+    fn games_only_friends_play_are_known_by_name() {
+        assert_eq!(other_game("anbs").map(|o| o.name), Some("Diablo Immortal"));
+        assert!(other_game("Fen").is_none(), "installable games are in the catalog");
+        assert!(OTHER_GAMES.iter().all(|o| CATALOG.iter().all(|e| !e.program.eq_ignore_ascii_case(o.program))), "a game is either installable or not");
+        assert!(ICON_PRODUCTS.iter().all(|p| icon_url(p).is_some()), "every listed picture has an address");
     }
 
     #[test]

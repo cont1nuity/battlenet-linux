@@ -399,14 +399,17 @@ fn game_look(app: &App, program: Option<&str>, activity: &str) -> (Option<slint:
     let idle = ["away", "busy", "in app"].iter().any(|s| activity.trim().eq_ignore_ascii_case(s));
     let Some(code) = program.filter(|_| !idle) else { return (None, String::new(), Color::default()) };
     let entry = bnet_core::catalog::CATALOG.iter().find(|e| e.program.eq_ignore_ascii_case(code));
+    // A game the launcher cannot install (Diablo Immortal, Call of Duty) is still named, with its picture where there is one.
+    let other = if entry.is_none() { bnet_core::catalog::other_game(code) } else { None };
     // Every WoW reports the same program; the activity tells which one it is, and the icon is that game's own.
-    let product = entry.map(|e| if bnet_core::catalog::family_id(e.product) == "wow" { bnet_core::catalog::wow_product_of(activity) } else { e.product });
+    let product = entry.map(|e| if bnet_core::catalog::family_id(e.product) == "wow" { bnet_core::catalog::wow_product_of(activity) } else { e.product }).or_else(|| other.map(|o| o.product));
     let installed = product.and_then(|p| app.cfg.games.iter().find(|(_, g)| g.product == p)).and_then(|(n, _)| app.icons.get(&format!("game:{n}")));
     let icon = installed.or_else(|| product.and_then(|p| app.icons.get(&format!("web:{p}"))));
-    let title = match product {
-        Some("wow" | "wowf") => bnet_core::catalog::game_title(product.unwrap_or("wow"), None),
-        Some(p) => bnet_core::catalog::display_name(p).to_string(),
-        None => code.to_string(),
+    let title = match (product, other) {
+        (_, Some(o)) => o.name.to_string(),
+        (Some("wow" | "wowf"), _) => bnet_core::catalog::game_title(product.unwrap_or("wow"), None),
+        (Some(p), _) => bnet_core::catalog::display_name(p).to_string(),
+        (None, _) => code.to_string(),
     };
     (icon.cloned(), initials(&title), tint(&title))
 }
