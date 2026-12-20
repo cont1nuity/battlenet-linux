@@ -350,6 +350,8 @@ impl App {
             }
             version_changed = true;
         }
+        // Games imported before this was done at import still lack their executable.
+        let filled = error.is_none() && bnet_core::import::fill_from_client(&mut cfg);
         let mut app = Self {
             selected: None,
             limiter: RateLimiter::new(cfg.settings.effective_limit(false)),
@@ -412,7 +414,7 @@ impl App {
             whats_new,
             app_icon: None,
         };
-        if version_changed {
+        if version_changed || filled {
             app.save();
         }
         let send = app.sender();
@@ -1571,6 +1573,7 @@ impl App {
         }
         if let Some(first) = added.first() {
             self.selected = Some(first.clone());
+            bnet_core::import::fill_from_client(&mut self.cfg);
             self.save();
             for n in added.clone() {
                 self.check(&n);
@@ -1681,6 +1684,7 @@ impl App {
                 };
                 self.cfg.games.insert(f.name.clone(), game);
                 self.cfg.apply_settings();
+                bnet_core::import::fill_from_client(&mut self.cfg);
                 self.selected = Some(f.name.clone());
                 self.save();
                 self.check(&f.name);

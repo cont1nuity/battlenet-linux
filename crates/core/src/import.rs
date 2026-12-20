@@ -382,6 +382,39 @@ pub fn discover_with(home: &Path, log: &mut dyn FnMut(String)) -> Vec<Imported> 
     out
 }
 
+/// The product configuration the official client in `prefix` last fetched for `product` (its executable and
+/// launch arguments), from the client's cache: the newest `version-<product>-<n>` list names it for each region.
+pub fn client_product_info(prefix: &Path, product: &str, region: &str) -> Option<crate::fresh::ProductInfo> {
+    let cache = ["drive_c", "pfx/drive_c"].iter().map(|d| prefix.join(d).join("ProgramData/Battle.net/Agent/data/cache")).find(|c| c.is_dir())?;
+    let lead = format!("version-{product}-");
+    let newest = std::fs::read_dir(&cache).ok()?.filter_map(|e| e.ok()?.file_name().to_str()?.strip_prefix(&lead)?.parse::<u64>().ok()).max()?;
+    let versions = bnet_ngdp::patch::parse_versions(&std::fs::read_to_string(cache.join(format!("{lead}{newest}"))).ok()?).ok()?;
+    let hash = versions.iter().find(|v| v.region == region).or(versions.first())?.product_config.clone()?;
+    if hash.len() != 32 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    crate::fresh::ProductInfo::parse(&std::fs::read(cache.join(&hash[..2]).join(&hash[2..4]).join(&hash)).ok()?).ok()
+}
+
+/// Gives each game but WoW that has no executable yet (one added from another launcher) the executable, arguments and
+/// login key a fresh install gets, from the official client's cache in its prefix. True when any game changed.
+pub fn fill_from_client(cfg: &mut crate::config::Config) -> bool {
+    let mut any = false;
+    // WoW's arguments are shared by all its versions and its executables are known; every other family is one product.
+    for g in cfg.games.values_mut().filter(|g| g.exe.is_none() && !g.product.starts_with("wow")) {
+        let Some(info) = g.prefix.as_deref().and_then(|p| client_product_info(p, &g.product, &g.region)) else { continue };
+        let Some(exe) = info.exe else { continue };
+        g.exe = Some(exe);
+        g.launch_key = g.launch_key.take().or_else(|| crate::catalog::find(&g.product).map(|e| e.program.to_string()));
+        g.args.splice(0..0, info.args.iter().cloned());
+        if let Some(s) = cfg.game_settings.get_mut(&g.product) {
+            s.args.splice(0..0, info.args.iter().cloned());
+        }
+        any = true;
+    }
+    any
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,5 +549,32 @@ mod tests {
         assert_eq!((g.source, g.title.as_str(), g.runner.as_deref()), (Source::Lutris, "World of Warcraft", Some("GE-Proton9-20")));
         assert_eq!(g.prefix, Some(home.join("Games/battlenet")));
         assert_eq!(g.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(), ["STAGING_SHARED_MEMORY=1", "__GL_SHADER_DISK_CACHE=1"], "numbers become text, $GAMEDIR values stay out");
+    }
+
+    #[test]
+    fn a_game_from_the_client_gets_the_executable_and_arguments_the_client_uses() {
+        use crate::config::{Config, Game, Launcher};
+        let d = tempfile::tempdir().unwrap();
+        let cache = d.path().join("drive_c/ProgramData/Battle.net/Agent/data/cache");
+        let (old, new) = ("0123456789abcdef0123456789abcdef", "f5e8a99db3a9a2066620c7623cf085c2");
+        std::fs::create_dir_all(cache.join("f5/e8")).unwrap();
+        let versions = |eu: &str| format!("Region!STRING:0|BuildConfig!HEX:16|CDNConfig!HEX:16|KeyRing!HEX:16|BuildId!DEC:4|VersionsName!String:0|ProductConfig!HEX:16\n## seqn = 1\nus|aa|bb||1|1.0|{old}\neu|aa|bb||1|1.0|{eu}\n");
+        std::fs::write(cache.join("version-fenris-9"), versions(old)).unwrap();
+        std::fs::write(cache.join("version-fenris-12"), versions(new)).unwrap();
+        let config = r#"{"platform":{"win":{"config":{"binaries":{"game":{"launch_arguments":["-sso","-launch"],"relative_path":"Diablo IV.exe"}}}}}}"#;
+        std::fs::write(cache.join("f5/e8").join(new), config).unwrap();
+        let game = |product: &str| Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: Some(d.path().into()), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec!["-mine".into()], env: Default::default(), install: None };
+        let mut cfg = Config::default();
+        cfg.games.insert("diablo-iv".into(), game("fenris"));
+        cfg.games.insert("wow".into(), game("wow"));
+        cfg.apply_settings();
+        assert!(fill_from_client(&mut cfg));
+        assert!(!fill_from_client(&mut cfg), "once");
+        let d4 = &cfg.games["diablo-iv"];
+        assert_eq!((d4.exe.as_deref(), d4.launch_key.as_deref()), (Some("Diablo IV.exe"), Some("Fen")));
+        assert_eq!(d4.args, ["-sso", "-launch", "-mine"], "the newest list, for the game's region");
+        cfg.apply_settings();
+        assert_eq!(cfg.games["diablo-iv"].args, ["-sso", "-launch", "-mine"], "kept in its settings");
+        assert_eq!(cfg.games["wow"].exe, None);
     }
 }
