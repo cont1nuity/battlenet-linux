@@ -228,10 +228,10 @@ export component TipLayer inherits Rectangle {
 component Row inherits Rectangle {
     in property <FriendRow> r;
     in property <bool> menu-enabled: true;
-    // the hover tip comes after two seconds on a friend, once per visit
+    // the hover tip comes after a second on a friend, once per visit
     property <bool> tipped;
     Timer {
-        interval: 2s;
+        interval: 1s;
         running: ta.has-hover && root.menu-enabled && root.r.kind == 1 && (root.r.note != "" || root.r.since != "") && !root.tipped && !Menu.open;
         triggered => {
             root.tipped = true;
