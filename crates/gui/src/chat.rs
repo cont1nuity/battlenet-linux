@@ -436,7 +436,7 @@ impl Chats {
                     Some(m) => format!("{}{}", if m.from == self.own_id { "You: " } else { "" }, m.text.lines().next().unwrap_or("")),
                     None => ago(now_us, when).map_or(String::new(), |d| format!("{d} ago")),
                 };
-                let row = Row { kind: RowKind::Friend, id, name, sub, status: p.status, unread: self.unread.get(&id).copied().unwrap_or(0), favorite: friend.is_some_and(|f| f.favorite), real_id: friend.is_some_and(|f| f.real_id), friend: friend.is_some(), avatar: p.avatar, game: p.game.clone(), note: String::new(), since: String::new(), since_date: String::new(), key: "", expanded: false };
+                let row = Row { kind: RowKind::Friend, id, name, sub, status: p.status, unread: self.unread.get(&id).copied().unwrap_or(0), favorite: friend.is_some_and(|f| f.favorite), real_id: friend.is_some_and(|f| f.real_id), friend: friend.is_some(), avatar: p.avatar, game: p.game.clone(), note: friend.and_then(|f| f.note.clone()).unwrap_or_default(), since: String::new(), since_date: String::new(), key: "", expanded: false };
                 Some((when, row))
             })
             .collect();

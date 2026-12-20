@@ -27,6 +27,7 @@ component ConversationRow inherits Rectangle {
         clicked => { root.picked(); }
         pointer-event(e) => {
             if r.can-manage && e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                Menu.note = r.note;
                 Menu.show(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 200px, "friend", r.id, r.name, r.favorite, r.real-id, -1);
             }
         }
@@ -50,6 +51,7 @@ export component ChatsWindow inherits Window {
     in property <string> chat-id;
     in property <bool> chat-favorite;
     in property <bool> chat-real-id;
+    in property <string> chat-note;
     in property <bool> chat-can-manage: true;
     in property <string> chat-name;
     in property <string> chat-sub;
@@ -121,7 +123,7 @@ export component ChatsWindow inherits Window {
                 if root.chat-open: ChatPane {
                     name: root.chat-name; sub: root.chat-sub; status: root.chat-status; avatar: root.chat-avatar; has-avatar: root.chat-has-avatar;
                     messages: root.chat-msgs; text: root.chat-text; can-send: root.can-send; show-back: false; show-popout: false;
-                    favorite: root.chat-favorite; real-id: root.chat-real-id; can-manage: root.chat-can-manage;
+                    favorite: root.chat-favorite; real-id: root.chat-real-id; note: root.chat-note; can-manage: root.chat-can-manage;
                     id: root.chat-id;
                     send(t) => { root.send(t); }
                     typing(on) => { root.typing(on); }

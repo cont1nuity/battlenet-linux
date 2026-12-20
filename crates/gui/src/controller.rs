@@ -975,6 +975,7 @@ impl App {
             "favorite" => self.chat_send(social::Command::SetFavorite { id, on: true }),
             "unfavorite" => self.chat_send(social::Command::SetFavorite { id, on: false }),
             "realid" => self.chat_send(social::Command::RealId { id }),
+            a if a.starts_with("note:") => self.chat_send(social::Command::SetNote { id, note: a["note:".len()..].trim().to_string() }),
             "remove" => {
                 if self.chat.open == Some(id) {
                     self.chat.open = None;

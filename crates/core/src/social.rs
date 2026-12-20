@@ -156,6 +156,8 @@ pub enum Command {
     SetAvatar { id: u32 },
     /// Puts a friend into the Favorites group or takes them out.
     SetFavorite { id: u64, on: bool },
+    /// Sets the note kept on a friend; an empty one removes it.
+    SetNote { id: u64, note: String },
     /// Asks a BattleTag friend to become a Real ID friend.
     RealId { id: u64 },
     AddFriend { battletag: String },
@@ -345,6 +347,7 @@ enum Pending {
     History { peer: u64 },
     GameToken { title: u64 },
     Favorite { id: u64, on: bool },
+    Note { id: u64, note: String },
     /// A presence subscription for these accounts; `split` when it is already the small retry.
     Presence { ids: Vec<u64>, split: bool },
 }
@@ -688,6 +691,12 @@ async fn command<W: AsyncWrite + Unpin>(c: &mut Conn<W>, cmd: Command) -> Result
             });
             c.call(SVC_FRIENDS, 14, &w.0, Pending::Favorite { id, on }).await
         }
+        Command::SetNote { id, note } => {
+            let mut w = Writer::default();
+            w.varint(1, id);
+            w.message(2, |o| o.string(2, &note));
+            c.call(SVC_FRIENDS, 14, &w.0, Pending::Note { id, note }).await
+        }
         Command::RealId { id } => {
             let mut w = Writer::default();
             w.message(1, |t| t.varint(10, id));
@@ -843,6 +852,15 @@ async fn response<W: AsyncWrite + Unpin>(c: &mut Conn<W>, p: Pending, status: u6
             }
             if let Some(f) = c.friends.iter_mut().find(|f| f.id == id) {
                 f.favorite = on;
+                emit(Event::FriendAdded(f.clone()));
+            }
+        }
+        Pending::Note { id, note } => {
+            if status != 0 {
+                return Err(status_error("saving the note", status));
+            }
+            if let Some(f) = c.friends.iter_mut().find(|f| f.id == id) {
+                f.note = Some(note).filter(|n| !n.is_empty());
                 emit(Event::FriendAdded(f.clone()));
             }
         }
@@ -1406,9 +1424,15 @@ mod tests {
                 (Some(SVC_FRIENDS), 14) => {
                     let m = Msg::parse(&body).unwrap();
                     assert_eq!(m.uint(1, None).unwrap(), FRIEND);
-                    let attrs = m.message(2).unwrap().messages(1).unwrap();
-                    let seen: Vec<_> = attrs.iter().map(|a| (a.opt_string(1).unwrap().unwrap(), a.message(2).unwrap().uint(6, None).unwrap())).collect();
-                    assert_eq!(seen, vec![("group_membership".to_string(), 1), ("GroupMembership".to_string(), 1)]);
+                    let options = m.message(2).unwrap();
+                    if options.has(2) {
+                        assert_eq!(options.bytes(2).unwrap(), b"met in a raid", "the note goes in field 2 of the options");
+                        assert!(!options.has(1), "and nothing else changes");
+                    } else {
+                        let attrs = options.messages(1).unwrap();
+                        let seen: Vec<_> = attrs.iter().map(|a| (a.opt_string(1).unwrap().unwrap(), a.message(2).unwrap().uint(6, None).unwrap())).collect();
+                        assert_eq!(seen, vec![("group_membership".to_string(), 1), ("GroupMembership".to_string(), 1)]);
+                    }
                     s.write_all(&ok(&[])).await.unwrap();
                 }
                 (Some(SVC_PRESENCE), 6) => {
@@ -1537,6 +1561,9 @@ mod tests {
         cmd.send(Command::SetFavorite { id: FRIEND, on: true }).unwrap();
         let events = collect_until(&mut rx, |e| matches!(e, Event::FriendAdded(_))).await;
         assert!(matches!(events.last(), Some(Event::FriendAdded(f)) if f.id == FRIEND && f.favorite), "{events:?}");
+        cmd.send(Command::SetNote { id: FRIEND, note: "met in a raid".into() }).unwrap();
+        let events = collect_until(&mut rx, |e| matches!(e, Event::FriendAdded(_))).await;
+        assert!(matches!(events.last(), Some(Event::FriendAdded(f)) if f.id == FRIEND && f.note.as_deref() == Some("met in a raid") && f.favorite), "{events:?}");
         cmd.send(Command::RealId { id: FRIEND }).unwrap();
         // The fake server asserts the request; a failed assertion drops the connection.
         assert!(tokio::time::timeout(Duration::from_millis(300), async { while let Some(e) = rx.recv().await { assert!(!matches!(e, Event::Offline { .. } | Event::Failed(_)), "{e:?}") } }).await.is_err());

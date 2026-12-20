@@ -67,6 +67,7 @@ export global Social {
     in property <string> chat-id;
     in property <bool> chat-favorite;
     in property <bool> chat-real-id;
+    in property <string> chat-note;
     in property <string> chat-name;
     in property <string> chat-sub;
     in property <int> chat-status;
@@ -143,8 +144,23 @@ export component MenuLayer inherits Rectangle {
                 padding: 6px; spacing: 2px;
                 // the options of a friend
                 if Menu.kind == "friend": MenuItem { text: Menu.flag-a ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.pick(Menu.flag-a ? "unfavorite" : "favorite"); } }
+                if Menu.kind == "friend": MenuItem { text: Menu.note == "" ? "Add a Note" : "Edit Note"; clicked => { Menu.show(Menu.x, Menu.y, 300px, "note", Menu.arg, Menu.label, Menu.flag-a, Menu.flag-b, -1); } }
                 if Menu.kind == "friend" && !Menu.flag-b: MenuItem { text: "Convert to Real ID"; clicked => { Menu.pick("realid"); } }
                 if Menu.kind == "friend": MenuItem { text: "Remove Friend"; text-color: P.bad; clicked => { Menu.show(Menu.x, Menu.y, 290px, "confirm", Menu.arg, Menu.label, Menu.flag-a, Menu.flag-b, -1); } }
+                if Menu.kind == "note": VerticalLayout {
+                    padding: 6px; spacing: 10px;
+                    Text { text: "Note for " + Menu.label + " (only you see it)"; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+                    note-edit := LineEdit {
+                        text <=> Menu.note; placeholder-text: "Write a note"; height: 34px;
+                        accepted(t) => { Menu.pick("note:" + t); }
+                        init => { self.focus(); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px; alignment: end;
+                        Btn { text: "Cancel"; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.open = false; } }
+                        Btn { text: "Save"; primary: true; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.pick("note:" + note-edit.text); } }
+                    }
+                }
                 if Menu.kind == "confirm": VerticalLayout {
                     padding: 6px; spacing: 10px;
                     Text { text: "Remove " + Menu.label + " from your friends?"; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
@@ -265,6 +281,7 @@ component Row inherits Rectangle {
         pointer-event(e) => {
             if e.kind == PointerEventKind.down { FocusCtl.tick += 1; Tip.open = false; }
             if root.menu-enabled && r.kind == 1 && r.can-manage && e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                Menu.note = r.note;
                 Menu.show(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 200px, "friend", r.id, r.name, r.favorite, r.real-id, -1);
             }
         }
@@ -286,6 +303,7 @@ export component ChatPane inherits VerticalLayout {
     in property <bool> show-popout: true;
     in property <bool> favorite;
     in property <bool> real-id;
+    in property <string> note;
     in property <bool> can-manage: true;
     // the account id of the friend, for the options menu
     in property <string> id;
@@ -322,7 +340,7 @@ export component ChatPane inherits VerticalLayout {
             if root.show-popout: Btn { text: "⧉"; flat: true; width: 36px * Fonts.scale; height: 36px; font-size: 22px * Fonts.scale; y: (parent.height - self.height) / 2; clicked => { root.popout(); } }
             if root.can-manage: Btn {
                 text: "⋯"; flat: true; width: 32px; height: 32px; font-size: 18px * Fonts.scale; y: (parent.height - self.height) / 2;
-                clicked => { Menu.show(self.absolute-position.x - 168px, self.absolute-position.y + self.height + 4px, 200px, "friend", root.id, root.name, root.favorite, root.real-id, -1); }
+                clicked => { Menu.note = root.note; Menu.show(self.absolute-position.x - 168px, self.absolute-position.y + self.height + 4px, 200px, "friend", root.id, root.name, root.favorite, root.real-id, -1); }
             }
         }
     }
@@ -383,7 +401,7 @@ export component ChatPane inherits VerticalLayout {
 
 component ChatView inherits ChatPane {
     name: Social.chat-name; sub: Social.chat-sub; status: Social.chat-status; avatar: Social.chat-avatar; has-avatar: Social.chat-has-avatar;
-    messages: Social.chat-msgs; text: Social.chat-text; can-send: Social.can-send; favorite: Social.chat-favorite; real-id: Social.chat-real-id;
+    messages: Social.chat-msgs; text: Social.chat-text; can-send: Social.can-send; favorite: Social.chat-favorite; real-id: Social.chat-real-id; note: Social.chat-note;
     id: Social.chat-id;
     back => { Social.back(); }
     send(t) => { Social.send(t); }

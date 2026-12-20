@@ -523,6 +523,7 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
             soc.set_chat_id(ss(peer.to_string()));
             soc.set_chat_favorite(c.friend(peer).is_some_and(|f| f.favorite));
             soc.set_chat_real_id(c.friend(peer).is_some_and(|f| f.real_id));
+            soc.set_chat_note(ss(c.friend(peer).and_then(|f| f.note.clone()).unwrap_or_default()));
             soc.set_chat_name(ss(c.name(peer)));
             let (sub, st) = chat_sub(c, peer);
             soc.set_chat_sub(ss(sub));
@@ -581,6 +582,7 @@ fn sync_popout(app: &App, pw: &ChatsWindow, m: &Models) {
             pw.set_chat_id(ss(peer.to_string()));
             pw.set_chat_favorite(c.friend(peer).is_some_and(|f| f.favorite));
             pw.set_chat_real_id(c.friend(peer).is_some_and(|f| f.real_id));
+            pw.set_chat_note(ss(c.friend(peer).and_then(|f| f.note.clone()).unwrap_or_default()));
             pw.set_chat_can_manage(c.friend(peer).is_some());
             pw.set_chat_name(ss(c.name(peer)));
             let (sub, st) = chat_sub(c, peer);
@@ -663,7 +665,7 @@ fn show_popout(app: &Rc<RefCell<App>>, main: &slint::Weak<MainWindow>, m: &Rc<Mo
         {
             let weak = pw.as_weak();
             pw.global::<Menu>().on_picked(move |kind, arg, action| {
-                if let (true, Some(win)) = (kind == "friend" || kind == "confirm", weak.upgrade()) {
+                if let (true, Some(win)) = (matches!(kind.as_str(), "friend" | "confirm" | "note"), weak.upgrade()) {
                     win.invoke_friend_action(arg, action);
                 }
             });
@@ -1566,7 +1568,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             // What was chosen in a friend's menu (drawn by the window itself) goes the same way as before.
             let weak = w.as_weak();
             w.global::<Menu>().on_picked(move |kind, arg, action| {
-                if let (true, Some(win)) = (kind == "friend" || kind == "confirm", weak.upgrade()) {
+                if let (true, Some(win)) = (matches!(kind.as_str(), "friend" | "confirm" | "note"), weak.upgrade()) {
                     win.global::<Social>().invoke_friend_action(arg, action);
                 }
             });
