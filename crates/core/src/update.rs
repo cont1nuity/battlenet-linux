@@ -232,7 +232,7 @@ async fn plan(inst: &Install, cdn: &CdnClient, (bc, cc): (&BuildConfig, &CdnConf
     let mut missing: HashMap<Key, u64> = HashMap::new();
     let mut selected = 0usize;
     for e in &dl.entries {
-        if wanted.accepts(|t| dl.entry_has_tag(e, t), &tags) {
+        if wanted.accepts(|t| dl.entry_has_tag(e, t)) {
             selected += 1;
             if !storage.contains(&e.ekey) {
                 missing.insert(e.ekey, e.size);
@@ -471,7 +471,7 @@ async fn sync_install_files(inst: &Install, game: &Game, cdn: &CdnClient, bc: &B
     let wanted = Wanted::new(&tags, &requested_tags(row));
     let mut todo = Vec::new();
     for e in &man.entries {
-        if !wanted.accepts(|t| man.entry_has_tag(e, t), &tags) {
+        if !wanted.accepts(|t| man.entry_has_tag(e, t)) {
             continue;
         }
         let path = resolve_case(&game_dir, &e.name);
@@ -517,7 +517,7 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
     // One blob per file.
     let mut files: HashMap<Key, Vec<(PathBuf, Key)>> = HashMap::new();
     let mut missing: HashMap<Key, u64> = HashMap::new();
-    for e in man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t), &mtags)) {
+    for e in man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t))) {
         let (_, ekeys) = enc.ekeys_for_ckey(&e.ckey).with_context(|| format!("{} not in encoding", e.name))?;
         let ekey = *ekeys.first().context("empty ekey list")?;
         files.entry(ekey).or_default().push((resolve_case(root, &e.name), e.ckey));

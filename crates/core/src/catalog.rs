@@ -14,13 +14,40 @@ pub const CATALOG: &[Entry] = &[
     Entry { product: "fenris", name: "Diablo IV", program: "Fen" },
     Entry { product: "d3", name: "Diablo III", program: "D3" },
     Entry { product: "osi", name: "Diablo II: Resurrected", program: "OSI" },
+    Entry { product: "anbs", name: "Diablo Immortal", program: "ANBS" },
+    Entry { product: "drtl", name: "Diablo", program: "D1" },
+    Entry { product: "drtl2", name: "Diablo: Hellfire", program: "D1" },
     Entry { product: "w3", name: "Warcraft III: Reforged", program: "W3" },
+    Entry { product: "w3-legacy-tft", name: "Warcraft III (Legacy)", program: "W3" },
     Entry { product: "w1r", name: "Warcraft: Orcs & Humans Remastered", program: "W1" },
+    Entry { product: "war1", name: "Warcraft: Orcs & Humans", program: "W1" },
+    Entry { product: "w2r", name: "Warcraft II Remastered", program: "W2R" },
+    Entry { product: "w2bn", name: "Warcraft II: Battle.net Edition", program: "W2" },
+    Entry { product: "gryphon", name: "Warcraft Rumble", program: "GRY" },
     Entry { product: "s2", name: "StarCraft II", program: "S2" },
     Entry { product: "s1", name: "StarCraft: Remastered", program: "S1" },
     Entry { product: "pro", name: "Overwatch", program: "Pro" },
     Entry { product: "hero", name: "Heroes of the Storm", program: "Hero" },
     Entry { product: "hsb", name: "Hearthstone", program: "WTCG" },
+    Entry { product: "rtro", name: "Blizzard Arcade Collection", program: "RTRO" },
+    // Other publishers' games the Battle.net app sells.
+    Entry { product: "auks", name: "Call of Duty", program: "AUKS" },
+    Entry { product: "btlr", name: "Call of Duty: Black Ops 6", program: "AUKS" },
+    Entry { product: "pinta", name: "Call of Duty: Modern Warfare III", program: "AUKS" },
+    Entry { product: "nina", name: "Call of Duty: Modern Warfare II", program: "AUKS" },
+    Entry { product: "fore", name: "Call of Duty: Vanguard", program: "FORE" },
+    Entry { product: "zeus", name: "Call of Duty: Black Ops Cold War", program: "ZEUS" },
+    Entry { product: "odin", name: "Call of Duty: Modern Warfare", program: "ODIN" },
+    Entry { product: "lazr", name: "Call of Duty: Modern Warfare 2 Campaign Remastered", program: "LAZR" },
+    Entry { product: "viper", name: "Call of Duty: Black Ops 4", program: "VIPR" },
+    Entry { product: "wlby", name: "Crash Bandicoot 4: It's About Time", program: "WLBY" },
+    Entry { product: "lbra", name: "Tony Hawk's Pro Skater 3 + 4", program: "LBRA" },
+    Entry { product: "aqua", name: "Avowed", program: "AQUA" },
+    Entry { product: "aris", name: "DOOM: The Dark Ages", program: "ARIS" },
+    Entry { product: "ark", name: "The Outer Worlds 2", program: "ARK" },
+    Entry { product: "scor", name: "Sea of Thieves", program: "SCOR" },
+    Entry { product: "malb", name: "Cyberpunk 2077", program: "MALB" },
+    Entry { product: "lyra", name: "The Witcher 3: Wild Hunt", program: "LYRA" },
 ];
 
 pub fn find(product: &str) -> Option<&'static Entry> {
@@ -37,18 +64,8 @@ pub struct Other {
 }
 
 pub const OTHER_GAMES: &[Other] = &[
-    Other { program: "ANBS", product: "anbs", name: "Diablo Immortal" },
-    Other { program: "RTRO", product: "rtro", name: "Blizzard Arcade Collection" },
-    Other { program: "D1", product: "d1", name: "Diablo" },
     Other { program: "D2", product: "d2", name: "Diablo II" },
-    Other { program: "W2", product: "w2", name: "Warcraft II" },
-    Other { program: "W2R", product: "w2r", name: "Warcraft II Remastered" },
     Other { program: "WoWC", product: "wow_classic", name: "World of Warcraft Classic" },
-    Other { program: "VIPR", product: "vipr", name: "Call of Duty: Black Ops 4" },
-    Other { program: "ODIN", product: "odin", name: "Call of Duty: Modern Warfare" },
-    Other { program: "LAZR", product: "lazr", name: "Call of Duty: Modern Warfare 2 Campaign Remastered" },
-    Other { program: "ZEUS", product: "zeus", name: "Call of Duty: Black Ops Cold War" },
-    Other { program: "FORE", product: "fore", name: "Call of Duty: Vanguard" },
 ];
 
 pub fn other_game(program: &str) -> Option<&'static Other> {
@@ -215,7 +232,8 @@ mod tests {
         assert_eq!(slug("Diablo II: Resurrected"), "diablo-ii-resurrected");
         assert_eq!(display_name("fenris"), "Diablo IV");
         assert!(["wowt", "wow_classic", "wow_classic_era", "wowf", "wow_beta"].iter().all(|p| background_url(p) == background_url("wow") && background_url(p).is_some()), "every WoW shares the art");
-        assert!(CATALOG.iter().filter(|e| e.product != "osi").all(|e| background_url(e.product).is_some_and(|u| u.starts_with("https://"))));
+        // A game without key art keeps the gradient on its page.
+        assert!(CATALOG.iter().filter_map(|e| background_url(e.product)).all(|u| u.starts_with("https://")));
         assert_eq!(display_name("nope"), "nope");
         assert_eq!((product_label("wow").as_str(), product_label("wowf").as_str(), product_label("fenris").as_str(), product_label("nope").as_str()), ("Retail", "Forever", "Diablo IV", "nope"));
         assert_eq!(game_title("wow", Some("12.1.7.71586")), "WoW: Midnight");
@@ -236,7 +254,7 @@ mod tests {
 
     #[test]
     fn games_only_friends_play_are_known_by_name() {
-        assert_eq!(other_game("anbs").map(|o| o.name), Some("Diablo Immortal"));
+        assert_eq!(other_game("d2").map(|o| o.name), Some("Diablo II"));
         assert!(other_game("Fen").is_none(), "installable games are in the catalog");
         assert!(OTHER_GAMES.iter().all(|o| CATALOG.iter().all(|e| !e.program.eq_ignore_ascii_case(o.program))), "a game is either installable or not");
         assert!(ICON_PRODUCTS.iter().all(|p| icon_url(p).is_some()), "every listed picture has an address");
