@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.9
+
+- Read and save friend notes as the friend_note attribute, keep list data over bare change notifications, and log what the friend records hold
+- Open the friend tooltip after 1 second instead of 2
+
 ## 0.1.8
 
 - Move the game name below the art on the game page
