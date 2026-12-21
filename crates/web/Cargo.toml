@@ -18,3 +18,5 @@ glib = "0.22"
 gio = "0.22"
 soup = { package = "soup3", version = "0.9" }
 url = "2"
+libloading = "0.8"
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }

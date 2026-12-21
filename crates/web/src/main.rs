@@ -12,6 +12,7 @@
 mod input;
 mod link;
 mod platform;
+mod readback;
 
 use bnet_client_webproto::{self as proto, DMABUF_ENV, DmabufSupport, SOCKET_ENV, ToHelper};
 use gio::prelude::SocketExtManual;
@@ -48,22 +49,41 @@ fn sign_in_url(uri: &str) -> bool {
 const SSO_HEADERS: [(&str, &str); 2] = [("x-bnet-sso", "true"), ("x-bnet-sso-redirect", "true")];
 
 /// WebKit drops session cookies on exit, and the sign-in lives in them: give them an expiry so the next start is still signed in.
-fn keep_session(view: &WebView) {
-    let Some(uri) = view.uri().map(|u| u.to_string()) else { return };
-    let Some(host) = url::Url::parse(&uri).ok().and_then(|u| u.host_str().map(str::to_string)) else { return };
-    if !(host == "battle.net" || host.ends_with(".battle.net")) {
-        return;
-    }
-    let Some(cm) = view.network_session().and_then(|s| s.cookie_manager()) else { return };
-    let cm2 = cm.clone();
-    cm.cookies(&uri, None::<&gio::Cancellable>, move |res| {
-        for mut c in res.unwrap_or_default() {
-            if c.expires().is_none() {
-                c.set_max_age(30 * 24 * 3600);
-                cm2.add_cookie(&mut c, None::<&gio::Cancellable>, |_| {});
-            }
+/// Done whenever the cookies change, for all of them: the ones that matter are on paths a page's own address does not reach.
+fn keep_session(cm: &wpe_webkit::CookieManager) {
+    let pending = Rc::new(Cell::new(false));
+    cm.connect_changed(move |cm| {
+        // A burst of Set-Cookie headers is one change to handle, a moment later.
+        if pending.replace(true) {
+            return;
         }
+        let (cm, pending) = (cm.clone(), pending.clone());
+        glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+            pending.set(false);
+            let cm2 = cm.clone();
+            cm.all_cookies(None::<&gio::Cancellable>, move |res| {
+                for mut c in res.unwrap_or_default() {
+                    if c.expires().is_some() {
+                        continue;
+                    }
+                    c.set_max_age(30 * 24 * 3600);
+                    cm2.add_cookie(&mut c, None::<&gio::Cancellable>, |_| {});
+                }
+            });
+        });
     });
+}
+
+/// The buffer formats offered when nothing says what a compositor takes: the two 32-bit ones, as plain rows.
+fn memory_formats() -> Vec<(u32, u64)> {
+    [*b"XR24", *b"AR24"].into_iter().map(|f| (u32::from_le_bytes(f), 0)).collect()
+}
+
+/// The first graphics card render node this user may open.
+fn render_node() -> Option<String> {
+    let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri").ok()?.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD"))).collect();
+    nodes.sort();
+    nodes.into_iter().find(|p| std::fs::File::open(p).is_ok()).map(|p| p.display().to_string())
 }
 
 fn main() {
@@ -77,14 +97,25 @@ fn main() {
     };
     // SAFETY: the launcher passes this descriptor to us alone and nothing else here has opened it.
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
-    let Some(support) = std::env::var(DMABUF_ENV).ok().and_then(|v| DmabufSupport::from_env(&v)) else {
-        eprintln!("no graphics card to draw on");
-        std::process::exit(2);
+    // Either a graphics card and the formats the compositor takes, or "shm": no card, pages go over as plain memory.
+    let mode = std::env::var(DMABUF_ENV).unwrap_or_default();
+    // Memory mode: pages are drawn on a graphics card of this machine, in plain rows, and read back; with no card
+    // they are drawn in memory.
+    let memory_node = (mode == proto::SHM_MODE).then(render_node).flatten();
+    link::set_memory(mode == proto::SHM_MODE, memory_node.as_deref());
+    let support = if mode == proto::SHM_MODE {
+        memory_node.map(|node| DmabufSupport { node, formats: memory_formats() })
+    } else {
+        let Some(support) = DmabufSupport::from_env(&mode) else {
+            eprintln!("no graphics card to draw on");
+            std::process::exit(2);
+        };
+        Some(support)
     };
     let Ok(reader) = sock.try_clone() else { std::process::exit(2) };
     link::init(sock);
 
-    let display = platform::EmbedDisplay::new(&support);
+    let display = platform::EmbedDisplay::new(support.as_ref());
     display.set_primary();
     // Without this WPE tells pages there is no mouse, and they behave as on a touch device (no hover, menus that do not open).
     display.set_available_input_devices(wpe_platform::AvailableInputDevices::MOUSE | wpe_platform::AvailableInputDevices::KEYBOARD);
@@ -101,10 +132,15 @@ fn main() {
 
     let session = match std::env::var_os("BNET_CLIENT_LOGIN_DATA").map(std::path::PathBuf::from) {
         Some(dir) => {
+            // Its own folder: the login window keeps its cookies in the folder above, and two programs saving one cookie
+            // file undo each other's changes, which signed the launcher out.
+            let dir = dir.join("web");
+            let _ = std::fs::create_dir_all(&dir);
             let dir = dir.to_string_lossy().into_owned();
             let s = NetworkSession::new(Some(&dir), Some(&dir));
             if let Some(cookies) = s.cookie_manager() {
                 cookies.set_persistent_storage(&format!("{dir}/cookies"), CookiePersistentStorage::Text);
+                keep_session(&cookies);
             }
             s
         }
@@ -145,9 +181,6 @@ fn main() {
     web.connect_load_changed(|v, ev| {
         link::event("loading", if matches!(ev, LoadEvent::Finished) { "0" } else { "1" });
         link::event("nav", &format!("{} {}", u8::from(v.can_go_back()), u8::from(v.can_go_forward())));
-        if matches!(ev, LoadEvent::Finished) {
-            keep_session(v);
-        }
     });
     {
         // Tickets work once: a used one is asked for again, and the launcher sends the next with `ticket`.

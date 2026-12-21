@@ -1,7 +1,7 @@
 //! The graphics side of WPE WebKit: a display, a toplevel and a view of our own.
 //!
-//! WPE draws pages on the graphics card into dmabuf buffers and hands each one to the view it belongs to. Ours
-//! passes them on to the launcher (see `link`), which puts them on screen. Nothing here talks to a window system.
+//! WPE draws pages on the graphics card into dmabuf buffers (or, with no card to offer, into memory) and hands each
+//! one to the view it belongs to. Ours passes them on to the launcher (see `link`), which puts them on screen. Nothing here talks to a window system.
 use bnet_client_webproto::DmabufSupport;
 use glib::prelude::*;
 use glib::subclass::prelude::*;
@@ -114,7 +114,8 @@ mod imp {
         }
 
         fn device_node(&self) -> &std::ffi::CStr {
-            self.node.get().expect("set at creation").as_c_str()
+            // No card in memory mode.
+            self.node.get().map_or(c"", |n| n.as_c_str())
         }
     }
 }
@@ -136,12 +137,15 @@ glib::wrapper! {
 }
 
 impl EmbedDisplay {
-    /// A display that draws on `support.node` in the formats the compositor takes.
-    pub fn new(support: &DmabufSupport) -> Self {
+    /// A display that draws on `support.node` in the formats the compositor takes; without `support` it offers no
+    /// graphics card, and pages are drawn in memory.
+    pub fn new(support: Option<&DmabufSupport>) -> Self {
         let display: Self = glib::Object::new();
         let imp = display.imp();
-        let _ = imp.node.set(CString::new(support.node.as_str()).expect("a path has no NUL"));
-        let _ = imp.formats.set(support.formats.clone());
+        if let Some(support) = support {
+            let _ = imp.node.set(CString::new(support.node.as_str()).expect("a path has no NUL"));
+            let _ = imp.formats.set(support.formats.clone());
+        }
         display
     }
 
