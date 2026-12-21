@@ -102,6 +102,7 @@ pub(crate) struct WebProc {
 impl WebProc {
     /// Starts the helper on `url`. `ticket` is the account login that Battle.net's sign-in may be given; `presenter`
     /// shows the pictures the helper sends, drawn on the card `support` names (or in memory without it).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(helper: &Path, url: &str, ticket: Option<&str>, profile: &Path, presenter: Screen, support: Option<&DmabufSupport>, log: Stdio, on_event: impl Fn(WebEvent) + Send + 'static) -> std::io::Result<WebProc> {
         let (mine, theirs) = proto::pair()?;
         let mut cmd = Command::new(helper);

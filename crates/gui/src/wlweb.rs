@@ -92,13 +92,15 @@ pub(crate) struct Presenter {
     stop: OwnedFd,
 }
 
+/// The formats (with modifiers) of one tranche, and the device it is meant for.
+type Tranche = (Option<u64>, Vec<(u32, u64)>);
+
 #[derive(Default)]
 struct Feedback {
     table: Vec<(u32, u64)>,
     main: Option<u64>,
     target: Option<u64>,
-    /// Formats of each tranche, with the device it is meant for.
-    tranches: Vec<(Option<u64>, Vec<(u32, u64)>)>,
+    tranches: Vec<Tranche>,
     done: bool,
 }
 
@@ -329,11 +331,9 @@ impl Presenter {
                 s.flush();
             }
         }
-        if let Some(b) = core.bufs.remove(&id) {
-            if let Some(wl) = b.wl {
-                core.by_proxy.remove(&wl.id());
-                wl.destroy();
-            }
+        if let Some(wl) = core.bufs.remove(&id).and_then(|b| b.wl) {
+            core.by_proxy.remove(&wl.id());
+            wl.destroy();
         }
         s.flush();
     }
@@ -379,7 +379,6 @@ fn serve(conn: &Connection, queue: &mut wayland_client::EventQueue<State>, state
         if fds[0].revents().is_empty() {
             continue;
         }
-        drop(fds);
         guard.read()?;
     }
 }
@@ -442,13 +441,13 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for State {
                 let mut raw = vec![0u8; size as usize];
                 if file.read_exact_at(&mut raw, 0).is_ok() {
                     // 16 bytes each: format, padding, modifier.
-                    fb.table = raw.chunks_exact(16).map(|c| (u32::from_le_bytes(c[0..4].try_into().expect("4 bytes")), u64::from_le_bytes(c[8..16].try_into().expect("8 bytes")))).collect();
+                    fb.table = raw.as_chunks::<16>().0.iter().map(|c| (u32::from_le_bytes(c[0..4].try_into().expect("4 bytes")), u64::from_le_bytes(c[8..16].try_into().expect("8 bytes")))).collect();
                 }
             }
             E::MainDevice { device } => fb.main = dev(device),
             E::TrancheTargetDevice { device } => fb.target = dev(device),
             E::TrancheFormats { indices } => {
-                let list = indices.chunks_exact(2).filter_map(|c| fb.table.get(u16::from_ne_bytes([c[0], c[1]]) as usize).copied()).collect();
+                let list = indices.as_chunks::<2>().0.iter().filter_map(|c| fb.table.get(u16::from_ne_bytes([c[0], c[1]]) as usize).copied()).collect();
                 fb.tranches.push((fb.target, list));
             }
             E::TrancheDone => fb.target = None,

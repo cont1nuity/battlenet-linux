@@ -50,7 +50,7 @@ impl Mapped {
         let dst = out.make_mut_slice();
         for (y, row) in dst.chunks_exact_mut(self.width as usize).enumerate() {
             let line = &src[y * self.stride as usize..][..self.width as usize * 4];
-            for (px, b) in row.iter_mut().zip(line.chunks_exact(4)) {
+            for (px, b) in row.iter_mut().zip(line.as_chunks::<4>().0) {
                 *px = if self.bgr { Rgba8Pixel { r: b[2], g: b[1], b: b[0], a: 255 } } else { Rgba8Pixel { r: b[0], g: b[1], b: b[2], a: 255 } };
             }
         }

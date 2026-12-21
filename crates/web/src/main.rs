@@ -67,7 +67,7 @@ fn keep_session(cm: &wpe_webkit::CookieManager) {
                         continue;
                     }
                     c.set_max_age(30 * 24 * 3600);
-                    cm2.add_cookie(&mut c, None::<&gio::Cancellable>, |_| {});
+                    cm2.add_cookie(&c, None::<&gio::Cancellable>, |_| {});
                 }
             });
         });

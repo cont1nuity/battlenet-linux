@@ -354,7 +354,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             }
         }
         set_vec(&m.library, rows);
-        w.set_lib_all(n_all as i32);
+        w.set_lib_all(n_all);
         w.set_lib_installed(n_installed as i32);
         w.set_lib_favorites(n_fav as i32);
         w.set_lib_filter(app.lib_filter);
