@@ -45,7 +45,20 @@ fn keep_session(wk: &webkit2gtk::WebView) {
     }
     let Some(cm) = wk.website_data_manager().and_then(|m| m.cookie_manager()) else { return };
     let here = wk.uri().map(|u| u.to_string()).unwrap_or_default();
-    let mut uris: Vec<String> = ["https://account.battle.net/", "https://eu.account.battle.net/", "https://us.account.battle.net/", "https://eu.battle.net/", "https://battle.net/"].map(String::from).into();
+    // The login cookies are on the /login path, which the site's front page address does not reach.
+    let mut uris: Vec<String> = [
+        "https://account.battle.net/",
+        "https://eu.account.battle.net/",
+        "https://us.account.battle.net/",
+        "https://eu.battle.net/",
+        "https://battle.net/",
+        "https://account.battle.net/login/",
+        "https://eu.battle.net/login/",
+        "https://us.battle.net/login/",
+        "https://battle.net/login/",
+    ]
+    .map(String::from)
+    .into();
     uris.push(here);
     for uri in uris {
         let cm2 = cm.clone();
