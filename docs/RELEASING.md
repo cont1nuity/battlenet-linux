@@ -55,8 +55,9 @@ gh release create v0.1.3 --target main --title "v0.1.3" --notes "- What changed
 ```
 
 or use *Releases → Draft a new release* in the browser. What you write in the notes is the changelog entry. Without
-notes, the commit messages since the last release are used (an entry already in `CHANGELOG.md` for that version wins
-over both).
+notes, the messages of the commits since the last release that change the client are used (commits that only touch
+the build, CI, docs or screenshots, and lint fixes, are left out; see `packaging/changelog-from-git.sh`). An entry
+already in `CHANGELOG.md` for that version wins over both.
 
 The workflow then:
 

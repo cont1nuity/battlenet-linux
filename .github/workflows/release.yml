@@ -67,7 +67,8 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       # The changelog is written here, not by hand: the entry of CHANGELOG.md for this version, else the notes of the
-      # release, else the commit messages since the last release. It goes into the build (the "What's new" window) and
+      # release, else the messages of the commits since the last release that change the client (not the build, CI, docs or
+      # screenshots; see packaging/changelog-from-git.sh). It goes into the build (the "What's new" window) and
       # onto the release page.
       - name: Changelog entry
         env:
@@ -80,7 +81,7 @@ jobs:
           fi
           if ! grep -q '[^[:space:]]' notes.md; then
             prev=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
-            git log --no-merges --pretty='- %s' "${prev:+$prev..}$TAG" > notes.md
+            packaging/changelog-from-git.sh "${prev:+$prev..}$TAG" > notes.md
           fi
           # the commit this workflow makes for the changelog is not a change
           sed -i -E '/^[-*] Changelog for [0-9]/d' notes.md

@@ -2,42 +2,23 @@
 
 ## 0.2.0
 
-- Fix the clippy warnings of the newer toolchain
-- Make the AppImage build work with gdk-pixbuf that has built-in loaders
-- Add clang to the build dependencies
-- Fix the release build in the Arch container
-- Fix release error
-- Fix menu screenshot
-- Update screenshots
-- Show pages on X11 by reading them back from the graphics card
-- Update Cargo.lock for libloading and rustix
-- Document Wayland and X11 support
-- Build in an Arch container
-- Bundle WPE WebKit in the AppImage and depend on the X11 libraries again
-- Keep the cookies of the login paths when the login window ends
-- Customize the game page, check licenses and updates, and run on X11
-- Read the test-region licenses and the licenses of a game account
-- Show pages on X11 by reading them back from the graphics card
-- Update Cargo.lock for the new crates and dependencies
-- Document the Wayland-only requirement and the wpewebkit dependency
-- Depend on wpewebkit and drop the X11 dependencies
-- Run the launcher natively on Wayland and rebuild the Games tab
-- Add all WoW versions to the catalog and read account state from the service
-- Drop the GTK web helper and the forced X11 backend
-- Add a WPE WebKit helper that renders shop, news and gifts offscreen
-- Add the socket protocol between the launcher and the web helper
+- Run natively on Wayland, and on X11 and Xwayland too, with a rebuilt Games tab
+- Show the shop, news and gifts pages in the launcher itself
+- Customize the game page: news, carousel, artwork and the version and account lists can be switched, tiles resized and versions put side by side in the order you want
+- Show an "Upgrade Available" button when a license lacks the newest expansion, hidden for banned or locked licenses
+- Add the PTR and Beta licenses of an account, and let each version of a game play with its own license
+- Add all WoW versions to the catalog, including Beta and XPTR, and show the account state and game time
+- Check for updates in the background and offer them in a popup; non-AppImage installs can update too, and the tray's Check for Updates answers there
+- Keep the Battle.net login when the login window closes
 - Show a game's icon while it installs, and its own once it is installed
 - Show the icon of a game that keeps its executable in the install folder
 - Offer every game the Battle.net app installs
-- Name the game in the install summary when its configuration names no folder
-- Show the icons of the classic PTRs: try every icon group of an executable
-- Start and show games other than WoW added from another launcher
 - Import the games the official client knows of, with their lost WoW versions
+- Start and show games other than WoW added from another launcher
 - Add asked-for optional content instead of requiring it
-- Name a game whose .build.info leaves the Product cell empty
-- Name Classic Anniversary and Classic Era PTR
+- Name Classic Anniversary and Classic Era PTR, and games whose .build.info leaves the Product cell empty
 - Scroll the game list in the sidebar
-- Drop the wrong AUR note on the mingw build dependency
+- Fit the text of the progress bar inside the bar
 
 ## 0.1.9
 
