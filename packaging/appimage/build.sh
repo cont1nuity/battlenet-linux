@@ -4,9 +4,10 @@
 #   cargo build --release --locked --workspace
 #   packaging/appimage/build.sh
 #
-# Run it on the oldest distribution you want the image to work on (CI uses Ubuntu 22.04): the image carries GTK and
-# WebKitGTK but uses the host's glibc and graphics drivers. Needs curl, patchelf and the GTK 3 / WebKitGTK 4.1
-# development packages.
+# Run it on the oldest distribution you want the image to work on that has the libraries below (CI uses Arch, the only
+# one with a WPE WebKit that has the platform API): the image carries GTK, WebKitGTK and WPE WebKit but uses the host's
+# glibc and graphics drivers. Needs curl, patchelf, the GTK 3 / WebKitGTK 4.1 development packages (the login window) and
+# WPE WebKit 2.54 or newer (the page view of shop, gifts and news).
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -45,6 +46,16 @@ mkdir -p "$APPDIR/usr/$webrel"
 cp -a "$webdir"/. "$APPDIR/usr/$webrel/"
 rm -rf "$APPDIR/usr/$webrel/MiniBrowser" "$APPDIR/usr/$webrel/jsc"
 
+# The same for WPE WebKit, whose helper processes the page view starts. (Its library finds them by the same kind of
+# baked-in path, made relative below.) The WPE helpers are kept apart from WebKitGTK's: the two have different names.
+wpeprocess=$({ find /usr/lib /usr/lib64 /usr/libexec -type f -name WPEWebProcess 2>/dev/null || true; } | head -n1)
+[ -n "$wpeprocess" ] || { echo "WPEWebProcess (wpewebkit) not found" >&2; exit 1; }
+wpedir=$(dirname "$wpeprocess")
+wperel=${wpedir#/usr/}
+mkdir -p "$APPDIR/usr/$wperel"
+cp -a "$wpedir"/. "$APPDIR/usr/$wperel/"
+rm -rf "$APPDIR/usr/$wperel/MiniBrowser"
+
 # glib-networking's TLS module: without it WebKit cannot open any https page ("TLS support is not available"). The
 # GTK plugin only copies it on some distributions, so it is bundled here and found through GIO_EXTRA_MODULES.
 giotls=$({ find /usr/lib /usr/lib64 -type f -name libgiognutls.so 2>/dev/null || true; } | head -n1)
@@ -62,7 +73,7 @@ args=(--appdir "$APPDIR" "${plugin[@]}"
       --executable "$APPDIR/usr/bin/bnet-client-web" --executable "$APPDIR/usr/bin/bnet-client-login"
       --library "$APPDIR/usr/lib/gio/modules/libgiognutls.so"
       --desktop-file packaging/linux/bnet-client.desktop --icon-file packaging/linux/bnet-client.svg)
-for helper in "$APPDIR/usr/$webrel"/WebKit*Process; do
+for helper in "$APPDIR/usr/$webrel"/WebKit*Process "$APPDIR/usr/$wperel"/WPE*Process; do
     [ -x "$helper" ] && args+=(--executable "$helper")
 done
 linuxdeploy "${args[@]}"
@@ -78,20 +89,25 @@ for name in bnet-client-web bnet-client-login; do
 done
 
 # linuxdeploy copies executables into usr/bin; put the WebKit helpers back and point them at the bundled libraries.
-for helper in "$APPDIR/usr/$webrel"/WebKit*Process; do
+for helper in "$APPDIR/usr/$webrel"/WebKit*Process "$APPDIR/usr/$wperel"/WPE*Process; do
+    [ -f "$helper" ] || continue
     name=$(basename "$helper")
     rm -f "$APPDIR/usr/bin/$name"
     rel=$(realpath --relative-to="$(dirname "$helper")" "$APPDIR/usr/lib")
     patchelf --set-rpath "\$ORIGIN/$rel" "$helper"
 done
-for lib in "$APPDIR/usr/$webrel"/injected-bundle/*.so; do
+for lib in "$APPDIR/usr/$webrel"/injected-bundle/*.so "$APPDIR/usr/$wperel"/injected-bundle/*.so; do
     [ -f "$lib" ] && patchelf --set-rpath "\$ORIGIN/$(realpath --relative-to="$(dirname "$lib")" "$APPDIR/usr/lib")" "$lib"
 done
 
-# libwebkit2gtk finds its helpers by an absolute /usr path baked in at build time. Make it relative ("/usr" and
-# "././" are the same length) to the working directory, which the web helpers set to <AppDir>/usr on start.
+# libwebkit2gtk and libWPEWebKit find their helpers by an absolute /usr path baked in at build time. Make it relative
+# ("/usr" and "././" are the same length) to the working directory, which the web helpers set to <AppDir>/usr on start.
 for lib in "$APPDIR"/usr/lib/libwebkit2gtk-4.1.so*; do
     [ -f "$lib" ] && [ ! -L "$lib" ] && sed -i -e 's|/usr|././|g' "$lib"
+done
+# WPE also starts bwrap and xdg-dbus-proxy by a /usr path, which must stay: only its helper directory is made relative.
+for lib in "$APPDIR"/usr/lib/libWPEWebKit-2.0.so*; do
+    [ -f "$lib" ] && [ ! -L "$lib" ] && sed -i -e 's|/usr\(/lib[^/]*/wpe-webkit-2.0\)|././\1|g' "$lib"
 done
 
 # appimagetool wants a PNG icon in the top level of the AppDir (named like Icon= in the desktop file) and makes .DirIcon
