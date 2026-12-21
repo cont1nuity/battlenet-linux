@@ -580,7 +580,12 @@ impl App {
     pub(crate) fn request_icons(&mut self) {
         let mut wanted: Vec<(String, PathBuf)> = Vec::new();
         for (n, g) in &self.cfg.games {
-            if let Some(exe) = Install::open(&g.root).ok().map(|i| i.play_dir(&g.product)).and_then(|d| launch::find_exe(&d, &g.product, g.exe.as_deref()).ok()) {
+            // Not while it is being installed or updated: the executable is missing or half written, and a failed
+            // look is not repeated.
+            if self.states.get(n).is_some_and(|s| s.updating.is_some()) {
+                continue;
+            }
+            if let Some(exe) = Install::open(&g.root).ok().map(|i| i.play_dir(&g.product)).and_then(|d| launch::find_exe(&d, &g.product, g.exe.as_deref()).ok()).filter(|e| e.is_file()) {
                 wanted.push((format!("game:{n}"), exe));
             }
         }
