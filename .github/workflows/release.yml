@@ -44,7 +44,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git curl pkgconf patchelf file mingw-w64-gcc \
+          pacman -Syu --noconfirm --needed base-devel clang git curl pkgconf patchelf file mingw-w64-gcc \
             gtk3 webkit2gtk-4.1 wpewebkit libxkbcommon libxkbcommon-x11 fontconfig \
             librsvg gdk-pixbuf2 glib-networking github-cli
 

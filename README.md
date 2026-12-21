@@ -85,7 +85,7 @@ You need Rust 1.96 or newer, and:
 
 | | Debian / Ubuntu | Arch |
 |---|---|---|
-| Build tools | `build-essential pkg-config` | `base-devel` |
+| Build tools | `build-essential pkg-config libclang-dev` | `base-devel clang` |
 | GTK and WebKit | `libgtk-3-dev libwebkit2gtk-4.1-dev` | `gtk3 webkit2gtk-4.1` |
 | WPE WebKit 2.54 or newer | `libwpewebkit-2.0-dev` | `wpewebkit` |
 | Input and fonts | `libxkbcommon-dev libfontconfig1-dev` | `libxkbcommon fontconfig` |
