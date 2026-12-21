@@ -1,0 +1,20 @@
+[package]
+name = "bnet-client-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "bnet-client-web"
+path = "src/main.rs"
+
+[dependencies]
+bnet-client-webproto = { path = "../webproto" }
+wpe-webkit = "2.54"
+wpe-platform = "2.54"
+glib = "0.22"
+gio = "0.22"
+soup = { package = "soup3", version = "0.9" }
+url = "2"
