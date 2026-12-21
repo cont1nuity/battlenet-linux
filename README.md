@@ -87,7 +87,8 @@ You need Rust 1.96 or newer, and:
 |---|---|---|
 | Build tools | `build-essential pkg-config` | `base-devel` |
 | GTK and WebKit | `libgtk-3-dev libwebkit2gtk-4.1-dev` | `gtk3 webkit2gtk-4.1` |
-| Input and fonts | `libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev` | `libxkbcommon libxkbcommon-x11 fontconfig` |
+| WPE WebKit 2.54 or newer | `libwpewebkit-2.0-dev` | `wpewebkit` |
+| Input and fonts | `libxkbcommon-dev libfontconfig1-dev` | `libxkbcommon fontconfig` |
 | Login helper (Windows side) | `gcc-mingw-w64-x86-64` | `mingw-w64-gcc` (AUR) |
 
 ```sh
@@ -131,13 +132,17 @@ Settings live in `~/.config/bnet-client/config.toml`, state (login, logs) in `~/
 | `bnet-client` | The game manager: install and update, login, the Battle.net social connection, launching. |
 | `bnet-proton` | Finds Proton runtimes and builds the environment to start a game with. |
 | `bnet-client-gui` | The launcher, built with [Slint](https://slint.dev). |
-| `bnet-client-login`, `bnet-client-web` | WebKitGTK helpers: the login window and the page view for shop, gifts and news. |
+| `bnet-client-login` | WebKitGTK helper: the login window. |
+| `bnet-client-web` | WPE WebKit helper: draws the page view for shop, gifts and news on the graphics card. |
+| `bnet-client-webproto` | The socket protocol between the launcher and `bnet-client-web`. |
 
 ## Notes
 
-- **Wayland and X11.** The launcher runs as an X11 window (through Xwayland on a Wayland desktop) so the web pages can
-  live inside it and scroll smoothly. Resizing the window can flicker on some compositors. Setting `BNET_CLIENT_WAYLAND=1`
-  starts it as a native Wayland window instead; the pages are then streamed as pictures and feel slower.
+- **Wayland only.** The launcher is a native Wayland window and does not start without a Wayland session. The shop,
+  gifts and news pages are drawn by WPE WebKit on the graphics card and shown on a subsurface of the launcher's window,
+  so the compositor scrolls them like any other window (no copies, no Xwayland). This needs a compositor with
+  `linux-dmabuf` v4, `wp_viewporter` and `wl_subcompositor` (KDE, GNOME, Sway and Hyprland have them).
+  `BNET_CLIENT_WEB_STATS=1` logs how many pictures the page makes per second.
 - **Groups** in the chat window are not implemented yet; whispers and friends are.
 - The first version has only been used with World of Warcraft in daily life. Other games install and launch through
   the same code, but are less tested. Reports are welcome.

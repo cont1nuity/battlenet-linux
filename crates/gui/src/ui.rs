@@ -1,7 +1,7 @@
 //! Maps the controller's state onto the Slint window and routes the window's callbacks back to it.
 use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, progress_line, PRODUCTS};
 use crate::chat::{Link, RowKind};
-use crate::{ChangeLine, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, ImportRow, MainWindow, News, AvatarChoice, PackageRow, Social};
+use crate::{ChangeLine, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, LibRow, NewsRow, ImportRow, MainWindow, News, AvatarChoice, PackageRow, Social};
 use bnet_core::config::{AfterLaunch, Launcher};
 use bnet_core::install::Install;
 use bnet_core::login;
@@ -22,6 +22,11 @@ const BAD: Color = Color::from_rgb_u8(0xf0, 0x5a, 0x5a);
 struct Models {
     games: Rc<VecModel<GameRow>>,
     favorites: Rc<VecModel<GameRow>>,
+    library: Rc<VecModel<LibRow>>,
+    news_featured: Rc<VecModel<NewsRow>>,
+    news_more: Rc<VecModel<NewsRow>>,
+    versions: Rc<VecModel<SharedString>>,
+    versions_dev: Rc<VecModel<SharedString>>,
     licenses: Rc<VecModel<SharedString>>,
     runtimes: Rc<VecModel<SharedString>>,
     families: Rc<VecModel<FamilyRow>>,
@@ -99,6 +104,10 @@ fn sync_install(app: &App, w: &MainWindow, m: &Models) {
 
 /// Where a game goes by default: inside Faugus's Battle.net prefix when that is the chosen wine prefix, else ~/Games.
 fn default_install_dir(f: &AddForm, w: &MainWindow) -> String {
+    // The other versions of the game are there already: this one goes in the same folder.
+    if let Some(root) = &f.sibling_root {
+        return root.display().to_string();
+    }
     let name = match f.info.as_ref().map(|i| i.dirname.as_str()) {
         Some(d) if !d.is_empty() => d.to_string(),
         _ => bnet_core::catalog::display_name(&f.product).to_string(),
@@ -110,6 +119,7 @@ fn default_install_dir(f: &AddForm, w: &MainWindow) -> String {
     };
     base.join(name).display().to_string()
 }
+
 
 /// Pushes the controller state into the window.
 /// Opens the window with the changes of `sections`.
@@ -188,7 +198,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     web.set_can_back(app.web_nav.0);
     web.set_can_forward(app.web_nav.1);
     web.set_available(app.web_available());
-    web.set_embedded(app.web_embedded);
+    web.set_cursor(app.web_cursor);
     w.set_gift_count(app.gifts.map_or(0, |n| n as i32));
     let sel_saved = app.selected.as_ref().and_then(|n| app.account(n));
     w.set_account_text(ss(match &sel_saved {
@@ -202,27 +212,24 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_has_app_icon(true);
     }
 
-    // Sidebar: games grouped by game; a group header only where a game has several versions.
-    let mut rows = Vec::new();
-    let mut selected = -1;
-    let game_row = |n: &String, indent: bool| {
+    // The games the launcher knows, flat: the favorites strip and the "+" menu come from here.
+    let status_of = |n: &String| match app.states.get(n) {
+        Some(s) if s.running => ("Playing".to_string(), GOOD),
+        Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) => ("Installing".to_string(), ACCENT),
+        Some(s) if s.updating.is_some() => ("Updating".to_string(), ACCENT),
+        Some(GameState { check: Check::NotInstalled, .. }) => ("Not installed".to_string(), WEAK),
+        Some(GameState { check: Check::Done(c), .. }) if !c.up_to_date => ("Update available".to_string(), WARN),
+        Some(GameState { check: Check::Done(c), .. }) => (c.local_version.clone(), WEAK),
+        Some(GameState { check: Check::Failed(_), .. }) => ("Check failed".to_string(), BAD),
+        _ => (String::new(), WEAK),
+    };
+    let game_row = |n: &String| {
         let g = &app.cfg.games[n];
         let title = game_title(app, n, &g.product);
-        let (status, color) = match app.states.get(n) {
-            Some(s) if s.running => ("Playing".to_string(), GOOD),
-            Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) => ("Installing".to_string(), ACCENT),
-            Some(s) if s.updating.is_some() => ("Updating".to_string(), ACCENT),
-            Some(GameState { check: Check::NotInstalled, .. }) => ("Not installed".to_string(), WEAK),
-            Some(GameState { check: Check::Done(c), .. }) if !c.up_to_date => ("Update available".to_string(), WARN),
-            Some(GameState { check: Check::Done(c), .. }) => (c.local_version.clone(), WEAK),
-            Some(GameState { check: Check::Failed(_), .. }) => ("Check failed".to_string(), BAD),
-            _ => (String::new(), WEAK),
-        };
-        let icon = app.icons.get(&format!("game:{n}")).or_else(|| app.icons.get(&format!("web:{}", g.product)));
+        let (status, color) = status_of(n);
+        let icon = app.icons.get(&format!("official:{}", g.product)).or_else(|| app.icons.get(&format!("game:{n}"))).or_else(|| app.icons.get(&format!("web:{}", g.product)));
         GameRow {
-            kind: 1,
             name: ss(n.as_str()),
-            indent,
             selected: app.selected.as_deref() == Some(n.as_str()),
             favorite: app.cfg.settings.favorites.contains(n),
             title: ss(title.as_str()),
@@ -232,41 +239,87 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             has_icon: icon.is_some(),
             tint: tint(&title),
             initials: ss(initials(&title)),
-            ..Default::default()
         }
     };
     let ordered = app.ordered_games();
-    let mut i = 0;
-    while i < ordered.len() {
-        let family = bnet_core::catalog::family_id(&app.cfg.games[&ordered[i]].product).to_string();
-        let end = ordered[i..].iter().position(|n| bnet_core::catalog::family_id(&app.cfg.games[n].product) != family).map_or(ordered.len(), |p| i + p);
-        let members = &ordered[i..end];
-        let grouped = members.len() > 1;
-        let expanded = !app.collapsed.contains(&family);
-        if grouped {
-            rows.push(GameRow {
-                kind: 0,
-                name: ss(family.as_str()),
-                title: ss(bnet_core::catalog::family_name(&family)),
-                status: ss(members.len().to_string()),
-                expanded,
-                ..Default::default()
-            });
-        }
-        for n in members.iter().filter(|_| !grouped || expanded) {
-            let row = game_row(n, grouped);
-            if row.selected {
-                selected = rows.len() as i32;
+    set_vec(&m.games, ordered.iter().map(game_row).collect());
+    // The favorites, in the order they were added.
+    set_vec(&m.favorites, app.cfg.settings.favorites.iter().filter(|n| app.cfg.games.contains_key(*n)).map(game_row).collect());
+    w.set_selected(if app.selected.as_ref().is_some_and(|n| app.cfg.games.contains_key(n)) { 0 } else { -1 });
+
+    // The library: every game that can be installed, and any other game that is set up here.
+    {
+        use bnet_core::catalog::{family_id, family_name, families};
+        let mut fams: Vec<String> = families().into_iter().map(String::from).collect();
+        for g in app.cfg.games.values() {
+            let f = family_id(&g.product);
+            if !fams.iter().any(|x| x == f) {
+                fams.push(f.to_string());
             }
-            rows.push(row);
         }
-        i = end;
+        let search = app.lib_search.trim().to_lowercase();
+        let (mut n_all, mut n_installed, mut n_fav) = (0, 0, 0);
+        let mut rows = Vec::new();
+        for fam in &fams {
+            let members: Vec<&String> = ordered.iter().filter(|n| family_id(&app.cfg.games[*n].product) == fam).collect();
+            let installed: Vec<&String> = members.iter().copied().filter(|n| !matches!(app.states.get(*n).map(|s| &s.check), Some(Check::NotInstalled))).collect();
+            let lead = installed.first().or(members.first()).copied();
+            let title = match lead {
+                Some(n) if family_name(fam) == fam.as_str() => game_title(app, n, &app.cfg.games[n].product),
+                _ => family_name(fam).to_string(),
+            };
+            let (status, color) = if installed.iter().any(|n| app.states.get(*n).is_some_and(|s| s.running)) {
+                ("Playing".to_string(), GOOD)
+            } else if members.iter().any(|n| app.states.get(*n).is_some_and(|s| s.updating.is_some())) {
+                ("Installing".to_string(), ACCENT)
+            } else if installed.iter().any(|n| matches!(app.states.get(*n).map(|s| &s.check), Some(Check::Done(c)) if !c.up_to_date)) {
+                ("Update available".to_string(), WARN)
+            } else if installed.len() > 1 {
+                (format!("{} Installed", installed.len()), GOOD)
+            } else if installed.len() == 1 {
+                ("Installed".to_string(), GOOD)
+            } else {
+                ("Not installed".to_string(), WEAK)
+            };
+            let icon = lead
+                .and_then(|n| app.icons.get(&format!("official:{}", app.cfg.games[n].product)).or_else(|| app.icons.get(&format!("game:{n}"))))
+                .or_else(|| app.icons.get(&format!("official:{fam}")))
+                .or_else(|| app.icons.get(&format!("web:{fam}")));
+            let art = app.icons.get(&format!("card:{fam}"));
+            let favorite = lead.is_some_and(|n| app.cfg.settings.favorites.contains(n));
+            n_all += 1;
+            n_installed += usize::from(!installed.is_empty());
+            n_fav += usize::from(favorite);
+            let keep = match app.lib_filter {
+                1 => !installed.is_empty(),
+                2 => favorite,
+                _ => true,
+            };
+            if keep && (search.is_empty() || title.to_lowercase().contains(&search)) {
+                rows.push(LibRow {
+                    name: ss(lead.map_or("", |n| n.as_str())),
+                    product: ss(members.first().map_or(fam.as_str(), |n| app.cfg.games[*n].product.as_str())),
+                    title: ss(title.as_str()),
+                    status: ss(status),
+                    status_color: color,
+                    icon: icon.cloned().unwrap_or_default(),
+                    has_icon: icon.is_some(),
+                    art: art.cloned().unwrap_or_default(),
+                    has_art: art.is_some(),
+                    tint: tint(&title),
+                    initials: ss(initials(&title)),
+                    favorite,
+                    installed: !installed.is_empty(),
+                    can_favorite: lead.is_some(),
+                });
+            }
+        }
+        set_vec(&m.library, rows);
+        w.set_lib_all(n_all as i32);
+        w.set_lib_installed(n_installed as i32);
+        w.set_lib_favorites(n_fav as i32);
+        w.set_lib_filter(app.lib_filter);
     }
-    set_vec(&m.games, rows);
-    // The favorites, in the order the user dragged them to.
-    set_vec(&m.favorites, app.cfg.settings.favorites.iter().filter(|n| app.cfg.games.contains_key(*n)).map(|n| game_row(n, false)).collect());
-    // A game inside a folded group stays selected, so its page stays up.
-    w.set_selected(if app.selected.as_ref().is_some_and(|n| app.cfg.games.contains_key(n)) { selected.max(0) } else { -1 });
 
     w.set_error_text(ss(app.error.clone().unwrap_or_default()));
 
@@ -282,14 +335,48 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             Some(Check::Done(s)) => (format!("Version {} - {} available", s.local_version, s.remote_version), true, false),
             Some(Check::Failed(e)) => (format!("Could not check for updates: {e}"), false, false),
         };
-        w.set_page_title(ss(game_title(app, name, &game.product)));
-        let icon = app.icons.get(&format!("game:{name}")).or_else(|| app.icons.get(&format!("web:{}", game.product)));
-        w.set_has_page_icon(icon.is_some());
-        w.set_page_icon(icon.cloned().unwrap_or_default());
-        let art = app.icons.get(&format!("bg:{}", game.product));
-        w.set_has_page_bg(art.is_some());
-        w.set_page_bg(art.cloned().unwrap_or_default());
+        // A version that is not set up shows its own page, with Install in place of Play.
+        let family = bnet_core::catalog::family_id(&game.product);
+        let virt = app.page_product().filter(|p| *p != game.product);
+        let product = virt.clone().unwrap_or_else(|| game.product.clone());
+        w.set_page_virtual(virt.is_some());
+        w.set_page_title(ss(if virt.is_some() { bnet_core::catalog::game_title(&product, None) } else { game_title(app, name, &game.product) }));
+        let panel = app.icons.get(&format!("panel:{product}"));
+        w.set_has_page_panel(panel.is_some());
+        w.set_page_panel(panel.cloned().unwrap_or_default());
+        let logo = app.icons.get(&format!("logo:{product}"));
+        w.set_page_logo(logo.cloned().unwrap_or_default());
         w.set_page_name(ss(name));
+        {
+            let rows: Vec<NewsRow> = app
+                .news_items
+                .iter()
+                .map(|i| {
+                    let pic = app.icons.get(&format!("news:{}:big", i.id)).or_else(|| app.icons.get(&format!("news:{}", i.id)));
+                    NewsRow {
+                        id: ss(i.id.as_str()),
+                        title: ss(i.title.as_str()),
+                        summary: ss(i.summary.as_str()),
+                        category: ss(i.category.as_str()),
+                        date: ss(i.date.as_str()),
+                        url: ss(i.url.as_str()),
+                        thumb: pic.cloned().unwrap_or_default(),
+                        has_thumb: pic.is_some(),
+                    }
+                })
+                .collect();
+            set_vec(&m.news_featured, rows.iter().take(3).cloned().collect());
+            set_vec(&m.news_more, rows.iter().skip(3).cloned().collect());
+            w.set_news_status(ss(app.news_status()));
+        }
+        {
+            let entries = app.version_entries(family);
+            let current = entries.iter().find(|(_, g, p)| if virt.is_some() { *p == product } else { g.as_deref() == Some(name) });
+            // The live versions, then the test realms: the list shows them under their own headings.
+            set_vec(&m.versions, entries.iter().filter(|(_, _, p)| !bnet_core::catalog::is_test_realm(p)).map(|(t, _, _)| ss(t.as_str())).collect());
+            set_vec(&m.versions_dev, entries.iter().filter(|(_, _, p)| bnet_core::catalog::is_test_realm(p)).map(|(t, _, _)| ss(t.as_str())).collect());
+            w.set_version_current(ss(current.map_or_else(|| game_title(app, name, &game.product), |(t, _, _)| t.clone())));
+        }
         w.set_page_favorite(app.cfg.settings.favorites.iter().any(|f| f == name));
         w.set_version_text(ss(version));
         w.set_version_warn(can_update);
@@ -336,9 +423,18 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             }
         }
 
+        if virt.is_some() {
+            w.set_primary_label(ss("Install"));
+            w.set_primary_enabled(true);
+            w.set_show_close_game(false);
+            w.set_show_cancel(false);
+            w.set_progress_visible(false);
+            w.set_version_text(ss("Not installed"));
+            w.set_version_warn(false);
+        }
+
         // WoW license picker: every license of the account, banned ones included.
         let saved = app.account(name);
-        w.set_license_visible(saved.is_some());
         if saved.is_some() {
             let names = login::license_names(game, name);
             let (account_busy, lookup_busy, current) = st.map(|s| (s.account_busy, s.lookup_busy, s.account.clone().flatten())).unwrap_or_default();
@@ -354,9 +450,16 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             }
             w.set_license_current(ss(shown));
             w.set_license_enabled(known.is_some() && !running && !account_busy && !lookup_busy);
-            w.set_lookup_label(ss(if lookup_busy { "Refreshing..." } else { "Refresh list" }));
-            w.set_lookup_enabled(!running && !lookup_busy);
+            // One license needs no choosing.
+            w.set_license_visible(known.is_some() && names.len() > 1);
+        } else {
+            w.set_license_visible(false);
         }
+        // Whether the chosen license may play, and how much game time it has.
+        let (notice, kind, gametime) = account_notice(app, name);
+        w.set_account_notice(ss(notice));
+        w.set_account_notice_kind(kind);
+        w.set_gametime_text(ss(gametime));
     }
 
     // Login dialog
@@ -369,6 +472,44 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             w.set_login_busy(f.busy);
         }
         None => w.set_login_open(false),
+    }
+}
+
+/// The banned/locked line and the game time line for the license the game uses.
+fn account_notice(app: &App, name: &str) -> (&'static str, i32, String) {
+    let Some(saved) = app.account(name) else { return ("", 0, String::new()) };
+    let current = app.states.get(name).and_then(|s| s.account.clone().flatten());
+    let license = saved.licenses.iter().find(|l| current.as_deref() == Some(l.name.as_str())).or_else(|| (saved.licenses.len() == 1).then(|| &saved.licenses[0]));
+    let Some(Ok(s)) = license.and_then(|l| app.account_status.get(&l.id)) else { return ("", 0, String::new()) };
+    let (notice, kind) = if s.banned {
+        ("Account Banned", 1)
+    } else if s.suspended {
+        ("Account Suspended", 2)
+    } else if s.locked {
+        ("Account Locked", 2)
+    } else {
+        ("", 0)
+    };
+    (notice, kind, gametime_text(s, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())))
+}
+
+/// How long the game time lasts, from the time the service gives (seconds, milliseconds or microseconds since 1970).
+fn gametime_text(s: &bnet_core::social::AccountStatus, now: u64) -> String {
+    if s.unlimited_time {
+        return "Game time: unlimited".into();
+    }
+    let Some(t) = s.play_time_expires else { return String::new() };
+    let end = if t > 100_000_000_000_000 { t / 1_000_000 } else if t > 100_000_000_000 { t / 1000 } else { t };
+    let what = if s.subscription { "Subscription" } else { "Game time" };
+    if end <= now {
+        return format!("{what} ended");
+    }
+    let left = end - now;
+    let days = left / 86_400;
+    match (days, s.recurring) {
+        (0, _) => format!("{what}: less than a day left"),
+        (d, true) => format!("Subscription renews in {d} {}", if d == 1 { "day" } else { "days" }),
+        (d, false) => format!("{what}: {d} {} left", if d == 1 { "day" } else { "days" }),
     }
 }
 
@@ -416,24 +557,19 @@ fn app_web(a: &Rc<RefCell<App>>, line: String) {
     a.borrow().web_command(line);
 }
 
-/// Puts text on the clipboard through whichever helper the desktop has (Slint has no clipboard call).
+/// Puts text on the clipboard through `wl-copy` (Slint has no clipboard call).
 fn copy_to_clipboard(text: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let text = text.to_string();
     // Off the window's thread: a long text takes a moment to hand over.
     std::thread::spawn(move || {
-        for (bin, args) in [("wl-copy", &[][..]), ("xclip", &["-selection", "clipboard"][..]), ("xsel", &["--clipboard", "--input"][..])] {
-            let Ok(mut child) = Command::new(bin).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { continue };
-            if let Some(mut si) = child.stdin.take() {
-                let _ = si.write_all(text.as_bytes());
-            }
-            // Each hands the text to a copy of itself in the background and exits; one without a display of its kind
-            // (wl-copy on X11) fails, and the next is tried.
-            if child.wait().is_ok_and(|s| s.success()) {
-                return;
-            }
+        let Ok(mut child) = Command::new("wl-copy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return };
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(text.as_bytes());
         }
+        // It hands the text to a copy of itself in the background and exits.
+        let _ = child.wait();
     });
 }
 
@@ -890,6 +1026,40 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     app.save();
 }
 
+/// Opens the add-game dialog on installing `product`.
+fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str, near: Option<(std::path::PathBuf, Option<std::path::PathBuf>)>) {
+    use bnet_core::catalog::CATALOG;
+    // A WoW flavor is installed as WoW; a product the catalog does not know leaves the first game chosen.
+    let index = CATALOG.iter().position(|e| e.product == product).unwrap_or(0);
+    let product = CATALOG[index].product;
+    app.borrow_mut().add_open();
+    if let (Some((root, _)), Some(form)) = (&near, app.borrow_mut().add.as_mut()) {
+        form.sibling_root = Some(root.clone());
+    }
+    let a = app.borrow();
+    let form = a.add.as_ref().expect("just opened");
+    set_vec(&m.detected, form.detected.iter().map(|p| SharedString::from(p.display().to_string())).collect());
+    set_vec(&m.imports, import_rows(&a));
+    win.set_add_name(ss(""));
+    win.set_add_root(ss(""));
+    let region = a.cfg.settings_of("wow").region;
+    win.set_add_region_index(region_index(&region));
+    win.set_add_prefix(ss(near.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| p.display().to_string()).unwrap_or_default()));
+    win.set_inst_faugus(ss(form.faugus.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
+    refresh_products(win, m, Some(product));
+    // Installing is the first choice; the chosen game is looked up right away.
+    m.inst_games.set_vec(CATALOG.iter().map(|e| SharedString::from(e.name)).collect::<Vec<_>>());
+    win.set_inst_game_index(index as i32);
+    win.set_add_mode(0);
+    win.set_inst_dir(ss(""));
+    m.inst_locales.set_vec(vec![]);
+    m.inst_packages.set_vec(vec![]);
+    drop(a);
+    app.borrow_mut().fetch_install_info(product, &region);
+    win.set_inst_busy(true);
+    win.set_add_open(true);
+}
+
 /// Lists the products of the install folder (or the usual WoW ones), keeping the chosen one, or `prefer`, selected.
 fn refresh_products(w: &MainWindow, m: &Models, prefer: Option<&str>) {
     let root = w.get_add_root().to_string();
@@ -956,6 +1126,11 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     let m = Rc::new(Models {
         games: Rc::new(VecModel::default()),
         favorites: Rc::new(VecModel::default()),
+        library: Rc::new(VecModel::default()),
+        news_featured: Rc::new(VecModel::default()),
+        news_more: Rc::new(VecModel::default()),
+        versions: Rc::new(VecModel::default()),
+        versions_dev: Rc::new(VecModel::default()),
         licenses: Rc::new(VecModel::default()),
         runtimes: Rc::new(VecModel::default()),
         families: Rc::new(VecModel::default()),
@@ -989,6 +1164,17 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     }
     w.set_games(ModelRc::from(m.games.clone()));
     w.set_favorites(ModelRc::from(m.favorites.clone()));
+    w.set_library(ModelRc::from(m.library.clone()));
+    w.set_news_featured(ModelRc::from(m.news_featured.clone()));
+    w.set_news_more(ModelRc::from(m.news_more.clone()));
+    w.on_open_news(|url| {
+        // Only the news site's own pages are opened from here.
+        if url.starts_with("https://news.blizzard.com/") {
+            bnet_core::launch::open_with_desktop(url.as_str());
+        }
+    });
+    w.set_versions(ModelRc::from(m.versions.clone()));
+    w.set_versions_dev(ModelRc::from(m.versions_dev.clone()));
     w.set_licenses(ModelRc::from(m.licenses.clone()));
     w.set_gs_runtimes(ModelRc::from(m.runtimes.clone()));
     w.set_add_detected(ModelRc::from(m.detected.clone()));
@@ -1015,20 +1201,31 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     }
 
     on!(on_select_game, |a, win, name| {
-        if a.cfg.games.contains_key(name.as_str()) {
-            a.selected = Some(name.to_string());
+        // A name that is no game leaves the page for the library.
+        a.selected = a.cfg.games.contains_key(name.as_str()).then(|| name.to_string());
+        a.virtual_version = None;
+    });
+    on!(on_pick_version, |a, win, title| {
+        let Some(name) = a.selected.clone().filter(|n| a.cfg.games.contains_key(n)) else { return };
+        let family = bnet_core::catalog::family_id(&a.cfg.games[&name].product).to_string();
+        if let Some((_, game, product)) = a.version_entries(&family).into_iter().find(|(t, _, _)| t == title.as_str()) {
+            match game {
+                Some(n) => {
+                    a.selected = Some(n);
+                    a.virtual_version = None;
+                }
+                None => a.virtual_version = Some((name, product)),
+            }
         }
     });
-    on!(on_toggle_group, |a, win, id| {
-        if !a.collapsed.remove(id.as_str()) {
-            a.collapsed.insert(id.to_string());
-        }
+    on!(on_set_lib_filter, |a, win, f| {
+        a.lib_filter = f;
+    });
+    on!(on_lib_search_changed, |a, win, text| {
+        a.lib_search = text.to_string();
     });
     on!(on_toggle_favorite, |a, win, name| {
         a.toggle_favorite(&name);
-    });
-    on!(on_move_favorite, |a, win, from, to| {
-        a.move_favorite(from as usize, to as usize);
     });
     on!(on_primary_clicked, |a, win| {
         if let Some(n) = a.selected.clone() {
@@ -1103,11 +1300,6 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         if let Some(n) = a.selected.clone() {
             // The list shows "WoW3 (EU)"; the account itself is "WoW3".
             a.set_account(&n, v.rsplit_once(" (").map_or(v.as_str(), |(name, _)| name));
-        }
-    });
-    on!(on_refresh_licenses, |a, win| {
-        if let Some(n) = a.selected.clone() {
-            a.start_lookup(&n);
         }
     });
     on!(on_dismiss_error, |a, win| {
@@ -1206,7 +1398,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             a.cfg.games.remove(&n);
             a.cfg.settings.favorites.retain(|f| f != &n);
             a.states.remove(&n);
-            a.selected = a.ordered_games().first().cloned();
+            a.selected = None;
             a.settings = None;
             a.save();
             win.set_settings_open(false);
@@ -1229,29 +1421,27 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_add_game_open(move || {
             let Some(win) = weak.upgrade() else { return };
-            app.borrow_mut().add_open();
-            let a = app.borrow();
-            let form = a.add.as_ref().expect("just opened");
-            set_vec(&m.detected, form.detected.iter().map(|p| SharedString::from(p.display().to_string())).collect());
-            set_vec(&m.imports, import_rows(&a));
-            win.set_add_name(ss(""));
-            win.set_add_root(ss(""));
-            let region = a.cfg.settings_of("wow").region;
-            win.set_add_region_index(region_index(&region));
-            win.set_add_prefix(ss(""));
-            win.set_inst_faugus(ss(form.faugus.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
-            refresh_products(&win, &m, Some("wow"));
-            // Installing is the first choice; the first game of the list is looked up right away.
-            m.inst_games.set_vec(bnet_core::catalog::CATALOG.iter().map(|e| SharedString::from(e.name)).collect::<Vec<_>>());
-            win.set_inst_game_index(0);
-            win.set_add_mode(0);
-            win.set_inst_dir(ss(""));
-            m.inst_locales.set_vec(vec![]);
-            m.inst_packages.set_vec(vec![]);
-            drop(a);
-            app.borrow_mut().fetch_install_info(bnet_core::catalog::CATALOG[0].product, &region);
-            win.set_inst_busy(true);
-            win.set_add_open(true);
+            open_add(&app, &win, &m, "wow", None);
+        });
+    }
+    {
+        // Install a version that is not set up yet, next to the ones that are.
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_install_version(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let near = {
+                let a = app.borrow();
+                a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).zip(a.page_product()).map(|(g, p)| (p, (g.root.clone(), g.prefix.clone())))
+            };
+            let Some((product, near)) = near else { return };
+            open_add(&app, &win, &m, &product, Some(near));
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_install_product(move |product| {
+            let Some(win) = weak.upgrade() else { return };
+            open_add(&app, &win, &m, &product, None);
         });
     }
     {
@@ -1709,8 +1899,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             }
         });
         let a = app.clone();
-        // Slint reports pixels with positive values for "content moves down"; the page wants wheel steps, down positive.
-        web.on_scroll(move |x, y, dx, dy, state| app_web(&a, format!("scroll {x} {y} {} {} {state}", -dx / 60.0, -dy / 60.0)));
+        // Slint reports pixels (60 to a wheel step) with positive values for "content moves down"; the helper sorts out which are wheel steps.
+        web.on_scroll(move |x, y, dx, dy, state| app_web(&a, format!("scroll {x} {y} {dx} {dy} {state}")));
         let a = app.clone();
         web.on_key(move |down, text, state| {
             if let Some(k) = crate::web::keyval(&text) {
@@ -1764,6 +1954,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 let mut a = app.borrow_mut();
                 let changed = a.drain();
                 a.request_icons();
+                a.request_account_status();
                 a.request_avatars();
                 let want = match win.get_nav_page() {
                     1 => Some(crate::controller::WebCtx::Shop),
@@ -1796,4 +1987,24 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     sync(&app.borrow(), w, &m);
     sync_chat(&app.borrow(), w, &m);
     timer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_time_reads_whatever_unit_the_service_counts_in() {
+        use bnet_core::social::AccountStatus;
+        let now = 1_700_000_000;
+        let ends = |t: u64| AccountStatus { play_time_expires: Some(t), ..Default::default() };
+        let in_ten_days = now + 10 * 86_400 + 60;
+        assert_eq!(gametime_text(&ends(in_ten_days), now), "Game time: 10 days left");
+        assert_eq!(gametime_text(&ends(in_ten_days * 1000), now), "Game time: 10 days left");
+        assert_eq!(gametime_text(&ends(in_ten_days * 1_000_000), now), "Game time: 10 days left");
+        assert_eq!(gametime_text(&ends(now - 5), now), "Game time ended");
+        assert_eq!(gametime_text(&AccountStatus { unlimited_time: true, ..Default::default() }, now), "Game time: unlimited");
+        assert_eq!(gametime_text(&AccountStatus { play_time_expires: Some(in_ten_days), subscription: true, recurring: true, ..Default::default() }, now), "Subscription renews in 10 days");
+        assert_eq!(gametime_text(&AccountStatus::default(), now), "");
+    }
 }

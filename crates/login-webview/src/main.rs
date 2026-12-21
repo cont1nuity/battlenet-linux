@@ -213,13 +213,6 @@ fn main() {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
     }
-    // The launcher's own window is an X11 one (Xwayland on a Wayland desktop), and that is the path every setup has
-    // been seen to draw correctly; WebKit's native Wayland path is where NVIDIA setups show a blank page.
-    // `BNET_CLIENT_LOGIN_WAYLAND=1` keeps the native one.
-    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("BNET_CLIENT_LOGIN_WAYLAND").is_none() {
-        // SAFETY: nothing else runs yet.
-        unsafe { std::env::set_var("GDK_BACKEND", "x11") };
-    }
     // The AppImage's WebKit looks for its helper processes relative to the working directory (see packaging/appimage).
     if let Some(dir) = std::env::var_os("APPDIR") {
         let _ = std::env::set_current_dir(std::path::Path::new(&dir).join("usr"));

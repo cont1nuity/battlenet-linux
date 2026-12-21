@@ -1,5 +1,5 @@
 import { CheckBox, SpinBox, ComboBox, LineEdit, TextEdit, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
-import { P, Fonts, Motion, Menu, Link, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
+import { P, Fonts, Motion, Menu, Link, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, CogButton, FadeImage, UpCombo, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
 import { FriendsPanel, Social, FriendRow, ChatMsg, MenuLayer, TipLayer } from "social.slint";
 import { ChatsWindow } from "chats.slint";
 export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion, Menu }
@@ -30,8 +30,6 @@ export struct AvatarChoice {
 }
 
 export global Web {
-    in property <image> frame;
-    in property <bool> has-frame;
     in property <string> url;
     in property <bool> loading;
     in property <bool> can-back;
@@ -46,10 +44,10 @@ export global Web {
     callback forward();
     callback reload();
     callback external();
-    // Where the page area is in the window, for the helper's own window to sit on.
+    // Where the page area is in the window, for the page to be shown on.
     callback geometry(length, length, length, length);
-    in property <bool> embedded;
-    in-out property <bool> flip;
+    // The pointer the page wants: 0 default, 1 pointer, 2 text, 3 wait, 4 not allowed, 5 grab, 6 grabbing, 7 move, 8 crosshair, 9 help, 10 column resize, 11 row resize.
+    in property <int> cursor;
 }
 
 export global News {
@@ -65,13 +63,7 @@ export struct FamilyRow {
 }
 
 export struct GameRow {
-    // 0 group header, 1 game
-    kind: int,
-    // game name, or the group's id on a header
     name: string,
-    // a game inside a group with a header
-    indent: bool,
-    expanded: bool,
     selected: bool,
     favorite: bool,
     title: string,
@@ -83,6 +75,122 @@ export struct GameRow {
     initials: string,
 }
 
+/// A card of the library: one game, installed or not.
+export struct LibRow {
+    // the launcher's name for the installed game, empty when there is none
+    name: string,
+    // what to install when there is none
+    product: string,
+    title: string,
+    status: string,
+    status-color: color,
+    icon: image,
+    has-icon: bool,
+    art: image,
+    has-art: bool,
+    tint: color,
+    initials: string,
+    favorite: bool,
+    installed: bool,
+    can-favorite: bool,
+}
+
+/// An article of a game's news.
+export struct NewsRow {
+    id: string,
+    title: string,
+    summary: string,
+    category: string,
+    date: string,
+    url: string,
+    thumb: image,
+    has-thumb: bool,
+}
+
+/// An article below the carousel.
+component NewsCard inherits Rectangle {
+    in property <NewsRow> item;
+    callback open();
+    width: 280px; height: 240px;
+    Rectangle {
+        x: 0; y: 0; height: 158px; border-radius: 3px; clip: true;
+        background: #171b24;
+        border-width: ta.has-hover ? 2px : 0px; border-color: P.accent;
+        FadeImage { source: root.item.thumb; width: parent.width; height: parent.height; }
+        ta := TouchArea { mouse-cursor: MouseCursor.pointer; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.open(); } }
+    }
+    Text { x: 0; y: 166px; width: parent.width; text: root.item.category + "  ·  " + root.item.date; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+    Text { x: 0; y: 186px; width: parent.width; height: 48px; text: root.item.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 600; wrap: word-wrap; overflow: elide; }
+}
+
+/// The latest news of the selected game: the newest three in a carousel, the rest below.
+component NewsView inherits Rectangle {
+    in property <[NewsRow]> featured;
+    in property <[NewsRow]> more;
+    in property <string> status;
+    callback open(string);
+    property <int> idx;
+    property <length> gap: 20px;
+    property <length> side: 16px;
+    property <int> cols: Math.max(1, Math.floor((root.width - 2 * root.side + root.gap) / (280px + root.gap)));
+    property <int> rows: Math.ceil(root.more.length / self.cols);
+    property <length> carousel-h: 340px;
+    property <length> list-y: 20px + root.carousel-h + 54px;
+    // The carousel moves on by itself, unless the animations are off.
+    Timer {
+        interval: 7s;
+        running: Motion.on && root.featured.length > 1;
+        triggered => { root.idx = Math.mod(root.idx + 1, root.featured.length); }
+    }
+    changed featured => { if root.idx >= root.featured.length { root.idx = 0; } }
+    if root.featured.length == 0: Text { x: root.side; y: 24px; text: root.status; color: P.weak; font-size: 15px * Fonts.scale; }
+    ScrollView {
+        width: parent.width; height: parent.height;
+        opacity: root.featured.length > 0 ? 1 : 0;
+        animate opacity { duration: Motion.medium; easing: ease-out; }
+        content-height: root.list-y + 36px + root.rows * (240px + root.gap) + 20px;
+        if root.featured.length > 0: Rectangle {
+            x: root.side; y: 20px; width: root.width - 2 * root.side; height: root.carousel-h;
+            clip: true; border-radius: 3px; background: #171b24;
+            for f[i] in root.featured: Rectangle {
+                opacity: i == root.idx ? 1 : 0;
+                animate opacity { duration: Motion.medium; easing: ease-out; }
+                Rectangle {
+                    x: 0; width: parent.width * 0.62;
+                    FadeImage { source: f.thumb; width: parent.width; height: parent.height; }
+                    if i == root.idx: TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.open(f.url); } }
+                }
+                Rectangle {
+                    x: parent.width * 0.62; width: parent.width * 0.38; background: #1b1f27;
+                    VerticalLayout {
+                        padding: 22px; spacing: 10px;
+                        Text { text: f.category.to-uppercase() + "  ·  " + f.date; color: P.weak; font-size: 11px * Fonts.scale; font-weight: 700; overflow: elide; }
+                        Text { text: f.title; color: white; font-size: 20px * Fonts.scale; font-weight: 700; wrap: word-wrap; overflow: elide; }
+                        Text { text: f.summary; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; overflow: elide; vertical-stretch: 1; }
+                        Btn { height: 38px; text: "Learn More"; enabled: i == root.idx; clicked => { root.open(f.url); } }
+                    }
+                }
+            }
+        }
+        if root.featured.length > 1: HorizontalLayout {
+            x: root.side; y: 20px + root.carousel-h + 14px; width: root.width - 2 * root.side; height: 20px;
+            alignment: center; spacing: 8px;
+            for f[i] in root.featured: Rectangle {
+                width: 28px; height: 20px;
+                Rectangle { y: 8px; height: 4px; border-radius: 2px; background: i == root.idx ? P.accent : #3a4150; animate background { duration: Motion.quick; } }
+                TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.idx = i; } }
+            }
+        }
+        if root.more.length > 0: Text { x: root.side; y: root.list-y - 4px; text: "More news"; color: P.text; font-size: 20px * Fonts.scale; font-weight: 700; }
+        for r[i] in root.more: NewsCard {
+            x: root.side + Math.mod(i, root.cols) * (280px + root.gap);
+            y: root.list-y + 36px + Math.floor(i / root.cols) * (240px + root.gap);
+            item: r;
+            open => { root.open(r.url); }
+        }
+    }
+}
+
 component Field inherits HorizontalLayout {
     in property <string> label;
     spacing: 14px;
@@ -91,65 +199,51 @@ component Field inherits HorizontalLayout {
 }
 
 /// The favorite games, which can be dragged into another order.
-component FavoritesList inherits Rectangle {
-    in property <[GameRow]> rows;
-    callback select(string);
-    callback move(int, int);
-    property <int> from: -1;
-    property <bool> dragging;
-    // The press turned into a drag at some point, so releasing it is not a click.
-    property <bool> moved-far;
-    property <length> dy;
-    // Where the dragged row would land.
-    property <int> to: !root.dragging ? -1 : Math.clamp(Math.round((root.from * 58px + root.dy) / 58px), 0, root.rows.length - 1);
-    height: root.rows.length * 58px;
-    for f[i] in root.rows: Rectangle {
-        // The rows between the old and the new place make room.
-        y: root.dragging && root.from >= 0 && i != root.from
-            ? ((root.from < root.to && i > root.from && i <= root.to) ? (i - 1) * 58px : (root.from > root.to && i >= root.to && i < root.from) ? (i + 1) * 58px : i * 58px)
-            : i * 58px;
-        height: 58px; width: parent.width;
-        z: root.dragging && i == root.from ? 10 : 0;
-        // Only while dragging: on release the rows are already where they belong, and the new order must not slide again.
-        animate y { duration: root.dragging ? Motion.quick : 0ms; easing: ease-out; }
-        inner := Rectangle {
-            y: root.dragging && i == root.from ? Math.max(-i * 58px, Math.min(root.dy, (root.rows.length - 1 - i) * 58px)) : 0px;
-            background: root.dragging && i == root.from ? #2a3040 : f.selected ? P.row-selected : ta.has-hover ? P.row-hover : transparent;
-            animate background { duration: Motion.quick; }
-            if f.selected: Rectangle { x: 0; width: 3px; background: P.accent; }
-            Tile { x: 14px; y: 9px; width: 40px; height: 40px; icon: f.icon; has-icon: f.has-icon; tint: f.tint; initials: f.initials; }
-            Text { x: 64px; y: 11px; text: "★ " + f.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 600; width: parent.width - 74px; overflow: elide; }
-            Text { x: 64px; y: 31px; text: f.status; color: f.status-color; font-size: 12px * Fonts.scale; width: parent.width - 74px; overflow: elide; }
+/// A tab above the library: a list of games and how many there are.
+component LibTab inherits Rectangle {
+    in property <string> text;
+    in property <int> count;
+    in property <bool> active;
+    callback clicked;
+    width: label.preferred-width + cnt.preferred-width + 36px;
+    label := Text { x: 14px; text: root.text; color: root.active || ta.has-hover ? P.text : P.weak; font-size: 14px * Fonts.scale; font-weight: 700; vertical-alignment: center; animate color { duration: Motion.quick; } }
+    cnt := Text { x: label.x + label.width + 6px; text: root.count; color: P.weak; font-size: 12px * Fonts.scale; vertical-alignment: center; }
+    Rectangle {
+        y: parent.height - 3px; height: 3px; background: P.accent;
+        x: root.active ? 14px : parent.width / 2; width: root.active ? parent.width - 28px : 0px;
+        animate x, width { duration: Motion.medium; easing: ease-out; }
+    }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+}
+
+/// One game of the library.
+component LibCard inherits Rectangle {
+    in property <LibRow> game;
+    callback open();
+    callback star();
+    width: 188px; height: 306px;
+    Rectangle {
+        x: 0; y: 0; height: 250px; border-radius: 3px; clip: true;
+        background: #171b24;
+        border-width: ta.has-hover ? 2px : 0px; border-color: P.accent;
+        if root.game.has-art: Image { source: root.game.art; width: parent.width; height: parent.height; image-fit: cover; }
+        if !root.game.has-art: Rectangle { background: @linear-gradient(180deg, #0e111718 0%, #0e1117b8 100%); }
+        // A game that is not installed is dimmed.
+        Rectangle { background: #0e1117; opacity: root.game.installed ? 0 : 0.35; }
+        if !root.game.has-art: Tile {
+            x: (parent.width - self.width) / 2; y: parent.height - self.height - 34px; width: 84px; height: 84px;
+            icon: root.game.icon; has-icon: root.game.has-icon; tint: root.game.tint; initials: root.game.initials;
         }
-        ta := TouchArea {
-            mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
-            pointer-event(e) => {
-                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
-                    root.from = i;
-                    root.dragging = false;
-                    root.moved-far = false;
-                    root.dy = 0px;
-                    FocusCtl.tick += 1;
-                }
-                if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.from == i {
-                    if root.dragging && root.to != i { root.move(i, root.to); }
-                    root.dragging = false;
-                    root.from = -1;
-                    root.dy = 0px;
-                }
-                if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
-                    Menu.show(ta.absolute-position.x + ta.mouse-x, ta.absolute-position.y + ta.mouse-y, 210px, "game", f.name, "", true, false, -1);
-                }
-            }
-            moved => {
-                if root.from == i && self.pressed {
-                    root.dy = self.mouse-y - self.pressed-y;
-                    if Math.abs(root.dy) > 6px { root.dragging = true; root.moved-far = true; }
-                }
-            }
-            clicked => { if !root.moved-far { root.select(f.name); } }
+        ta := TouchArea { mouse-cursor: MouseCursor.pointer; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.open(); } }
+        if root.game.can-favorite: Rectangle {
+            x: 8px; y: 8px; width: 28px; height: 28px; border-radius: 3px;
+            background: star-ta.has-hover ? #000000a0 : #00000070;
+            Text { text: root.game.favorite ? "★" : "☆"; color: root.game.favorite ? P.warn : white; font-size: 16px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+            star-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.star(); } }
         }
     }
+    Text { x: 0; y: 258px; width: parent.width; text: root.game.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 600; overflow: elide; }
+    Text { x: 0; y: 278px; width: parent.width; text: root.game.status; color: root.game.status-color; font-size: 12px * Fonts.scale; overflow: elide; }
 }
 
 component Dialog inherits Rectangle {
@@ -210,7 +304,7 @@ component WebPane inherits Rectangle {
             }
         }
         view := Rectangle {
-            vertical-stretch: 1; clip: true; background: Web.flip ? #0e1117 : #0e1118;
+            vertical-stretch: 1; clip: true; background: #0e1117;
             property <length> ax: self.absolute-position.x;
             property <length> ay: self.absolute-position.y;
             changed ax => { Web.geometry(self.ax, self.ay, self.width, self.height); }
@@ -218,14 +312,16 @@ component WebPane inherits Rectangle {
             changed width => { Web.resized(self.width, self.height); Web.geometry(self.ax, self.ay, self.width, self.height); }
             changed height => { Web.resized(self.width, self.height); Web.geometry(self.ax, self.ay, self.width, self.height); }
             init => { Web.resized(self.width, self.height); Web.geometry(self.ax, self.ay, self.width, self.height); }
-            if Web.has-frame: Image { x: 0; y: 0; width: parent.width; height: parent.height; source: Web.frame; image-fit: fill; }
-            if !Web.has-frame && !Web.embedded: Text { text: "Loading..."; color: P.weak; font-size: 16px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+            // Behind the page, which is shown over it by the window system.
+            Text { text: "Loading..."; color: P.weak; font-size: 16px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
             fs := FocusScope {
                 key-pressed(e) => { Web.key(true, e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? 4 : 0) + (e.modifiers.alt ? 8 : 0) + (e.modifiers.meta ? 64 : 0)); return accept; }
                 key-released(e) => { Web.key(false, e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? 4 : 0) + (e.modifiers.alt ? 8 : 0) + (e.modifiers.meta ? 64 : 0)); return accept; }
             }
             ta := TouchArea {
-                mouse-cursor: MouseCursor.default;
+                mouse-cursor: Web.cursor == 1 ? MouseCursor.pointer : Web.cursor == 2 ? MouseCursor.text : Web.cursor == 3 ? MouseCursor.wait : Web.cursor == 4 ? MouseCursor.not-allowed
+                    : Web.cursor == 5 ? MouseCursor.grab : Web.cursor == 6 ? MouseCursor.grabbing : Web.cursor == 7 ? MouseCursor.move : Web.cursor == 8 ? MouseCursor.crosshair
+                    : Web.cursor == 9 ? MouseCursor.help : Web.cursor == 10 ? MouseCursor.col-resize : Web.cursor == 11 ? MouseCursor.row-resize : MouseCursor.default;
                 pointer-event(e) => {
                     if e.kind == PointerEventKind.down { fs.focus(); }
                     Web.mouse(e.kind == PointerEventKind.move ? 0 : e.kind == PointerEventKind.down ? 1 : e.kind == PointerEventKind.up ? 2 : 3, self.mouse-x, self.mouse-y,
@@ -280,18 +376,17 @@ export component MainWindow inherits Window {
     title: "Battle.net";
     preferred-width: 1120px;
     preferred-height: 720px;
-    min-width: 900px;
-    min-height: 560px;
+    // The official client's: it does not go below 1000 x 640.
+    min-width: 1000px;
+    min-height: 640px;
     // Text of the standard widgets (inputs, check boxes, lists) follows the text size too.
     default-font-size: 14.667px * Fonts.scale;
-    // The flip changes the colour by one step, which repaints the whole window (see embed_place).
-    background: Web.flip ? P.bg : #0e1118;
+    background: #0e1118;
 
     // Pressing anywhere that is not a text field takes the keyboard focus off the field that has it.
     property <int> focus-tick: FocusCtl.tick;
     changed focus-tick => { sink.focus(); }
-    // Bottom layer. Its colour moves by one step with the flip, which makes the renderer repaint the whole window.
-    Rectangle { width: parent.width; height: parent.height; background: Web.flip ? P.bg : #0e1118; }
+    Rectangle { width: parent.width; height: parent.height; background: #0e1118; }
     sink := FocusScope { }
     TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { sink.focus(); } } }
 
@@ -313,19 +408,41 @@ export component MainWindow inherits Window {
 
     in property <[GameRow]> games;
     in property <[GameRow]> favorites;
-    callback move-favorite(int, int);
+    in property <[LibRow]> library;
+    in property <[NewsRow]> news-featured;
+    in property <[NewsRow]> news-more;
+    in property <string> news-status;
+    callback open-news(string);
+    // The page shows a version that is not set up: Play is Install, and there is no cogwheel.
+    in property <bool> page-virtual;
+    callback install-version();
+    // What the service says about the license in use: a line when it is banned or locked, and the game time.
+    in property <string> account-notice;
+    in property <int> account-notice-kind;
+    in property <string> gametime-text;
+    in property <int> lib-all;
+    in property <int> lib-installed;
+    in property <int> lib-favorites;
+    in property <int> lib-filter;
+    in property <[string]> versions;
+    in property <[string]> versions-dev;
+    // A list in the menu: rows of 30 px and headings of 24 px with 2 between, and 6 around.
+    property <length> version-menu-height: (root.versions.length + root.versions-dev.length) * 30px + (root.versions-dev.length > 0 ? 48px : 0px) + (root.versions.length + root.versions-dev.length + (root.versions-dev.length > 0 ? 2 : 0) - 1) * 2px + 12px;
+    in property <string> version-current;
     in property <int> selected: -1;
     callback select-game(string);
-    callback toggle-group(string);
+    callback pick-version(string);
+    callback install-product(string);
+    callback set-lib-filter(int);
+    callback lib-search-changed(string);
     callback toggle-favorite(string);
     callback add-game-open();
 
     // ---- selected game's page
     in property <string> page-title;
-    in property <image> page-icon;
-    in property <bool> has-page-icon;
-    in property <image> page-bg;
-    in property <bool> has-page-bg;
+    in property <image> page-panel;
+    in property <bool> has-page-panel;
+    in property <image> page-logo;
     in property <string> page-name;
     in property <bool> page-favorite;
     in property <string> page-subtitle;
@@ -345,8 +462,6 @@ export component MainWindow inherits Window {
     in property <[string]> licenses;
     in property <string> license-current;
     in property <bool> license-enabled: true;
-    in property <string> lookup-label: "Refresh list";
-    in property <bool> lookup-enabled: true;
     in property <string> error-text;
     callback primary-clicked();
     callback scan-repair();
@@ -355,7 +470,6 @@ export component MainWindow inherits Window {
     callback close-game();
     callback cancel-update();
     callback pick-license(string);
-    callback refresh-licenses();
     callback dismiss-error();
 
     // ---- avatar picker
@@ -527,7 +641,7 @@ export component MainWindow inherits Window {
                 if root.has-app-icon: Image { source: root.app-icon; width: 26px; height: 26px; y: (parent.height - self.height) / 2; }
                 Text { text: root.has-app-icon ? "BATTLE.NET" : "BNET"; color: root.has-app-icon ? P.text : P.accent; font-size: (root.has-app-icon ? 15px : 20px) * Fonts.scale; font-weight: 700; vertical-alignment: center; }
                 Rectangle { width: 16px; }
-                NavTab { text: "Games"; active: root.nav-page == 0; clicked => { root.nav-page = 0; } }
+                NavTab { text: "Games"; active: root.nav-page == 0 && root.selected < 0; clicked => { if root.nav-page == 0 { root.select-game(""); } root.nav-page = 0; } }
                 if root.show-shop: NavTab { text: "Shop"; active: root.nav-page == 1; clicked => { if root.nav-page == 1 { News.shop-home(); } root.nav-page = 1; } }
                 if root.show-news: NavTab { text: "News"; active: root.nav-page == 2; clicked => { if root.nav-page == 2 { News.news-home(); } root.nav-page = 2; } }
                 Rectangle { horizontal-stretch: 1; }
@@ -563,140 +677,177 @@ export component MainWindow inherits Window {
         HorizontalLayout {
             if root.nav-page == 0: FadeIn {
                 horizontal-stretch: 1;
-                HorizontalLayout {
-            horizontal-stretch: 1;
-            // ===== sidebar =====
-            Rectangle {
-                width: 270px;
-                background: P.sidebar;
-                // Wheel and scrollbar only: a drag in the list moves a favorite.
-                ScrollView {
-                mouse-drag-pan-enabled: false;
-                horizontal-scrollbar-policy: always-off;
                 VerticalLayout {
-                    alignment: start;
-                    padding-top: 14px;
-                    if root.favorites.length > 0: Rectangle { height: 24px; Text { text: "FAVORITES"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; x: 14px; } }
-                    if root.favorites.length > 0: FavoritesList { rows: root.favorites; select(n) => { root.select-game(n); } move(a, b) => { root.move-favorite(a, b); } }
-                    if root.favorites.length > 0: Rectangle { height: 12px; }
-                    Rectangle { height: 24px; Text { text: "ALL GAMES"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; x: 14px; } }
-                    for g in root.games: Rectangle {
-                        height: g.kind == 0 ? 36px : 58px;
-                        background: g.kind == 1 && g.selected ? P.row-selected : row-ta.has-hover ? P.row-hover : transparent;
-                        animate background { duration: Motion.quick; }
-                        if g.kind == 0: Chevron { x: 14px; y: (parent.height - self.height) / 2; open: g.expanded; }
-                        if g.kind == 0: Text { x: 32px; text: g.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 700; vertical-alignment: center; width: parent.width - 70px; overflow: elide; }
-                        if g.kind == 0: Text { x: parent.width - 34px; text: g.status; color: P.weak; font-size: 12px * Fonts.scale; vertical-alignment: center; horizontal-alignment: right; width: 24px; }
-                        if g.kind == 1 && g.selected: Rectangle { x: 0; width: 3px; background: P.accent; }
-                        if g.kind == 1: Tile { x: g.indent ? 30px : 14px; y: 9px; width: 40px; height: 40px; icon: g.icon; has-icon: g.has-icon; tint: g.tint; initials: g.initials; }
-                        if g.kind == 1: Text { x: g.indent ? 80px : 64px; y: 11px; text: (g.favorite ? "★ " : "") + g.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 600; width: parent.width - (g.indent ? 90px : 74px); overflow: elide; }
-                        if g.kind == 1: Text { x: g.indent ? 80px : 64px; y: 31px; text: g.status; color: g.status-color; font-size: 12px * Fonts.scale; width: parent.width - (g.indent ? 90px : 74px); overflow: elide; }
-                        row-ta := TouchArea {
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { if g.kind == 0 { root.toggle-group(g.name); } else { root.select-game(g.name); } }
-                            pointer-event(e) => {
-                                if e.kind == PointerEventKind.down { FocusCtl.tick += 1; }
-                                if g.kind == 1 && e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
-                                    Menu.show(row-ta.absolute-position.x + row-ta.mouse-x, row-ta.absolute-position.y + row-ta.mouse-y, 210px, "game", g.name, "", g.favorite, false, -1);
+                    // ===== favorites: the games kept at hand, and a + to add more =====
+                    Rectangle {
+                        height: 62px;
+                        Rectangle {
+                            x: 16px; y: 8px; width: parent.width - 32px; height: 46px;
+                            background: P.card; border-radius: 3px;
+                            HorizontalLayout {
+                                padding-left: 14px; spacing: 0px;
+                                Text { text: "FAVORITES"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; vertical-alignment: center; width: 86px * Fonts.scale; }
+                                for f in root.favorites: Rectangle {
+                                    width: 58px;
+                                    background: fav-ta.has-hover && !f.selected ? #ffffff0c : transparent;
+                                    animate background { duration: Motion.quick; }
+                                    Tile { x: (parent.width - self.width) / 2; y: 7px; width: 32px; height: 32px; icon: f.icon; has-icon: f.has-icon; tint: f.tint; initials: f.initials; }
+                                    Rectangle {
+                                        y: parent.height - 3px; height: 3px; background: P.accent;
+                                        x: f.selected ? 0px : parent.width / 2; width: f.selected ? parent.width : 0px;
+                                        animate x, width { duration: Motion.medium; easing: ease-out; }
+                                    }
+                                    fav-ta := TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        clicked => { root.select-game(f.name); }
+                                        pointer-event(e) => {
+                                            if e.kind == PointerEventKind.down { FocusCtl.tick += 1; }
+                                            if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                                                Menu.show(fav-ta.absolute-position.x + fav-ta.mouse-x, fav-ta.absolute-position.y + fav-ta.mouse-y, 210px, "game", f.name, "", true, false, -1);
+                                            }
+                                        }
+                                    }
                                 }
+                                Rectangle {
+                                    width: 46px;
+                                    Rectangle {
+                                        x: 9px; y: 9px; width: 28px; height: 28px; border-radius: 14px;
+                                        background: add-ta.has-hover ? #ffffff1e : #ffffff0e;
+                                        animate background { duration: Motion.quick; }
+                                        Text { text: "+"; color: P.text; font-size: 20px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    add-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { add-pop.show(); } }
+                                    add-pop := PopupWindow {
+                                        x: 0px; y: parent.height + 4px; width: 280px;
+                                        close-policy: close-on-click-outside;
+                                        Rectangle { background: #1b202a; border-radius: 4px; border-width: 1px; border-color: P.line; }
+                                        VerticalLayout {
+                                            padding: 6px; spacing: 0px;
+                                            for g in root.games: Rectangle {
+                                                height: g.favorite ? 0px : 40px;
+                                                visible: !g.favorite;
+                                                background: pick-ta.has-hover ? P.row-hover : transparent;
+                                                Tile { x: 8px; y: 6px; width: 28px; height: 28px; icon: g.icon; has-icon: g.has-icon; tint: g.tint; initials: g.initials; }
+                                                Text { x: 46px; width: parent.width - 54px; text: g.title; color: P.text; font-size: 14px * Fonts.scale; vertical-alignment: center; overflow: elide; }
+                                                pick-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.toggle-favorite(g.name); add-pop.close(); } }
+                                            }
+                                            if root.games.length == root.favorites.length: Text { height: 36px; x: 12px; width: parent.width - 36px; text: "All your games are favorites"; color: P.weak; font-size: 13px * Fonts.scale; vertical-alignment: center; overflow: elide; }
+                                            Rectangle {
+                                                height: 40px;
+                                                background: more-ta.has-hover ? P.row-hover : transparent;
+                                                Text { x: 12px; width: parent.width - 24px; text: "Add a game..."; color: P.text; font-size: 14px * Fonts.scale; vertical-alignment: center; overflow: elide; }
+                                                more-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { add-pop.close(); root.add-game-open(); } }
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
                             }
                         }
                     }
-                    Rectangle {
-                        height: 56px;
-                        Btn { x: 14px; y: 12px; width: 112px * Fonts.scale; height: 32px; text: "+  Add a game"; font-size: 13px * Fonts.scale; clicked => { root.add-game-open(); } }
-                    }
-                }
-                }
-            }
-            Rectangle { width: 1px; background: P.line; }
 
-            // ===== game page =====
-            Rectangle {
-                horizontal-stretch: 1;
-                if root.selected < 0: Text {
-                    text: "No games yet.\nAdd an existing install with \"Add a game\".";
-                    color: P.weak; font-size: 18px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center;
-                }
-                if root.selected >= 0: VerticalLayout {
-                    Rectangle {
-                        height: 250px;
-                        clip: true;
-                        background: @linear-gradient(180deg, #14487a 0%, #0e1117 100%);
-                        // The art keeps about the same size whatever the window width: it fills a narrow page, and on a wide one
-                        // it stays this wide in the middle with its sides faded into the page.
-                        property <length> art-w: min(max(self.width, self.height * 16 / 9), 720px);
-                        property <length> side: (self.width - self.art-w) / 2;
-                        Image {
-                            x: parent.side; width: parent.art-w; height: parent.height;
-                            source: root.page-bg; image-fit: cover;
-                            opacity: root.has-page-bg ? 1 : 0;
-                            animate opacity { duration: Motion.medium; easing: ease-out; }
-                        }
-                        Rectangle { x: 0px; width: parent.side; background: #0e1117; opacity: root.has-page-bg ? 1 : 0; }
-                        Rectangle {
-                            x: parent.side; width: parent.side > 0px ? 90px : 0px;
-                            background: @linear-gradient(90deg, #0e1117 0%, #0e111700 100%);
-                            opacity: root.has-page-bg ? 1 : 0;
-                        }
-                        Rectangle { x: parent.width - parent.side; width: parent.side; background: #0e1117; opacity: root.has-page-bg ? 1 : 0; }
-                        Rectangle {
-                            x: parent.width - parent.side - self.width; width: parent.side > 0px ? 90px : 0px;
-                            background: @linear-gradient(90deg, #0e111700 0%, #0e1117 100%);
-                            opacity: root.has-page-bg ? 1 : 0;
-                        }
-                        // Darkens the art toward the bottom so the title reads and the page blends into the controls.
-                        Rectangle {
-                            opacity: root.has-page-bg ? 1 : 0;
-                            animate opacity { duration: Motion.medium; easing: ease-out; }
-                            background: @linear-gradient(180deg, #0e111700 0%, #0e1117b0 65%, #0e1117 100%);
-                        }
-                    }
-                    // The name sits below the art, so it stays clear of the picture.
-                    Rectangle {
-                        height: 58px;
-                        if root.has-page-icon: Image { x: 40px; y: 3px; source: root.page-icon; width: 52px; height: 52px; image-fit: contain; }
-                        Text { x: root.has-page-icon ? 106px : 40px; y: 0px; height: 58px; vertical-alignment: center; text: root.page-title; color: white; font-size: 40px * Fonts.scale; font-weight: 400; }
-                    }
-                    // The controls sit at the bottom, in the order the official launcher has them: version, Play, Options, account.
-                    Rectangle {
-                        vertical-stretch: 1;
-                        HorizontalLayout {
-                            padding-left: 40px; padding-bottom: 28px;
-                            alignment: start;
+                    HorizontalLayout {
+                        // ===== a game's page: its art and the controls, with its news beside it =====
+                        if root.selected >= 0: FadeIn {
+                            width: 340px;
+                            background: #14171d;
+                            clip: true;
+                            FadeImage {
+                                width: parent.width; height: parent.height;
+                                source: root.page-panel;
+                                opacity: root.has-page-panel ? 1 : 0;
+                                animate opacity { duration: Motion.medium; easing: ease-out; }
+                            }
+                            Rectangle { y: parent.height - 340px; height: 340px; background: @linear-gradient(180deg, #14171d00 0%, #14171dd8 70%); }
+                            FadeImage {
+                                x: 40px; y: 18px; width: parent.width - 80px; height: self.width * 0.955;
+                                source: root.page-logo; fit: contain;
+                            }
                             VerticalLayout {
-                                width: 400px;
-                                spacing: 8px;
+                                padding-left: 24px; padding-right: 24px; padding-bottom: 24px; spacing: 8px;
                                 alignment: end;
                                 if root.progress-visible: Progress { value: root.progress-value; text: root.progress-text; }
-                                if !root.progress-visible: Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    height: 54px;
-                                    // While the game runs, Play turns into the way to close it.
-                                    Btn {
-                                        max-width: 260px; horizontal-stretch: 1; height: 54px; text: root.primary-label; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: 22px * Fonts.scale;
-                                        enabled: root.primary-enabled;
-                                        clicked => { if root.show-close-game { root.close-game(); } else { root.primary-clicked(); } }
+                                if root.account-notice != "": HorizontalLayout {
+                                    spacing: 8px; height: 22px; alignment: start;
+                                    Rectangle {
+                                        width: 18px;
+                                        // a triangle with a bar for a lock or a suspension, a crossed circle for a ban
+                                        if root.account-notice-kind == 1: Rectangle { x: 1px; y: 2px; width: 14px; height: 14px; border-radius: 7px; border-width: 1.6px; border-color: P.warn; }
+                                        if root.account-notice-kind == 1: Path { x: 1px; y: 2px; width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14; commands: "M 3 3 L 11 11"; stroke: P.warn; stroke-width: 1.6px; }
+                                        if root.account-notice-kind != 1: Path { x: 0px; y: 1px; width: 18px; height: 16px; viewbox-width: 18; viewbox-height: 16; commands: "M 9 1.5 L 16.5 14.5 L 1.5 14.5 Z M 9 6 L 9 10 M 9 12 L 9 12.1"; stroke: P.warn; stroke-width: 1.5px; stroke-line-join: round; stroke-line-cap: round; }
                                     }
-                                    if root.show-cancel: Btn { width: 90px * Fonts.scale; height: 54px; text: "Cancel"; font-size: 16px * Fonts.scale; clicked => { root.cancel-update(); } }
-                                    Rectangle { horizontal-stretch: 0.01; }
+                                    Text { text: root.account-notice; color: P.warn; font-size: 13px * Fonts.scale; vertical-alignment: center; }
                                 }
-                                options := Btn {
-                                    max-width: 260px; height: 46px; text: "Options"; font-size: 18px * Fonts.scale;
-                                    clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, "options", "", "", false, false, -1); }
+                                if root.gametime-text != "": Text { text: root.gametime-text; color: P.weak; font-size: 12px * Fonts.scale; }
+                                Text { text: "GAME VERSION & ACCOUNT"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; }
+                                UpCombo { kind: "versions"; menu-height: root.version-menu-height; current-value: root.version-current; enabled: root.versions.length + root.versions-dev.length > 1; }
+                                if root.license-visible: UpCombo { kind: "licenses"; menu-height: root.licenses.length * 32px + 10px; current-value: root.license-current; enabled: root.license-enabled; }
+                                // While the game runs, Play turns into the way to close it.
+                                HorizontalLayout {
+                                    spacing: 2px; height: 50px;
+                                    Btn {
+                                        horizontal-stretch: 1; height: 50px; text: root.primary-label; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: 20px * Fonts.scale;
+                                        enabled: root.primary-enabled;
+                                        clicked => { if root.page-virtual { root.install-version(); } else if root.show-close-game { root.close-game(); } else { root.primary-clicked(); } }
+                                    }
+                                    if root.show-cancel: Btn { width: 80px * Fonts.scale; height: 50px; text: "Cancel"; font-size: 14px * Fonts.scale; clicked => { root.cancel-update(); } }
+                                    if !root.page-virtual: CogButton {
+                                        clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, "options", "", "", false, false, -1); }
+                                    }
                                 }
-                                if root.license-visible: HorizontalLayout {
-                                    spacing: 12px; height: 34px; alignment: start;
-                                    ComboBox { width: 260px; model: root.licenses; current-value: root.license-current; enabled: root.license-enabled; selected(v) => { root.pick-license(v); } }
-                                    Btn { text: root.lookup-label; flat: true; enabled: root.lookup-enabled; font-size: 13px * Fonts.scale; width: 110px * Fonts.scale; clicked => { root.refresh-licenses(); } }
+                                Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                            }
+                        }
+
+                        // ===== a game's news =====
+                        if root.selected >= 0: NewsView {
+                            horizontal-stretch: 1;
+                            featured: root.news-featured; more: root.news-more; status: root.news-status;
+                            open(url) => { root.open-news(url); }
+                        }
+
+                        // ===== the library: the games, with what to show above them =====
+                        if root.selected < 0: VerticalLayout {
+                            horizontal-stretch: 1;
+                            Rectangle {
+                                height: 50px;
+                                HorizontalLayout {
+                                    padding-left: 8px; padding-right: 16px; spacing: 0px;
+                                    LibTab { text: "My Games"; count: root.lib-all; active: root.lib-filter == 0; clicked => { root.set-lib-filter(0); } }
+                                    LibTab { text: "Installed"; count: root.lib-installed; active: root.lib-filter == 1; clicked => { root.set-lib-filter(1); } }
+                                    LibTab { text: "Favorites"; count: root.lib-favorites; active: root.lib-filter == 2; clicked => { root.set-lib-filter(2); } }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    LineEdit {
+                                        y: 8px; height: 34px; width: 200px;
+                                        placeholder-text: "Search games";
+                                        edited(t) => { root.lib-search-changed(t); }
+                                    }
+                                    Rectangle { width: 10px; }
+                                    Btn { y: 8px; height: 34px; width: 122px * Fonts.scale; text: "+  Add a game"; font-size: 13px * Fonts.scale; clicked => { root.add-game-open(); } }
                                 }
+                                Rectangle { y: parent.height - 1px; height: 1px; background: P.line; }
+                            }
+                            area := Rectangle {
+                                vertical-stretch: 1;
+                                property <length> gap: 22px;
+                                property <int> cols: Math.max(1, Math.floor((self.width - 32px + self.gap) / (188px + self.gap)));
+                                property <int> rows: Math.ceil(root.library.length / self.cols);
+                                ScrollView {
+                                    width: parent.width; height: parent.height;
+                                    content-height: area.rows * (306px + area.gap) + 40px;
+                                    for r[i] in root.library: LibCard {
+                                        x: 16px + Math.mod(i, area.cols) * (188px + area.gap);
+                                        y: 20px + Math.floor(i / area.cols) * (306px + area.gap);
+                                        game: r;
+                                        open => { if r.name != "" { root.select-game(r.name); } else { root.install-product(r.product); } }
+                                        star => { root.toggle-favorite(r.name); }
+                                    }
+                                }
+                                if root.library.length == 0: Text { x: 16px; y: 24px; text: "No games match."; color: P.weak; font-size: 15px * Fonts.scale; }
                             }
                         }
                     }
                 }
-            }
-            }
             }
             if root.nav-page == 1: ShopPage { }
             if root.nav-page == 2: NewsPage { }
@@ -926,7 +1077,7 @@ export component MainWindow inherits Window {
     // ===== add-game dialog =====
     if root.add-live: Dialog {
         open: root.add-open; faded-out => { root.add-live = false; }
-        heading: root.add-mode == 0 ? "Install a game" : root.add-mode == 1 ? "Add an existing install" : "Import from Faugus or Lutris"; dialog-width: 640px; dialog-height: 580px;
+        heading: root.add-mode == 0 ? "Install a game" : root.add-mode == 1 ? "Add an existing install" : "Import from Faugus or Lutris"; dialog-width: 640px; dialog-height: 580px; close-outside: true;
         closed => { root.add-cancel(); }
         VerticalLayout {
             padding: 22px; spacing: 10px; alignment: start;
@@ -1050,6 +1201,14 @@ export component MainWindow inherits Window {
     // ===== menus: drawn over everything, they fade in and out =====
     MenuLayer {
         width: root.width; height: root.height;
+        if Menu.kind == "versions": VerticalLayout {
+            spacing: 2px;
+            if root.versions-dev.length > 0: Rectangle { height: 24px; Text { x: 10px; text: "Live"; color: P.weak; font-size: 11px * Fonts.scale; font-weight: 700; vertical-alignment: center; } }
+            for v in root.versions: MenuItem { text: v; text-color: v == root.version-current ? P.accent-hover : P.text; clicked => { Menu.open = false; root.pick-version(v); } }
+            if root.versions-dev.length > 0: Rectangle { height: 24px; Text { x: 10px; text: "Development"; color: P.weak; font-size: 11px * Fonts.scale; font-weight: 700; vertical-alignment: center; } }
+            for v in root.versions-dev: MenuItem { text: v; text-color: v == root.version-current ? P.accent-hover : P.text; clicked => { Menu.open = false; root.pick-version(v); } }
+        }
+        if Menu.kind == "licenses": VerticalLayout { spacing: 2px; for l in root.licenses: MenuItem { text: l; text-color: l == root.license-current ? P.accent-hover : P.text; clicked => { Menu.open = false; root.pick-license(l); } } }
         if Menu.kind == "game": MenuItem { text: Menu.flag-a ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.open = false; root.toggle-favorite(Menu.arg); } }
         if Menu.kind == "options": MenuItem { text: "Scan and Repair"; enabled: root.repair-enabled; clicked => { Menu.open = false; root.scan-repair(); } }
         if Menu.kind == "options": MenuItem { text: "Check for Updates"; enabled: root.check-enabled; clicked => { Menu.open = false; root.check-updates(); } }

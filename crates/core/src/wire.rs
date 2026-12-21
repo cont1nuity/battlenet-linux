@@ -122,6 +122,11 @@ impl Writer {
         self.varint_raw(v);
     }
 
+    pub(crate) fn fixed64(&mut self, field: u32, v: u64) {
+        self.varint_raw(u64::from(field) << 3 | 1);
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub(crate) fn bytes(&mut self, field: u32, b: &[u8]) {
         self.varint_raw(u64::from(field) << 3 | 2);
         self.varint_raw(b.len() as u64);

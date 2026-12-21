@@ -28,6 +28,8 @@ pub(crate) enum Msg {
     Account(String, Result<Option<String>, String>),
     Icon(String, Option<crate::icons::RawIcon>),
     GameSvg(String, Vec<u8>),
+    /// The articles on a game's news page, by the page's name; None when it could not be read.
+    News(String, Option<Vec<crate::news::NewsItem>>),
     Avatar(u32, Option<crate::icons::RawIcon>),
     Web(crate::web::WebEvent),
     Gifts(Result<usize, String>),
@@ -102,6 +104,8 @@ pub(crate) struct AddForm {
     pub(crate) info_busy: bool,
     /// The dialog's locale/package/folder fields already show `info`.
     pub(crate) info_applied: std::cell::Cell<bool>,
+    /// Where the other versions of the game are: the new one goes next to them.
+    pub(crate) sibling_root: Option<PathBuf>,
 }
 
 pub(crate) struct InstallRequest {
@@ -156,7 +160,15 @@ pub(crate) struct App {
     /// Games waiting for the chat connection to make their login token: name, the game's program code, since when, why.
     pub(crate) token_wait: Vec<(String, u64, Instant, Wanted)>,
     /// Sidebar groups folded shut.
-    pub(crate) collapsed: HashSet<String>,
+    /// The library on the Games tab: 0 everything, 1 installed, 2 favorites; and the words it is searched for.
+    pub(crate) lib_filter: i32,
+    pub(crate) lib_search: String,
+    /// A version of the selected game's family that is not set up: (the selected game, the version's product). Its page
+    /// offers to install it next to the others.
+    pub(crate) virtual_version: Option<(String, String)>,
+    /// What the service says about each game account (by number), and when it was last asked.
+    pub(crate) account_status: HashMap<u64, Result<social::AccountStatus, String>>,
+    account_asked: HashMap<u64, Instant>,
     /// The game whose settings are open in the settings dialog.
     pub(crate) gs_open: Option<String>,
     pub(crate) tray: Option<crate::tray::TrayHandle>,
@@ -166,7 +178,6 @@ pub(crate) struct App {
     pub(crate) avatar_images: HashMap<u32, slint::Image>,
     avatar_asked: HashSet<u32>,
     web: Option<crate::web::WebProc>,
-    web_frames: crate::web::FrameSlot,
     /// Who is waiting for a login ticket the service was asked to make. Tickets work once, so each sign-in gets its own.
     ticket_wants: std::collections::VecDeque<TicketFor>,
     /// A ticket for the web helper's start, never shown or logged.
@@ -177,6 +188,12 @@ pub(crate) struct App {
     web_ctx: Option<WebCtx>,
     shop_url: Option<String>,
     news_url: Option<String>,
+    /// The news page of the selected game: its name on the site, the articles found, and when they were asked for.
+    pub(crate) news_slug: Option<String>,
+    pub(crate) news_items: Vec<crate::news::NewsItem>,
+    news_busy: bool,
+    news_ok: bool,
+    news_at: Option<Instant>,
     pub(crate) web_url: String,
     pub(crate) web_loading: bool,
     pub(crate) web_nav: (bool, bool),
@@ -184,15 +201,12 @@ pub(crate) struct App {
     web_size: (f32, f32, f32),
     web_idle_since: Option<Instant>,
     web_started: bool,
-    /// The helper draws into a window of its own that is moved into ours.
-    pub(crate) web_embedded: bool,
-    web_xid: Option<u32>,
-    embed: Option<crate::embed::Embedded>,
     /// Where the page area is, in the window's logical pixels.
     pub(crate) web_geom: Option<(f32, f32, f32, f32)>,
-    embed_show: bool,
-    // Repaints still to come after the page window moved: the window system may not have settled at the first.
-    repaints: u8,
+    /// The page shows (it does not while something is drawn over it).
+    web_shown: bool,
+    /// The pointer the page asked for, as a number the window understands (see `cursor_code`).
+    pub(crate) web_cursor: i32,
     /// The avatar picker, while it is open: the avatars on offer and the game shown.
     pub(crate) picker: Option<(crate::avatars::Catalog, usize)>,
     /// An avatar change waiting to show up in the account's own presence.
@@ -234,6 +248,24 @@ pub(crate) fn state_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("bnet-client")
+}
+
+/// The window's number (see `Web.cursor`) for a CSS cursor name.
+fn cursor_code(name: &str) -> i32 {
+    match name {
+        "pointer" => 1,
+        "text" | "vertical-text" => 2,
+        "wait" | "progress" => 3,
+        "not-allowed" | "no-drop" => 4,
+        "grab" => 5,
+        "grabbing" => 6,
+        "move" | "all-scroll" => 7,
+        "crosshair" => 8,
+        "help" => 9,
+        "col-resize" | "ew-resize" => 10,
+        "row-resize" | "ns-resize" => 11,
+        _ => 0,
+    }
 }
 
 pub(crate) fn human_bytes(b: f64) -> String {
@@ -374,7 +406,11 @@ impl App {
             chat_filter: String::new(),
             pop_filter: String::new(),
             token_wait: Vec::new(),
-            collapsed: HashSet::new(),
+            lib_filter: 0,
+            lib_search: String::new(),
+            virtual_version: None,
+            account_status: HashMap::new(),
+            account_asked: HashMap::new(),
             gs_open: None,
             tray,
             tray_rx,
@@ -383,25 +419,26 @@ impl App {
             avatar_images: HashMap::new(),
             avatar_asked: HashSet::new(),
             web: None,
-            web_frames: Default::default(),
             ticket_wants: Default::default(),
             web_ticket: None,
             web_has_ticket: false,
             web_ctx: None,
             shop_url: None,
             news_url: None,
+            news_slug: None,
+            news_items: Vec::new(),
+            news_busy: false,
+            news_ok: false,
+            news_at: None,
             web_url: String::new(),
             web_loading: false,
             web_nav: (false, false),
             web_size: (0.0, 0.0, 1.0),
             web_idle_since: None,
             web_started: false,
-            web_embedded: false,
-            web_xid: None,
-            embed: None,
             web_geom: None,
-            embed_show: false,
-            repaints: 0,
+            web_shown: false,
+            web_cursor: 0,
             picker: None,
             avatar_wait: None,
             diag_due: None,
@@ -419,7 +456,6 @@ impl App {
         }
         let send = app.sender();
         app.avatar_tx = Some(crate::avatars::spawn(move |id, icon| send(Msg::Avatar(id, icon))));
-        app.selected = app.ordered_games().first().cloned();
         for name in app.cfg.games.keys().cloned().collect::<Vec<_>>() {
             app.check(&name);
         }
@@ -569,19 +605,75 @@ impl App {
                 });
             });
         }
-        // The key art behind the page of the selected game, fetched once per game.
-        if let Some(product) = self.selected.as_ref().and_then(|n| self.cfg.games.get(n)).map(|g| g.product.clone())
-            && bnet_core::catalog::background_url(&product).is_some()
-            && self.icon_requested.insert(format!("bg:{product}"))
-        {
-            let send = self.sender();
-            std::thread::spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-                rt.block_on(async move {
-                    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
-                    send(Msg::Icon(format!("bg:{product}"), crate::icons::background(&client, &product).await));
+        // What the official launcher shows: a poster for every game on the library, and for the games set up here the
+        // small icon and, for the selected one, the art of its page.
+        if self.avatar_tx.is_some() {
+            use crate::official::Want;
+            let mut jobs: Vec<(String, Want)> = Vec::new();
+            for f in bnet_core::catalog::families() {
+                if self.icon_requested.insert(format!("card:{f}")) {
+                    jobs.push((f.to_string(), Want { card: true, ..Want::default() }));
+                }
+            }
+            for g in self.cfg.games.values() {
+                if self.icon_requested.insert(format!("official:{}", g.product)) {
+                    jobs.push((g.product.clone(), Want { icon: true, ..Want::default() }));
+                }
+            }
+            if let Some(product) = self.page_product()
+                && self.icon_requested.insert(format!("panel:{product}"))
+            {
+                jobs.push((product, Want { page: true, ..Want::default() }));
+            }
+            if !jobs.is_empty() {
+                let send = self.sender();
+                std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                    rt.block_on(async move {
+                        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                        for (product, want) in jobs {
+                            let art = crate::official::fetch(&client, &product, want).await;
+                            if want.card {
+                                send(Msg::Icon(format!("card:{product}"), art.card));
+                            }
+                            if want.icon
+                                && let Some(svg) = art.icon
+                            {
+                                send(Msg::GameSvg(format!("official:{product}"), svg));
+                            }
+                            if want.page {
+                                send(Msg::Icon(format!("panel:{product}"), art.panel));
+                                send(Msg::Icon(format!("logo:{product}"), art.logo));
+                            }
+                        }
+                    });
                 });
-            });
+            }
+        }
+        // The news of the selected game: asked for when it is selected and again after a quarter of an hour.
+        if let Some(slug) = self.selected.as_ref().and_then(|n| self.cfg.games.get(n)).map(|g| crate::news::slug(&g.product)) {
+            if self.news_slug.as_deref() != Some(slug) {
+                self.news_slug = Some(slug.to_string());
+                self.news_items.clear();
+                self.news_ok = false;
+                self.news_at = None;
+                self.icons.retain(|k, _| !k.starts_with("news:"));
+                self.icon_requested.retain(|k| !k.starts_with("news:"));
+            }
+            let wait = Duration::from_secs(if self.news_ok { 15 * 60 } else { 60 });
+            if !self.news_busy && self.news_at.is_none_or(|t| t.elapsed() > wait) {
+                self.news_busy = true;
+                self.news_at = Some(Instant::now());
+                let (base, send, slug) = (self.news_home(), self.sender(), slug.to_string());
+                std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                    rt.block_on(async move {
+                        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                        let items = crate::news::fetch(&client, &base, &slug).await;
+                        send(Msg::News(slug, items));
+                    });
+                });
+            }
         }
         // The launcher's own icon is the same everywhere: title bar, window, tray, desktop entry and the AppImage.
         if self.app_icon.is_none()
@@ -861,6 +953,17 @@ impl App {
     }
 
     /// The news site in the language of the main game's region.
+    /// What the news area says while there is nothing to show in it.
+    pub(crate) fn news_status(&self) -> &'static str {
+        if !self.news_items.is_empty() {
+            ""
+        } else if self.news_busy || self.news_at.is_none() {
+            "Loading the news..."
+        } else {
+            "The news could not be loaded."
+        }
+    }
+
     pub(crate) fn news_home(&self) -> String {
         let locale = match self.cfg.settings_of("wow").region.to_lowercase().as_str() {
             "us" => "en-us",
@@ -885,17 +988,38 @@ impl App {
         }
         let send = self.sender();
         let ticket = self.web_ticket.take();
-        // Under X11 the page gets a window of its own inside ours (smooth, drawn by the graphics card); otherwise pictures are streamed.
-        let embed = crate::x11_embed();
-        match crate::web::WebProc::spawn(&helper, url, ticket.as_ref().map(social::Secret::expose), &profile, embed, self.web_frames.clone(), move |e| send(Msg::Web(e))) {
+        // The page is drawn by the helper on the graphics card and shown on a subsurface of this window.
+        use slint::winit_030::WinitWindowAccessor;
+        let Some((display, surface)) = self.win.upgrade().and_then(|w| w.window().with_winit_window(crate::wlweb::handles_of).flatten()) else {
+            login::note_chat("could not start the web view: the launcher's window is not a Wayland window");
+            return;
+        };
+        let (presenter, support) = match crate::wlweb::Presenter::new(display, surface, {
+            let weak = self.win.clone();
+            Box::new(move || {
+                let weak = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak.upgrade() {
+                        w.window().request_redraw();
+                    }
+                });
+            })
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                login::note_chat(&format!("could not start the web view: {e:#}"));
+                return;
+            }
+        };
+        let log = std::fs::File::create(login::logs_dir().join("web.log")).map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from);
+        match crate::web::WebProc::spawn(&helper, url, ticket.as_ref().map(social::Secret::expose), &profile, presenter, &support, log, move |e| send(Msg::Web(e))) {
             Ok(p) => {
                 let (w, h, s) = self.web_size;
                 if w > 0.0 {
-                    p.command(format!("size {} {} {s}", (w * s) as i32, (h * s) as i32));
+                    p.command(format!("size {} {} {s}", w.round() as i32, h.round() as i32));
                 }
                 self.web = Some(p);
                 self.web_has_ticket = ticket.is_some();
-                self.web_embedded = embed;
                 self.web_ctx = Some(ctx);
                 self.web_started = true;
             }
@@ -906,62 +1030,41 @@ impl App {
     fn forget_web(&mut self) {
         self.web = None;
         self.web_ctx = None;
-        self.web_xid = None;
-        self.embed = None;
-        self.web_embedded = false;
+        self.web_shown = false;
     }
 
-    /// Keeps the helper's window where the page area is, and out of the way while something is drawn over it.
+    /// Keeps the page on the page area of the window, and out of the way while something is drawn over it.
     pub(crate) fn embed_tick(&mut self, show: bool) {
-        let (Some(xid), Some(win)) = (self.web_xid, self.win.upgrade()) else { return };
         use slint::winit_030::WinitWindowAccessor;
-        if self.embed.is_none() {
-            let Some(parent) = win.window().with_winit_window(crate::embed::x11_window_of).flatten() else { return };
-            match crate::embed::Embedded::attach(parent, xid) {
-                Ok(e) => {
-                    self.embed = Some(e);
-                    self.web_command("show".into());
-                }
-                Err(e) => {
-                    login::note_chat(&format!("web view: {e:#}"));
-                    self.web_xid = None;
-                    return;
-                }
-            }
+        // A page nobody sees should not draw (a carousel would keep the graphics card busy).
+        if show != self.web_shown {
+            self.web_command(format!("visible {}", u8::from(show)));
         }
-        if self.repaints > 0 {
-            self.repaints -= 1;
-            let web = win.global::<crate::Web>();
-            web.set_flip(!web.get_flip());
+        self.web_shown = show;
+        let (Some(p), Some(win)) = (&self.web, self.win.upgrade()) else { return };
+        // A window that was hidden and shown again is a new surface.
+        if let Some((_, surface)) = win.window().with_winit_window(crate::wlweb::handles_of).flatten() {
+            p.presenter.set_parent(surface);
         }
-        self.embed_show = show;
         self.embed_place();
     }
 
-    /// Moves the page window to the page area. Called as soon as the area changes, so the two never disagree for a frame.
+    /// Puts the page on the page area. Called as soon as the area changes, so the two never disagree for a frame.
     pub(crate) fn embed_place(&mut self) {
-        let Some(win) = self.win.upgrade() else { return };
-        let scale = win.window().scale_factor();
-        let (Some(e), Some((x, y, w, h))) = (self.embed.as_mut(), self.web_geom) else { return };
-        let rect = ((x * scale).round() as i32, (y * scale).round() as i32, (w * scale).round() as u32, (h * scale).round() as u32);
-        let was = e.visible();
-        if let Err(err) = e.set(rect, self.embed_show && w > 1.0 && h > 1.0) {
-            login::note_chat(&format!("web view: {err:#}"));
-        }
-        if was != e.visible() {
-            // The window system draws nothing under the page window, so whatever it covered or uncovered is stale; the
-            // window background changes with the flip, which makes the whole window repaint.
-            let web = win.global::<crate::Web>();
-            web.set_flip(!web.get_flip());
-            self.repaints = 5;
+        let (Some(p), Some(win), Some((x, y, w, h))) = (&self.web, self.win.upgrade(), self.web_geom) else { return };
+        let place = crate::wlweb::Place { x: x.round() as i32, y: y.round() as i32, w: w.round().max(0.0) as u32, h: h.round().max(0.0) as u32 };
+        if p.presenter.set(place, self.web_shown) {
+            // The position takes effect with the window's own next frame.
+            win.window().request_redraw();
         }
     }
 
+    /// The page area got a size, in logical pixels, on a screen of `scale`.
     pub(crate) fn web_resized(&mut self, w: f32, h: f32, scale: f32) {
+        let before = self.web_size;
         self.web_size = (w, h, scale);
-        // The embedded page window is resized by the launcher itself and follows through the window system.
-        if let (Some(p), true, false) = (&self.web, w > 0.0 && h > 0.0, self.web_embedded) {
-            p.command(format!("size {} {} {scale}", (w * scale) as i32, (h * scale) as i32));
+        if let (Some(p), true, true) = (&self.web, w > 0.0 && h > 0.0, (w.round(), h.round(), scale) != (before.0.round(), before.1.round(), before.2)) {
+            p.command(format!("size {} {} {scale}", w.round() as i32, h.round() as i32));
         }
     }
 
@@ -1048,19 +1151,6 @@ impl App {
         self.save();
     }
 
-    /// Moves a favorite to another place in the list shown (the favorites of games that are no longer there are kept at the end).
-    pub(crate) fn move_favorite(&mut self, from: usize, to: usize) {
-        let (mut shown, gone): (Vec<String>, Vec<String>) = self.cfg.settings.favorites.iter().cloned().partition(|n| self.cfg.games.contains_key(n));
-        if from >= shown.len() || to >= shown.len() || from == to {
-            return;
-        }
-        let name = shown.remove(from);
-        shown.insert(to, name);
-        shown.extend(gone);
-        self.cfg.settings.favorites = shown;
-        self.save();
-    }
-
     /// Who is logged in for this game; one login covers every game.
     pub(crate) fn account(&self, name: &str) -> Option<login::Saved> {
         self.cfg.games.get(name).and_then(|g| login::account_login(g, name))
@@ -1133,7 +1223,6 @@ impl App {
 
     pub(crate) fn drain(&mut self) -> bool {
         let mut any = false;
-        let mut frame: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>> = None;
         // Chat did not answer in time: make the login with a sign-in of its own.
         for (name, _, _, wanted) in take_where(&mut self.token_wait, |w| w.2.elapsed() > Duration::from_secs(20)) {
             self.token_ready(&name, wanted, None);
@@ -1269,8 +1358,9 @@ impl App {
                     }
                 }
                 Msg::Web(e) => match e {
-                    crate::web::WebEvent::FrameReady => frame = self.web_frames.lock().ok().and_then(|mut s| s.take()),
                     crate::web::WebEvent::Ignored => {}
+                    crate::web::WebEvent::Log(l) => login::note_chat(&format!("web view: {l}")),
+                    crate::web::WebEvent::Cursor(c) => self.web_cursor = cursor_code(&c),
                     crate::web::WebEvent::Url(u) => {
                         match self.web_ctx {
                             Some(WebCtx::Shop) => self.shop_url = Some(u.clone()).filter(|u| u.contains("shop.battle.net")),
@@ -1285,7 +1375,6 @@ impl App {
                     crate::web::WebEvent::Loading(l) => self.web_loading = l,
                     crate::web::WebEvent::Nav { back, forward } => self.web_nav = (back, forward),
                     crate::web::WebEvent::Exited => self.forget_web(),
-                    crate::web::WebEvent::Xid(x) => self.web_xid = Some(x),
                 },
                 Msg::Avatar(id, img) => {
                     if let Some(img) = img {
@@ -1344,6 +1433,35 @@ impl App {
                     st.lookup_busy = false;
                     if let Err(e) = r {
                         self.error = Some(e);
+                    }
+                }
+                Msg::News(slug, items) => {
+                    self.news_busy = false;
+                    if self.news_slug.as_deref() == Some(slug.as_str()) {
+                        self.news_ok = items.is_some();
+                        let items = items.unwrap_or_default();
+                        // The carousel's pictures are big, the others small.
+                        let jobs: Vec<(String, String, u32)> = items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, i)| !i.thumb.is_empty())
+                            .map(|(n, i)| if n < 3 { (format!("news:{}:big", i.id), i.thumb.clone(), 960) } else { (format!("news:{}", i.id), i.thumb.clone(), 400) })
+                            .filter(|(key, _, _)| self.icon_requested.insert(key.clone()))
+                            .collect();
+                        self.news_items = items;
+                        if !jobs.is_empty() {
+                            let send = self.sender();
+                            std::thread::spawn(move || {
+                                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                                rt.block_on(async move {
+                                    crate::news::prune();
+                                    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                                    for (key, url, width) in jobs {
+                                        send(Msg::Icon(key, crate::news::thumb(&client, &url, width).await));
+                                    }
+                                });
+                            });
+                        }
                     }
                 }
                 Msg::NotInstalled(n) => self.states.entry(n).or_default().check = Check::NotInstalled,
@@ -1407,6 +1525,12 @@ impl App {
                             self.web_started = false;
                         }
                     }
+                    if let social::Event::AccountStatus { id, status } = &e {
+                        if let Err(m) = status {
+                            login::note_chat(&format!("account status of {id}: {m}"));
+                        }
+                        self.account_status.insert(*id, status.clone());
+                    }
                     chat_log(&e);
                     if let social::Event::Whisper(m) = &e
                         && m.from != self.chat.own_id
@@ -1427,11 +1551,6 @@ impl App {
                     }
                 }
             }
-        }
-        if let (Some(buf), Some(win)) = (frame, self.win.upgrade()) {
-            let web = win.global::<crate::Web>();
-            web.set_frame(slint::Image::from_rgba8(buf));
-            web.set_has_frame(true);
         }
         any
     }
@@ -1819,6 +1938,55 @@ impl App {
         self.chat.dirty = true;
         let send = self.sender();
         std::thread::spawn(move || send(Msg::SocialCreds(login::chat_credentials(&game).map(|c| social::Credentials { renew: true, ..c }).map_err(|e| format!("{e:#}")))));
+    }
+
+    /// Every version of a game family the version list shows: its title, the game it is set up as (if it is), its product.
+    pub(crate) fn version_entries(&self, family: &str) -> Vec<(String, Option<String>, String)> {
+        use bnet_core::catalog::{family_id, game_title as title_of};
+        let ordered = self.ordered_games();
+        let mut out: Vec<(String, Option<String>, String)> = Vec::new();
+        for p in bnet_core::catalog::family_products(family) {
+            match ordered.iter().find(|n| self.cfg.games[*n].product == p) {
+                Some(n) => out.push((crate::ui::game_title(self, n, p), Some(n.clone()), p.to_string())),
+                None => out.push((title_of(p, None), None, p.to_string())),
+            }
+        }
+        // Versions set up here that the list above does not know (test realms and the like).
+        for n in &ordered {
+            let g = &self.cfg.games[n];
+            if family_id(&g.product) == family && !out.iter().any(|(_, _, p)| *p == g.product) {
+                out.push((crate::ui::game_title(self, n, &g.product), Some(n.clone()), g.product.clone()));
+            }
+        }
+        out
+    }
+
+    /// The product whose page is shown: a version waiting to be installed, else the selected game's.
+    pub(crate) fn page_product(&self) -> Option<String> {
+        let name = self.selected.as_ref().filter(|n| self.cfg.games.contains_key(*n))?;
+        let game = &self.cfg.games[name];
+        match &self.virtual_version {
+            Some((n, p)) if n == name && !self.version_entries(bnet_core::catalog::family_id(&game.product)).iter().any(|(_, g, q)| q == p && g.is_some()) => Some(p.clone()),
+            _ => Some(game.product.clone()),
+        }
+    }
+
+    /// Asks the service about the accounts of the selected game's login, when the chat connection is up.
+    pub(crate) fn request_account_status(&mut self) {
+        if self.social.is_none() || !matches!(self.chat.link, crate::chat::Link::Online) {
+            return;
+        }
+        let Some(name) = self.selected.clone() else { return };
+        let Some(saved) = self.account(&name) else { return };
+        let Ok((_, region)) = bnet_core::bgs::endpoint(&saved.region) else { return };
+        let program = bnet_core::bgs::program_code(if saved.key.is_empty() { "WoW" } else { &saved.key });
+        for l in &saved.licenses {
+            if self.account_asked.get(&l.id).is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+                continue;
+            }
+            self.account_asked.insert(l.id, Instant::now());
+            self.chat_send(social::Command::AccountStatus { id: l.id, program, region });
+        }
     }
 
     pub(crate) fn chat_send(&self, c: social::Command) {

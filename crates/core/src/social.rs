@@ -11,6 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+/// The account service the app itself asks for the state of a game account (method 31).
+const SVC_ACCOUNT: u32 = 0x62da_0891;
 const SVC_FRIENDS: u32 = 0x5869_be8c;
 const SVC_FRIENDS_LISTENER: [u32; 2] = [0xdbc0_1a89, 0xf36d_2a3c];
 const SVC_PRESENCE: u32 = 0x138d_200c;
@@ -146,6 +148,44 @@ pub enum Event {
     Offline { reason: String, retrying: bool },
     /// The login token the service made for a game, answering `Command::GameToken`.
     GameToken { title: u64, token: Result<Secret, String> },
+    /// What the service says about a game account, answering `Command::AccountStatus`.
+    AccountStatus { id: u64, status: Result<AccountStatus, String> },
+}
+
+/// Whether a game account may play, and how long its game time lasts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountStatus {
+    pub banned: bool,
+    pub suspended: bool,
+    pub locked: bool,
+    pub suspension_expires: Option<u64>,
+    pub unlimited_time: bool,
+    pub subscription: bool,
+    pub recurring: bool,
+    /// When the game time or subscription runs out, as the service counts it (seconds, milliseconds or microseconds).
+    pub play_time_expires: Option<u64>,
+}
+
+impl AccountStatus {
+    /// Reads the `GetGameAccountState` answer.
+    fn parse(body: &[u8]) -> Result<AccountStatus> {
+        let state = Msg::parse(body)?.opt_message(1)?.unwrap_or_default();
+        let flag = |m: &Msg, n: u32| m.opt_uint(n).map(|v| v.unwrap_or(0) != 0);
+        let mut s = AccountStatus::default();
+        if let Some(g) = state.opt_message(3)? {
+            s.suspended = flag(&g, 4)?;
+            s.banned = flag(&g, 5)?;
+            s.suspension_expires = g.opt_uint(6)?.filter(|t| *t > 0);
+            s.locked = flag(&g, 8)?;
+        }
+        if let Some(t) = state.opt_message(2)? {
+            s.unlimited_time = flag(&t, 3)?;
+            s.play_time_expires = t.opt_uint(5)?.filter(|t| *t > 0);
+            s.subscription = flag(&t, 6)?;
+            s.recurring = flag(&t, 7)?;
+        }
+        Ok(s)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +210,8 @@ pub enum Command {
     SetStatus(Status),
     /// Ask for a login token for a game (its program code), as the app does before it starts one.
     GameToken { title: u64 },
+    /// Ask whether a game account (id, program code, region number) is banned, locked or out of game time.
+    AccountStatus { id: u64, program: u64, region: u64 },
     Stop,
 }
 
@@ -348,6 +390,7 @@ enum Pending {
     SendWhisper { peer: u64 },
     History { peer: u64 },
     GameToken { title: u64 },
+    AccountStatus { id: u64 },
     Favorite { id: u64, on: bool },
     Note { id: u64, note: String },
     /// A presence subscription for these accounts; `split` when it is already the small retry.
@@ -826,6 +869,21 @@ async fn command<W: AsyncWrite + Unpin>(c: &mut Conn<W>, cmd: Command) -> Result
             c.call(SVC_PRESENCE, 6, &w.0, Pending::Silent("status change")).await
         }
         Command::GameToken { title } => c.call(SVC_AUTHENTICATION, 3, &uid_body(1, title), Pending::GameToken { title }).await,
+        Command::AccountStatus { id, program, region } => {
+            let mut w = Writer::default();
+            // The game account as an entity: kind 2, the region and the program in the high half, its number in the low.
+            w.message(2, |e| {
+                e.fixed64(1, 0x0200_0000_0000_0000 | region << 32 | program);
+                e.fixed64(2, id);
+            });
+            // Ask for the level, the game time and the status.
+            w.message(10, |o| {
+                o.varint(2, 1);
+                o.varint(3, 1);
+                o.varint(4, 1);
+            });
+            c.call(SVC_ACCOUNT, 31, &w.0, Pending::AccountStatus { id }).await
+        }
         Command::Stop => Ok(()),
     }
 }
@@ -892,6 +950,10 @@ async fn response<W: AsyncWrite + Unpin>(c: &mut Conn<W>, p: Pending, status: u6
                     .ok_or_else(|| "the service returned an unusable game login".to_string())
             };
             emit(Event::GameToken { title, token });
+        }
+        Pending::AccountStatus { id } => {
+            let status = if status != 0 { Err(format!("status {status}")) } else { AccountStatus::parse(body).map_err(|e| format!("{e:#}")) };
+            emit(Event::AccountStatus { id, status });
         }
         Pending::Session => {
             if status != 0 {
@@ -1274,6 +1336,27 @@ fn whisper_note(me: u64, method: u64, body: &[u8], emit: &(dyn Fn(Event) + Send 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_banned_account_and_its_game_time_are_read_from_the_state() {
+        let mut w = Writer::default();
+        w.message(1, |state| {
+            state.message(2, |t| {
+                t.varint(5, 1_800_000_000);
+                t.varint(6, 1);
+                t.varint(7, 1);
+            });
+            state.message(3, |g| {
+                g.varint(5, 1);
+                g.varint(8, 1);
+            });
+        });
+        let s = AccountStatus::parse(&w.0).unwrap();
+        assert!(s.banned && s.locked && !s.suspended);
+        assert_eq!((s.play_time_expires, s.subscription, s.recurring), (Some(1_800_000_000), true, true));
+        // An answer with nothing in it is an account in good standing.
+        assert_eq!(AccountStatus::parse(&[]).unwrap(), AccountStatus::default());
+    }
+
     use super::*;
     use crate::wire::RESPONSE_SERVICE;
     use tokio::io::{DuplexStream, duplex};

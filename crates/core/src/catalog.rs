@@ -11,6 +11,13 @@ pub struct Entry {
 pub const CATALOG: &[Entry] = &[
     Entry { product: "wow", name: "World of Warcraft", program: "WoW" },
     Entry { product: "wow_classic", name: "World of Warcraft Classic", program: "WoW" },
+    Entry { product: "wow_classic_era", name: "World of Warcraft Classic Era", program: "WoW" },
+    Entry { product: "wow_anniversary", name: "World of Warcraft Classic Anniversary", program: "WoW" },
+    Entry { product: "wowf", name: "World of Warcraft: Forever", program: "WoW" },
+    Entry { product: "wowt", name: "World of Warcraft PTR", program: "WoW" },
+    Entry { product: "wowxptr", name: "World of Warcraft Test", program: "WoW" },
+    Entry { product: "wow_classic_ptr", name: "World of Warcraft Classic PTR", program: "WoW" },
+    Entry { product: "wow_classic_era_ptr", name: "World of Warcraft Classic Era PTR", program: "WoW" },
     Entry { product: "fenris", name: "Diablo IV", program: "Fen" },
     Entry { product: "d3", name: "Diablo III", program: "D3" },
     Entry { product: "osi", name: "Diablo II: Resurrected", program: "OSI" },
@@ -90,6 +97,19 @@ pub fn family_name(id: &str) -> &str {
     if id == "wow" { "World of Warcraft" } else { display_name(id) }
 }
 
+/// The versions of a game that are offered even when none is installed: every WoW the Battle.net app offers, or the game itself.
+pub fn family_products(family: &str) -> Vec<&'static str> {
+    match family {
+        "wow" => vec!["wow", "wow_classic", "wow_classic_era", "wow_anniversary", "wowf", "wowt", "wowxptr", "wow_classic_ptr", "wow_classic_era_ptr"],
+        _ => CATALOG.iter().filter(|e| e.product == family).map(|e| e.product).collect(),
+    }
+}
+
+/// A version for testing (test realms and betas) rather than the live game.
+pub fn is_test_realm(product: &str) -> bool {
+    matches!(product, "wowt" | "wowxptr") || product.ends_with("_ptr") || product.ends_with("_beta")
+}
+
 /// Every game the launcher knows, WoW first.
 pub fn families() -> Vec<&'static str> {
     CATALOG.iter().map(|e| family_id(e.product)).fold(Vec::new(), |mut v, f| {
@@ -131,25 +151,6 @@ pub fn icon_url(product: &str) -> Option<&'static str> {
         "w1r" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt48638c7680ef18e5/6722c0891dee47f43a0cdd08/game_icon_w1r.svg",
         "anbs" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt989ffb415ea874fa/6081aad335bb4d0cbd9c064b/D_Immortal_Icon.svg",
         "rtro" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt8afa8b478d33ba78/60300f9602ccfb4d0f6720b1/icon_game_BlizzardArcade.svg",
-        _ => return None,
-    })
-}
-
-/// Blizzard's key art for a game's page, as the shop shows it (textless where there is one): the same public CDN as the
-/// icons. None for a game without a picture here; its page keeps the plain gradient.
-pub fn background_url(product: &str) -> Option<&'static str> {
-    Some(match product {
-        // Every WoW version shares one picture.
-        p if family_id(p) == "wow" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/bltb5a24e5ab1e2cfb0/6a88e3589b942efdb6f74110/wow-thumbnail-homepage.jpg",
-        "fenris" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt8de255bf153ad1e2/63d0275cd791066264c678f4/en_D4_pre-purchase_blog_1920x1080_Primary_TS01.jpg",
-        "d3" => "https://catalog.blzstatic.com/f96/8d92f4d8bd316d3787f02d8a86935d6a-Store_Product_960x540_D3.jpg",
-        "w3" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt66c211421d2c5495/6a7e66d8dee8846a67cba6fa/WC_Rebirth_Announce_BnetShop_ComparsionCard_Reforged_1920x1080.png",
-        "w1r" => "https://catalog.blzstatic.com/7d/405b3c58ecc70c495dcf4b333cdd9e01-WC01_keyArt_finalcopy.png",
-        "s2" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt4b6d6857f147a6de/61254804841f180993fedb61/6885-32192.png",
-        "s1" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt03d69a4563a6ae63/6a34b50f799ece2cb2da248c/9458-28298.jpg",
-        "pro" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt2477dcaf4ebd440c/blt45586c965db08717/6823abc24dee72d806fff5e2/OpenGraph.jpg",
-        "hero" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt73de967d17ca81ca/67db7dea931b380b4c76239a/Hanamura_Loading_Screen7.png",
-        "hsb" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt5a3d84e1d0b2bbcf/662aea9f842cecfd4fd95327/HS_Key_Art_SG2.png",
         _ => return None,
     })
 }
@@ -231,9 +232,6 @@ mod tests {
     fn slugs_and_names() {
         assert_eq!(slug("Diablo II: Resurrected"), "diablo-ii-resurrected");
         assert_eq!(display_name("fenris"), "Diablo IV");
-        assert!(["wowt", "wow_classic", "wow_classic_era", "wowf", "wow_beta"].iter().all(|p| background_url(p) == background_url("wow") && background_url(p).is_some()), "every WoW shares the art");
-        // A game without key art keeps the gradient on its page.
-        assert!(CATALOG.iter().filter_map(|e| background_url(e.product)).all(|u| u.starts_with("https://")));
         assert_eq!(display_name("nope"), "nope");
         assert_eq!((product_label("wow").as_str(), product_label("wowf").as_str(), product_label("fenris").as_str(), product_label("nope").as_str()), ("Retail", "Forever", "Diablo IV", "nope"));
         assert_eq!(game_title("wow", Some("12.1.7.71586")), "WoW: Midnight");
@@ -245,7 +243,9 @@ mod tests {
         assert_eq!(game_title("fenris", None), "Diablo IV");
         assert_eq!((family_id("wow_classic_era"), family_id("fenris"), family_name("wow")), ("wow", "fenris", "World of Warcraft"));
         assert_eq!(families()[..2], ["wow", "fenris"]);
-        assert_eq!(families().len(), CATALOG.len() - 1);
+        assert_eq!(families().iter().filter(|f| **f == "wow").count(), 1, "every WoW is one family");
+        assert!(families().len() < CATALOG.len());
+        assert!(is_test_realm("wow_classic_era_ptr") && is_test_realm("wowt") && !is_test_realm("wow_classic_era") && !is_test_realm("wowf"));
         let mut ids: Vec<_> = CATALOG.iter().map(|e| e.product).collect();
         ids.sort_unstable();
         ids.dedup();
