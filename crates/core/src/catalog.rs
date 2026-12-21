@@ -15,7 +15,8 @@ pub const CATALOG: &[Entry] = &[
     Entry { product: "wow_anniversary", name: "World of Warcraft Classic Anniversary", program: "WoW" },
     Entry { product: "wowf", name: "World of Warcraft: Forever", program: "WoW" },
     Entry { product: "wowt", name: "World of Warcraft PTR", program: "WoW" },
-    Entry { product: "wowxptr", name: "World of Warcraft Test", program: "WoW" },
+    Entry { product: "wowxptr", name: "World of Warcraft XPTR", program: "WoW" },
+    Entry { product: "wow_beta", name: "World of Warcraft Beta", program: "WoW" },
     Entry { product: "wow_classic_ptr", name: "World of Warcraft Classic PTR", program: "WoW" },
     Entry { product: "wow_classic_era_ptr", name: "World of Warcraft Classic Era PTR", program: "WoW" },
     Entry { product: "fenris", name: "Diablo IV", program: "Fen" },
@@ -100,7 +101,7 @@ pub fn family_name(id: &str) -> &str {
 /// The versions of a game that are offered even when none is installed: every WoW the Battle.net app offers, or the game itself.
 pub fn family_products(family: &str) -> Vec<&'static str> {
     match family {
-        "wow" => vec!["wow", "wow_classic", "wow_classic_era", "wow_anniversary", "wowf", "wowt", "wowxptr", "wow_classic_ptr", "wow_classic_era_ptr"],
+        "wow" => vec!["wow", "wow_classic", "wow_classic_era", "wow_anniversary", "wowf", "wowt", "wowxptr", "wow_beta", "wow_classic_ptr", "wow_classic_era_ptr"],
         _ => CATALOG.iter().filter(|e| e.product == family).map(|e| e.product).collect(),
     }
 }
@@ -207,7 +208,7 @@ pub fn game_title(product: &str, version: Option<&str>) -> String {
         "wow_classic_era" => "Classic Era",
         "wowf" => "Forever",
         "wowt" => "PTR",
-        "wowxptr" => "Test",
+        "wowxptr" => "XPTR",
         "wow_beta" => "Beta",
         "wow_classic_ptr" => "Classic PTR",
         "wow_classic_era_ptr" => "Classic Era PTR",

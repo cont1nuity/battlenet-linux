@@ -101,9 +101,35 @@ pub struct Settings {
     pub show_gifts: bool,
     #[serde(default = "yes")]
     pub show_friends: bool,
+    /// What a game's page shows: its news (and the carousel on top of them) and the artwork behind the controls.
+    #[serde(default = "yes")]
+    pub page_news: bool,
+    #[serde(default = "yes")]
+    pub page_featured: bool,
+    #[serde(default = "yes")]
+    pub page_art: bool,
+    /// The versions shown as tiles that wrap into rows, instead of side by side in one row.
+    #[serde(default)]
+    pub page_grid: bool,
+    /// The version and account lists above Play can be left out.
+    #[serde(default = "yes")]
+    pub page_version_box: bool,
+    #[serde(default = "yes")]
+    pub page_account_box: bool,
+    /// How wide a version's tile is, and how tall (0: as tall as the window).
+    #[serde(default = "default_tile_width")]
+    pub tile_width: u32,
+    #[serde(default)]
+    pub tile_height: u32,
+    /// Other versions of the game shown next to the one on the page, by product.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_by_side: Vec<String>,
     /// Fades and slides between states.
     #[serde(default = "yes")]
     pub animations: bool,
+    /// Look for a new version of the launcher now and then, and say so when there is one.
+    #[serde(default = "yes")]
+    pub check_for_updates: bool,
     /// A window with the changes shows up the first time after an update.
     #[serde(default = "yes")]
     pub show_whats_new: bool,
@@ -126,6 +152,10 @@ pub struct Settings {
 
 fn hundred() -> u32 {
     100
+}
+
+fn default_tile_width() -> u32 {
+    250
 }
 
 fn yes() -> bool {
@@ -157,7 +187,17 @@ impl Default for Settings {
             show_news: true,
             show_gifts: true,
             show_friends: true,
+            page_news: true,
+            page_featured: true,
+            page_art: true,
+            page_grid: false,
+            page_version_box: true,
+            page_account_box: true,
+            tile_width: default_tile_width(),
+            tile_height: 0,
+            side_by_side: vec![],
             animations: true,
+            check_for_updates: true,
             show_whats_new: true,
             last_seen_version: String::new(),
             window_width: 0,
@@ -352,6 +392,18 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use super::Settings;
+
+    #[test]
+    fn a_game_page_starts_with_everything_shown_in_one_row_at_the_default_size() {
+        // The same for a new config and for one saved before these settings existed.
+        for s in [Settings::default(), toml::from_str::<Settings>("").unwrap()] {
+            assert!(s.page_news && s.page_featured && s.page_art && s.page_version_box && s.page_account_box);
+            assert!(!s.page_grid && s.side_by_side.is_empty() && s.check_for_updates);
+            assert_eq!((s.tile_width, s.tile_height), (250, 0), "250 wide, as tall as the window");
+        }
+    }
+
     #[test]
     fn old_folder_moves_to_the_new_name_once() {
         let base = std::env::temp_dir().join(format!("bnet-client-migrate-{}", std::process::id()));

@@ -276,7 +276,7 @@ async fn main() -> Result<()> {
                 println!("{n}: now using {acct}");
             }
             println!("current: {}", login::game_account(g)?.unwrap_or_else(|| "(none)".into()));
-            println!("licenses: {}", login::license_names(g, n).join(", "));
+            println!("licenses: {}", login::license_names(g, n, &g.product).join(", "));
         }
         Cmd::Friends { name, watch, history } => {
             let (_, g) = cfg.pick(name.as_deref())?;

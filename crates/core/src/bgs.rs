@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const MAX_FRAMES: usize = 100;
 const MAX_BYTES: usize = 4 * 1_048_576;
 const MAX_LINKS: usize = 100;
-const MAX_LICENSES: usize = 20;
+const MAX_LICENSES: usize = 40;
 
 pub(crate) const SVC_AUTHENTICATION: u32 = 0xc02f_8216;
 pub(crate) const SVC_AUTH_LISTENER: u32 = 0x9da8_116b;
@@ -43,6 +43,8 @@ pub struct Lookup {
     pub account_id: String,
     pub battletag: Option<String>,
     pub licenses: Vec<License>,
+    /// The licenses on the test servers (PTR and betas), listed with the others.
+    pub dev_licenses: Vec<License>,
 }
 
 pub struct Params<'a> {
@@ -69,6 +71,9 @@ pub fn endpoint(region: &str) -> Result<(String, u64)> {
     };
     Ok((format!("{}.actual.battle.net", region.to_lowercase()), id))
 }
+
+/// The region number of the test servers, where the licenses for the PTR and the betas live.
+pub const TEST_REGION: u64 = 98;
 
 
 // ---------- session ----------
@@ -251,15 +256,16 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, p: &Para
         if id == 0 || !seen.insert((id, program, region)) {
             bail!("malformed account list");
         }
-        if program == p.program && region == p.region_id {
-            handles.push((id, raw));
+        if program == p.program && (region == p.region_id || region == TEST_REGION) {
+            handles.push((id, region, raw));
         }
     }
     if handles.len() > MAX_LICENSES {
         bail!("too many accounts");
     }
     let mut licenses = Vec::new();
-    for (id, raw) in handles {
+    let mut dev_licenses = Vec::new();
+    for (id, region, raw) in handles {
         let mut req = Writer::default();
         req.bytes(1, &raw);
         let reply = ses.call(SVC_ACCOUNT, 201, &req.0).await?;
@@ -272,10 +278,12 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, p: &Para
         if !valid_license_name(&name) {
             bail!("unusable account name from the service");
         }
-        licenses.push(License { id, name });
+        if region == TEST_REGION { dev_licenses.push(License { id, name }) } else { licenses.push(License { id, name }) }
     }
-    licenses.sort_by(|a, b| natural_key(&a.name).cmp(&natural_key(&b.name)).then(a.id.cmp(&b.id)));
-    Ok(Lookup { account_id: owner.to_string(), battletag: ses.battletag, licenses })
+    for list in [&mut licenses, &mut dev_licenses] {
+        list.sort_by(|a, b| natural_key(&a.name).cmp(&natural_key(&b.name)).then(a.id.cmp(&b.id)));
+    }
+    Ok(Lookup { account_id: owner.to_string(), battletag: ses.battletag, licenses, dev_licenses })
 }
 
 /// Opens the TLS connection to a region's game-service endpoint.
@@ -394,13 +402,13 @@ mod tests {
         assert_eq!((h.method, h.hash), (108, Some(SVC_ACCOUNT)));
         let mut list = Writer::default();
         list.message(1, |l| {
-            for (id, prog, reg) in [(30, WOW, 2), (10, WOW, 2), (99, WOW, 1), (77, 1_213_670_227, 2), (20, WOW, 2)] {
+            for (id, prog, reg) in [(30, WOW, 2), (10, WOW, 2), (99, WOW, 1), (77, 1_213_670_227, 2), (20, WOW, 2), (40, WOW, TEST_REGION)] {
                 l.bytes(1, &link(id, prog, reg));
             }
         });
         s.write_all(&response(h.token, 0, &list.0)).await.unwrap();
 
-        for _ in 0..3 {
+        for _ in 0..4 {
             let Some((h, body)) = read_request(&mut s).await else { return };
             assert_eq!((h.method, h.hash), (201, Some(SVC_ACCOUNT)));
             let id = Msg::parse(Msg::parse(&body).unwrap().bytes(1).unwrap()).unwrap().uint(1, None).unwrap();
@@ -422,6 +430,8 @@ mod tests {
         assert_eq!(r.account_id, "424242");
         // Sorted by name, only the EU WoW links.
         assert_eq!(r.licenses.iter().map(|l| (l.id, l.name.as_str())).collect::<Vec<_>>(), vec![(10, "WoW1"), (20, "WoW2"), (30, "WoW3")]);
+        // The test servers' licenses come in the same list.
+        assert_eq!(r.dev_licenses.iter().map(|l| (l.id, l.name.as_str())).collect::<Vec<_>>(), vec![(40, "WoW4")]);
     }
 
     #[tokio::test]

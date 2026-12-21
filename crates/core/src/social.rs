@@ -164,6 +164,10 @@ pub struct AccountStatus {
     pub recurring: bool,
     /// When the game time or subscription runs out, as the service counts it (seconds, milliseconds or microseconds).
     pub play_time_expires: Option<u64>,
+    /// A starter or trial account.
+    pub trial: bool,
+    /// The licenses (products and expansions) this game account has.
+    pub licenses: Vec<u64>,
 }
 
 impl AccountStatus {
@@ -172,6 +176,11 @@ impl AccountStatus {
         let state = Msg::parse(body)?.opt_message(1)?.unwrap_or_default();
         let flag = |m: &Msg, n: u32| m.opt_uint(n).map(|v| v.unwrap_or(0) != 0);
         let mut s = AccountStatus::default();
+        if let Some(l) = state.opt_message(1)? {
+            s.trial = flag(&l, 4)?;
+            // Each license is a message whose first field is its number.
+            s.licenses = l.repeated_bytes(10)?.into_iter().filter_map(|b| Msg::parse(b).ok()?.uint(1, None).ok()).collect();
+        }
         if let Some(g) = state.opt_message(3)? {
             s.suspended = flag(&g, 4)?;
             s.banned = flag(&g, 5)?;
@@ -1349,8 +1358,16 @@ mod tests {
                 g.varint(5, 1);
                 g.varint(8, 1);
             });
+            state.message(1, |l| {
+                l.varint(4, 1);
+                for id in [11488, 1106089] {
+                    l.message(10, |lic| lic.varint(1, id));
+                }
+            });
         });
         let s = AccountStatus::parse(&w.0).unwrap();
+        assert!(s.trial);
+        assert_eq!(s.licenses, [11488, 1106089]);
         assert!(s.banned && s.locked && !s.suspended);
         assert_eq!((s.play_time_expires, s.subscription, s.recurring), (Some(1_800_000_000), true, true));
         // An answer with nothing in it is an account in good standing.
