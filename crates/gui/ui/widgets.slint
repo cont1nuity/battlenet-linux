@@ -355,7 +355,13 @@ export component Progress inherits Rectangle {
     in property <string> text;
     height: 26px; border-radius: 3px; background: #1b202a; clip: true;
     Rectangle { x: 0; width: parent.width * clamp(root.value, 0, 1); height: parent.height; background: P.accent; animate width { duration: Motion.medium; easing: ease-out; } }
-    Text { text: root.text; color: white; font-size: 13px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+    // The same text at full size, unseen: its width says how far the shown text has to shrink to fit.
+    full := Text { text: root.text; font-size: 13px * Fonts.scale; opacity: 0; x: 0; y: 0; width: self.preferred-width; }
+    Text {
+        property <length> room: parent.width - 16px;
+        x: 8px; width: self.room; height: parent.height; text: root.text; color: white; horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+        font-size: full.preferred-width > self.room ? 13px * Fonts.scale * self.room / full.preferred-width : 13px * Fonts.scale;
+    }
 }
 
 export struct HelpItem {
