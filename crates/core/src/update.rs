@@ -570,6 +570,17 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
     Ok(())
 }
 
+/// A command line that names an `.exe` below a folder called `folder` (lower case). Only an argument that is a path
+/// counts: a script or an editor that merely mentions both is no game.
+fn runs_from(cmdline: &str, folder: &str) -> bool {
+    let below = format!("/{folder}/");
+    cmdline.split('\0').any(|arg| {
+        let arg = arg.trim_start_matches('"').to_lowercase().replace('\\', "/");
+        let is_path = arg.starts_with('/') || arg.as_bytes().get(1) == Some(&b':');
+        is_path && arg.split_once(&below).is_some_and(|(_, rest)| rest.contains(".exe"))
+    })
+}
+
 /// Pids of Windows processes of this install root (their command line names an .exe under the root's folder name).
 pub fn game_pids(root: &Path) -> Vec<u32> {
     let Some(name) = root.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
@@ -582,8 +593,7 @@ pub fn game_pids(root: &Path) -> Vec<u32> {
         .filter_map(|e| {
             let pid: u32 = e.file_name().to_string_lossy().parse().ok()?;
             let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
-            let s = String::from_utf8_lossy(&cmd).to_lowercase();
-            (s.contains(".exe") && s.contains(&name)).then_some(pid)
+            runs_from(&String::from_utf8_lossy(&cmd), &name).then_some(pid)
         })
         .collect()
 }
@@ -607,12 +617,33 @@ mod tests {
         std::fs::write(root.join(".product.db"), &db.0).unwrap();
         std::fs::create_dir_all(root.join("Data")).unwrap();
         let inst = Install::open(root).unwrap();
-        let game = Game { product: "fenris".into(), root: root.into(), region: "us".into(), prefix: None, runtime: None, launcher: crate::config::Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None };
+        let game = Game { product: "fenris".into(), root: root.into(), region: "us".into(), prefix: None, runtime: None, launcher: crate::config::Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None };
         let v = VersionEntry { region: "us".into(), build_config: "cc".into(), cdn_config: "dd".into(), key_ring: None, build_id: 2, versions_name: "2.0".into(), product_config: None };
         let cdn = CdnEntry { name: "us".into(), path: "tpr/fenris".into(), hosts: vec!["h".into()], servers: vec![], config_path: String::new() };
         rewrite_build_info(&inst, &game, &v, &cdn).unwrap();
         let row = Install::open(root).unwrap().row("fenris").unwrap().clone();
         assert_eq!((row.build_key.as_str(), row.cdn_key.as_str(), row.version.as_str()), ("cc", "dd", "2.0"));
+    }
+
+    #[test]
+    fn only_a_program_in_the_folder_counts_as_the_game() {
+        for game in [
+            "W:\\Games\\Overwatch\\_retail_\\Overwatch.exe\0-uid\0pro",
+            "\"W:\\Games\\Overwatch\\_retail_\\Overwatch.exe\" -uid pro",
+            "python3\0/opt/proton\0waitforexitandrun\0/mnt/Games/Overwatch/_retail_/Overwatch.exe",
+            "c:\\windows\\system32\\steam.exe\0Z:\\mnt\\Games\\Overwatch\\Overwatch Launcher.exe",
+        ] {
+            assert!(runs_from(game, "overwatch"), "{game}");
+        }
+        for other in [
+            "zsh\0-c\0ls /mnt/Games/Overwatch/_retail_/Overwatch.exe",
+            "agent\0--prompt\0overwatch is queued\0tool.exe",
+            "C:\\Battle.net\\Battle.net.exe\0--game=overwatch",
+            "/mnt/Games/Overwatch Dev/tool.exe",
+            "/usr/bin/edit\0/mnt/Games/Overwatch/notes.txt",
+        ] {
+            assert!(!runs_from(other, "overwatch"), "{other}");
+        }
     }
 
     #[test]

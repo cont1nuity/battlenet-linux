@@ -1,12 +1,13 @@
 use slint::ComponentHandle;
-use bnet_core::config::{AfterLaunch, Config, Game, Launcher, config_path};
+use bnet_core::config::{AfterLaunch, Config, DownloadKind, Game, Launcher, UpdateMode, config_path};
 use bnet_core::install::{Install, find_installs_with};
 use bnet_core::throttle::RateLimiter;
 use bnet_core::update::{self, Event, Options};
 use bnet_core::social::{self, Social};
 use bnet_core::{launch, login};
 use crate::chat::Chats;
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::downloads::{self as dl, World};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -91,6 +92,12 @@ pub(crate) struct GameState {
     /// The test servers' licenses were asked for (a development build was opened without any).
     pub(crate) dev_lookup_tried: bool,
     pub(crate) stopping: bool,
+    /// When its download started, so the scheduler knows which is the newest.
+    pub(crate) started: Option<Instant>,
+    /// Its download was told to stop and has not ended yet.
+    pub(crate) cancelling: bool,
+    /// The folder its download writes to, kept so it still counts after the game is removed.
+    pub(crate) download_folder: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -241,6 +248,18 @@ pub(crate) struct App {
     pub(crate) whats_new: Option<String>,
     /// The Battle.net icon, for windows opened later.
     pub(crate) app_icon: Option<crate::icons::RawIcon>,
+    /// Downloads started with start now since the last game started, which run even while "pause while playing" holds
+    /// the rest.
+    pub(crate) forced: Vec<String>,
+    /// Folders of the games found running, the ones this launcher did not start included, and when it last looked.
+    playing_found: Vec<PathBuf>,
+    playing_scanned: Option<Instant>,
+    /// Some game ran when the queue last looked.
+    was_playing: bool,
+    /// Not a preview, which starts no downloads.
+    live: bool,
+    /// The queue as last saved, so a change to it is written.
+    queue_saved: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -347,7 +366,7 @@ fn chat_log(e: &social::Event) {
 
 /// Stands in for a game when there is none: chat and the shop need only the region of the account.
 fn account_game(region: String) -> Game {
-    Game { product: "wow".into(), root: PathBuf::new(), region, prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None }
+    Game { product: "wow".into(), root: PathBuf::new(), region, prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None }
 }
 
 /// Finishes a login with the token: the game's login when there is a game, else the account's alone.
@@ -473,7 +492,16 @@ impl App {
             contributors_asked: false,
             whats_new,
             app_icon: None,
+            forced: Vec::new(),
+            playing_found: Vec::new(),
+            playing_scanned: None,
+            was_playing: false,
+            live,
+            queue_saved: Vec::new(),
         };
+        app.queue_saved = app.cfg.queue.clone();
+        let games = &app.cfg.games;
+        dl::prune(&mut app.cfg.queue, &mut app.cfg.downloads, |n| games.contains_key(n));
         if version_changed || filled {
             app.save();
         }
@@ -482,6 +510,8 @@ impl App {
         for name in app.cfg.games.keys().cloned().collect::<Vec<_>>() {
             app.check(&name);
         }
+        // The queue goes on where it was.
+        app.pump();
         app
     }
 
@@ -506,8 +536,10 @@ impl App {
     }
 
     pub(crate) fn save(&mut self) {
-        if let Err(e) = self.cfg.save(&self.cfg_path) {
-            self.error = Some(format!("saving config: {e:#}"));
+        self.cfg.fill_update_modes();
+        match self.cfg.save(&self.cfg_path) {
+            Ok(()) => self.queue_saved = self.cfg.queue.clone(),
+            Err(e) => self.error = Some(format!("saving config: {e:#}")),
         }
     }
 
@@ -531,36 +563,15 @@ impl App {
         });
     }
 
-    pub(crate) fn start_update(&mut self, name: &str, force: bool) {
-        let Some(game) = self.cfg.games.get(name).cloned() else { return };
-        let st = self.states.entry(name.into()).or_default();
-        let cancel = Arc::new(AtomicBool::new(false));
-        st.updating = Some(cancel.clone());
-        st.progress = None;
-        st.samples.clear();
-        let limiter = self.limiter.clone();
-        let send = Arc::new(self.sender());
-        let name = name.to_string();
-        std::thread::spawn(move || {
-            let r = guarded(|| {
-                let inst = Install::open(&game.root)?;
-                let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-                let opts = Options { dry_run: false, force, concurrency: 16, cancel, limiter };
-                let (s, n) = (send.clone(), name.clone());
-                let rep = move |e: Event| match e {
-                    Event::Log(_) => {}
-                    Event::Progress { done, total, bytes_done, bytes_total } => s(Msg::Progress(n.clone(), done, total, bytes_done, bytes_total)),
-                };
-                rt.block_on(update::update(&inst, &game, &opts, &rep))
-            });
-            send(Msg::UpdateDone(name, r.map_err(|e| format!("{e:#}"))));
-        });
-    }
-
     pub(crate) fn play(&mut self, name: &str) {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
-        let st = self.states.entry(name.into()).or_default();
-        st.running = true;
+        // Until a download marks the game playable, its folder stays shut while one runs there.
+        if self.folder_downloading(name) {
+            return;
+        }
+        self.states.entry(name.into()).or_default().running = true;
+        // Holds back downloads into its folder, or all of them with "pause while playing".
+        self.pump();
         // The service wants a fresh login token for each start. The chat connection can make it, which avoids a
         // second sign-in (that is what the service asks security checks of).
         let online = game.uses_launcher_login() && matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some();
@@ -777,13 +788,12 @@ impl App {
     /// Starts a favorite game from the tray: the same thing the Play button would do.
     fn tray_play(&mut self, name: &str) {
         let Some(st) = self.states.get(name) else { return };
-        if st.running || st.updating.is_some() {
+        if st.running || st.updating.is_some() || matches!(st.check, Check::NotInstalled) || self.folder_downloading(name) {
             return;
         }
-        match &st.check {
-            Check::Done(s) if !s.up_to_date => self.start_update(name, false),
-            Check::NotInstalled => {}
-            _ => self.play(name),
+        match self.download_kind(name) {
+            Some(kind) => self.start_now(name, kind),
+            None => self.play(name),
         }
     }
 
@@ -1317,22 +1327,50 @@ impl App {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
             login::note_chat(&self.chat.summary(now));
         }
+        // A game started outside the launcher holds back the queue too.
+        if !self.cfg.queue.is_empty() && self.scan_due() && self.scan_playing() {
+            any = true;
+            self.pump();
+        }
         while let Ok(m) = self.rx.try_recv() {
             any = true;
             match m {
                 Msg::ShowWindow => self.show_window(),
                 Msg::Status(n, r) => {
-                    let outdated = matches!(&r, Ok(s) if !s.up_to_date);
-                    self.states.entry(n.clone()).or_default().check = match r {
+                    // A newer build than the one a partial was for frees it from a pause or failure.
+                    if let Ok(s) = &r
+                        && dl::new_build(&mut self.cfg.downloads, &n, &s.remote_version)
+                    {
+                        self.save();
+                    }
+                    let up_to_date = r.as_ref().ok().map(|s| s.up_to_date);
+                    let st = self.states.entry(n.clone()).or_default();
+                    let updating = st.updating.is_some();
+                    st.check = match r {
                         Ok(s) => Check::Done(s),
                         Err(e) => Check::Failed(e),
                     };
-                    let busy = self.states.values().any(|s| s.updating.is_some() || s.running);
-                    if outdated && self.cfg.settings.auto_update && !busy {
-                        self.start_update(&n, false);
+                    let record = self.cfg.downloads.get(&n);
+                    let queued = self.cfg.queue.contains(&n);
+                    if up_to_date == Some(false) && self.cfg.update_mode(&n) == UpdateMode::Keep && !record.is_some_and(|p| p.held) && !queued {
+                        self.enqueue(&n, DownloadKind::Update);
+                    } else if up_to_date == Some(true) && !updating && record.is_some_and(|p| p.kind == DownloadKind::Update) {
+                        dl::finished(&mut self.cfg.queue, &mut self.cfg.downloads, &n);
+                        self.save();
+                        self.pump();
                     }
                 }
                 Msg::Progress(n, d, t, bd, bt) => {
+                    if bt > 0
+                        && let Some(p) = self.cfg.downloads.get_mut(&n)
+                    {
+                        let full = p.full;
+                        (p.full, p.done) = dl::overall(p.full, bt, bd);
+                        // The full size is what makes the figure last across restarts; ticks are not written.
+                        if p.full != full {
+                            self.save();
+                        }
+                    }
                     let st = self.states.entry(n).or_default();
                     st.progress = Some((d, t, bd, bt));
                     if bt > 0 {
@@ -1347,10 +1385,23 @@ impl App {
                     let st = self.states.entry(n.clone()).or_default();
                     st.updating = None;
                     st.progress = None;
-                    if let Err(e) = r && e != "cancelled" {
-                        self.error = Some(e);
+                    st.started = None;
+                    st.cancelling = false;
+                    st.download_folder = None;
+                    // One that was stopped and is still marked was started again before it ended.
+                    if !matches!(&r, Err(e) if e == "cancelled") {
+                        self.forced.retain(|f| *f != n);
                     }
+                    let (q, d) = (&mut self.cfg.queue, &mut self.cfg.downloads);
+                    match r {
+                        Ok(()) => dl::finished(q, d, &n),
+                        // Paused (already held), or stopped for another download or a game: it stays where it is.
+                        Err(e) if e == "cancelled" => {}
+                        Err(e) => dl::hold(q, d, &n, Some(e)),
+                    }
+                    self.save();
                     self.check(&n);
+                    self.pump();
                 }
                 Msg::Started => match self.cfg.settings.after_launch {
                     AfterLaunch::Keep => {}
@@ -1653,6 +1704,9 @@ impl App {
                     if let Err(e) = r {
                         self.error = Some(format!("could not start the game: {e}"));
                     }
+                    // Its folder, or every download with "pause while playing", may go on.
+                    self.scan_playing();
+                    self.pump();
                 }
             }
         }
@@ -1776,7 +1830,7 @@ impl App {
                 let name = self.free_name(&Self::game_name(product));
                 self.cfg.games.insert(
                     name.clone(),
-                    Game { product: product.clone(), root: root.clone(), region: region.clone(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None },
+                    Game { product: product.clone(), root: root.clone(), region: region.clone(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None },
                 );
                 self.cfg.apply_settings();
                 login::note_import(&format!(
@@ -1909,6 +1963,7 @@ impl App {
                     args: vec![],
                     env: Default::default(),
                     install: None,
+                    update_mode: None,
                 };
                 self.cfg.games.insert(f.name.clone(), game);
                 self.cfg.apply_settings();
@@ -1981,33 +2036,260 @@ impl App {
         self.cfg.games.insert(name.clone(), game);
         self.selected = Some(name.clone());
         self.save();
-        self.start_install(&name);
+        self.start_now(&name, DownloadKind::Install);
         true
     }
 
-    /// Downloads a game that is not (fully) installed; an interrupted install resumes from what was committed.
-    pub(crate) fn start_install(&mut self, name: &str) {
+    // ---------- downloads ----------
+
+    /// Starts `name` at once: whatever runs in its folder, and the newest downloads if there is no room, step back
+    /// behind it in the queue.
+    pub(crate) fn start_now(&mut self, name: &str, kind: DownloadKind) {
+        // Settled first: a game that turns up later would take the exemption this one is about to get.
+        self.scan_playing();
+        self.note_playing();
+        // One already running keeps its kind; it only goes first in line.
+        let running = self.states.get(name).is_some_and(|s| s.updating.is_some());
+        let kind = self.cfg.downloads.get(name).filter(|_| running).map_or(kind, |p| p.kind);
+        dl::enqueue(&mut self.cfg.queue, &mut self.cfg.downloads, name, kind, true);
+        if !self.forced.iter().any(|f| f == name) {
+            self.forced.push(name.to_string());
+        }
+        let (displaced, queue) = self.with_world(|w| {
+            let displaced = dl::displaced_by(name, w);
+            let queue = dl::step_back(name, &displaced, w);
+            (displaced, queue)
+        });
+        self.cfg.queue = queue;
+        self.forced.retain(|f| !displaced.contains(f));
+        for n in &displaced {
+            self.stop_download(n);
+        }
+        self.pump();
+    }
+
+    pub(crate) fn enqueue(&mut self, name: &str, kind: DownloadKind) {
+        dl::enqueue(&mut self.cfg.queue, &mut self.cfg.downloads, name, kind, false);
+        self.pump();
+    }
+
+    /// Takes `name` out of the queue and stops it; it keeps what it wrote and waits until started again.
+    pub(crate) fn pause(&mut self, name: &str) {
+        self.halt(name);
+        self.save();
+        self.pump();
+    }
+
+    pub(crate) fn pause_all(&mut self) {
+        for n in self.cfg.queue.clone() {
+            self.halt(&n);
+        }
+        self.save();
+        self.pump();
+    }
+
+    pub(crate) fn start_all(&mut self) {
+        for n in self.available() {
+            let kind = self.resume_kind(&n);
+            dl::enqueue(&mut self.cfg.queue, &mut self.cfg.downloads, &n, kind, false);
+        }
+        self.pump();
+    }
+
+    pub(crate) fn move_in_queue(&mut self, name: &str, to: usize) {
+        // One told to stop is listed as queued already.
+        let running: Vec<String> = self.states.iter().filter(|(_, s)| s.updating.is_some() && !s.cancelling).map(|(n, _)| n.clone()).collect();
+        dl::move_waiting(&mut self.cfg.queue, &running, name, to);
+        self.pump();
+    }
+
+    /// What starting `name` again downloads: an install until it is installed, else what it was paused as, else an update.
+    pub(crate) fn resume_kind(&self, name: &str) -> DownloadKind {
+        if matches!(self.states.get(name).map(|s| &s.check), Some(Check::NotInstalled)) {
+            return DownloadKind::Install;
+        }
+        self.cfg.downloads.get(name).map_or(DownloadKind::Update, |p| p.kind)
+    }
+
+    fn scan_due(&self) -> bool {
+        self.playing_scanned.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+    }
+
+    /// Looks which games run, whoever started them; true if that changed. It reads all of /proc, so not on every pump.
+    fn scan_playing(&mut self) -> bool {
+        // Versions sharing a folder are one look.
+        let games: BTreeMap<&PathBuf, &Game> = self.cfg.games.values().map(|g| (&g.root, g)).collect();
+        let found: Vec<PathBuf> = games.into_iter().filter(|(_, g)| launch::game_running_for(g)).map(|(root, _)| dl::folder_key(root)).collect();
+        self.playing_scanned = Some(Instant::now());
+        let changed = found != self.playing_found;
+        self.playing_found = found;
+        changed
+    }
+
+    /// Some game runs, as far as the queue knows.
+    fn game_runs(&self) -> bool {
+        !self.playing_found.is_empty() || self.states.values().any(|s| s.running)
+    }
+
+    /// Start now outlasts "pause while playing" only when pressed during a game, so the first game to start ends it.
+    fn note_playing(&mut self) {
+        let playing = self.game_runs();
+        if playing && !self.was_playing {
+            self.forced.clear();
+        }
+        self.was_playing = playing;
+    }
+
+    /// Starts what the queue's rules allow and stops what they hold back, then saves a changed queue. Everything that
+    /// changes the queue, the settings or which games run ends here.
+    pub(crate) fn pump(&mut self) {
+        if !self.live {
+            return;
+        }
+        if !self.cfg.queue.is_empty() && self.scan_due() {
+            self.scan_playing();
+        }
+        self.note_playing();
+        self.limiter.set_rate(self.cfg.settings.effective_limit(self.was_playing));
+        let plan = self.with_world(dl::schedule);
+        for n in &plan.stop {
+            self.stop_download(n);
+        }
+        for n in &plan.start {
+            self.spawn_download(n);
+        }
+        if self.cfg.queue != self.queue_saved {
+            self.save();
+        }
+    }
+
+    /// Some download runs in `name`'s folder (its own included).
+    pub(crate) fn folder_downloading(&self, name: &str) -> bool {
+        let Some(folder) = self.download_folder(name) else { return false };
+        self.states.iter().any(|(n, s)| s.updating.is_some() && self.download_folder(n).as_ref() == Some(&folder))
+    }
+
+    /// The set-up games that could be downloaded and are not queued, by the name shown.
+    pub(crate) fn available(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .cfg
+            .games
+            .keys()
+            .filter(|n| !self.cfg.queue.contains(n))
+            .filter(|n| {
+                let check = self.states.get(*n).map(|s| &s.check);
+                self.cfg.downloads.get(*n).is_some_and(|p| p.held)
+                    || matches!(check, Some(Check::NotInstalled))
+                    || matches!(check, Some(Check::Done(s)) if !s.up_to_date)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_cached_key(|n| crate::ui::game_title(self, n, &self.cfg.games[n].product));
+        out
+    }
+
+    /// What the page's main button downloads: the queued kind, an install or an update; `None` is Play.
+    pub(crate) fn download_kind(&self, name: &str) -> Option<DownloadKind> {
+        if self.cfg.queue.iter().any(|q| q == name) {
+            return self.cfg.downloads.get(name).map(|p| p.kind);
+        }
+        match self.states.get(name).map(|s| &s.check) {
+            Some(Check::NotInstalled) => Some(DownloadKind::Install),
+            Some(Check::Done(s)) if !s.up_to_date => Some(DownloadKind::Update),
+            _ => None,
+        }
+    }
+
+    fn download_folder(&self, name: &str) -> Option<PathBuf> {
+        self.cfg.games.get(name).map(|g| dl::folder_key(&g.root)).or_else(|| self.states.get(name).and_then(|s| s.download_folder.clone()))
+    }
+
+    /// Folders a game runs in, whoever started it.
+    fn playing_folders(&self) -> Vec<PathBuf> {
+        let started = self.states.iter().filter(|(_, s)| s.running).filter_map(|(n, _)| self.download_folder(n));
+        started.chain(self.playing_found.iter().cloned()).collect()
+    }
+
+    /// `name` is queued and a running game is what holds it back.
+    pub(crate) fn waits_for_game(&self, name: &str) -> bool {
+        let held = self.cfg.settings.pause_while_playing && self.game_runs() && !self.forced.iter().any(|f| f == name);
+        held || self.download_folder(name).is_some_and(|f| self.playing_folders().contains(&f))
+    }
+
+    fn with_world<R>(&self, f: impl FnOnce(&World) -> R) -> R {
+        let mut running: Vec<(&String, Option<Instant>)> = self.states.iter().filter(|(_, s)| s.updating.is_some()).map(|(n, s)| (n, s.started)).collect();
+        running.sort_by_key(|r| r.1);
+        let running: Vec<String> = running.into_iter().map(|r| r.0.clone()).collect();
+        let stopping: Vec<String> = running.iter().filter(|n| self.states[*n].cancelling).cloned().collect();
+        let folder = |n: &str| self.download_folder(n);
+        let playing = self.playing_folders();
+        let hold_all = self.cfg.settings.pause_while_playing && self.game_runs();
+        f(&World {
+            queue: &self.cfg.queue,
+            running: &running,
+            stopping: &stopping,
+            folder: &folder,
+            playing: &playing,
+            hold_all,
+            forced: &self.forced,
+            cap: self.cfg.settings.downloads_at_once as usize,
+        })
+    }
+
+    fn halt(&mut self, name: &str) {
+        dl::hold(&mut self.cfg.queue, &mut self.cfg.downloads, name, None);
+        self.stop_download(name);
+        self.forced.retain(|f| f != name);
+    }
+
+    /// Tells a running download to stop; it counts as running until its thread says it ended.
+    fn stop_download(&mut self, name: &str) {
+        if let Some(st) = self.states.get_mut(name)
+            && let Some(c) = &st.updating
+        {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+            st.cancelling = true;
+        }
+    }
+
+    /// Runs the queued download of `name` on a thread; an interrupted one resumes from what was committed.
+    fn spawn_download(&mut self, name: &str) {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
+        let Some(kind) = self.cfg.downloads.get(name).map(|p| p.kind) else { return };
         let choice = game.install.clone().unwrap_or(bnet_core::config::InstallChoice { locale: "enUS".into(), skip: vec![] });
-        let st = self.states.entry(name.into()).or_default();
-        st.check = Check::NotInstalled;
-        let cancel = Arc::new(AtomicBool::new(false));
-        st.updating = Some(cancel.clone());
-        st.progress = None;
-        st.samples.clear();
         let limiter = self.limiter.clone();
         let send = Arc::new(self.sender());
+        let st = self.states.entry(name.into()).or_default();
+        if let Check::Done(s) = &st.check {
+            dl::new_build(&mut self.cfg.downloads, name, &s.remote_version);
+        }
+        if kind == DownloadKind::Install {
+            st.check = Check::NotInstalled;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        st.updating = Some(cancel.clone());
+        st.started = Some(Instant::now());
+        st.cancelling = false;
+        st.download_folder = Some(dl::folder_key(&game.root));
+        st.progress = None;
+        st.samples.clear();
         let name = name.to_string();
         std::thread::spawn(move || {
             let r = guarded(|| {
                 let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-                let opts = Options { dry_run: false, force: true, concurrency: 16, cancel, limiter };
+                // An install and a repair look at every file; an update only at what changed.
+                let opts = Options { dry_run: false, force: kind != DownloadKind::Update, concurrency: 16, cancel, limiter };
                 let (s, n) = (send.clone(), name.clone());
                 let rep = move |e: Event| match e {
                     Event::Log(_) => {}
                     Event::Progress { done, total, bytes_done, bytes_total } => s(Msg::Progress(n.clone(), done, total, bytes_done, bytes_total)),
                 };
-                rt.block_on(bnet_core::fresh::install(&game, &choice.locale, &choice.skip, &opts, &rep))
+                if kind == DownloadKind::Install {
+                    rt.block_on(bnet_core::fresh::install(&game, &choice.locale, &choice.skip, &opts, &rep))
+                } else {
+                    let inst = Install::open(&game.root)?;
+                    rt.block_on(update::update(&inst, &game, &opts, &rep))
+                }
             });
             send(Msg::UpdateDone(name, r.map_err(|e| format!("{e:#}"))));
         });

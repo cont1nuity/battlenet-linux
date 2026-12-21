@@ -237,6 +237,7 @@ pub fn new_game(product: &str, root: &Path, region: &str, prefix: Option<std::pa
         args: if wow { vec![] } else { info.args.clone() },
         env: Default::default(),
         install: Some(choice),
+        update_mode: None,
     }
 }
 

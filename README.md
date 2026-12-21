@@ -31,6 +31,7 @@ launcher does.
 ## Features
 
 - **Install and update** games straight from Blizzard's CDN. Resumable, verified, with download limits.
+- **Download manager** with a queue you order by drag and drop: pause, resume, start now, and how many run at once.
   Existing installs (also from the official client) are picked up with "Add a game".
 - **Launch through Proton** with your own prefix, runtime, environment variables and arguments, per game.
   Proton and Proton-GE from Steam or `compatibilitytools.d` are found automatically.

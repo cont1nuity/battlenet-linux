@@ -1,0 +1,329 @@
+import { ScrollView } from "std-widgets.slint";
+import { P, Fonts, Motion, Tile, FocusCtl } from "widgets.slint";
+
+/// One set-up game in the Download Manager. `section`: 0 downloading, 1 queued, 2 available, -1 not listed;
+/// `slot` is its place in that section. The bytes, speed and time left are for a downloading one only.
+export struct DlRow {
+    name: string,
+    title: string,
+    icon: image,
+    has-icon: bool,
+    tint: color,
+    initials: string,
+    section: int,
+    slot: int,
+    status: string,
+    value: float,
+    eta: string,
+    bytes: string,
+    speed: string,
+    error: string,
+}
+
+/// The top bar's download button, with the number of downloads running and queued. While something downloads the
+/// arrow keeps dropping into the tray. A dot says that updates wait which are not queued.
+export component DownloadButton inherits Rectangle {
+    in property <int> count;
+    in property <bool> updates;
+    in property <bool> active;
+    in property <bool> open;
+    callback clicked;
+    property <bool> moving: root.active && Motion.on;
+    // how far the arrow has dropped, in half pixels; it comes round again from the top
+    property <int> drop;
+    property <color> ink: root.open ? P.accent : ta.has-hover ? white : P.text;
+    width: 44px;
+    Timer { interval: 30ms; running: root.moving; triggered => { root.drop = Math.mod(root.drop + 1, 28); } }
+    Rectangle {
+        y: (parent.height - self.height) / 2; width: 40px; height: 36px; border-radius: 4px;
+        background: ta.has-hover ? #ffffff12 : transparent;
+        animate background { duration: Motion.quick; }
+        Rectangle {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 22px; height: 22px;
+            Path {
+                width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+                commands: "M 4 15 L 4 20 L 20 20 L 20 15";
+                stroke: root.ink; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round;
+            }
+            // The arrow's lane ends at the tray, so the arrow vanishes into it while the next one comes in from above.
+            Rectangle {
+                y: 0; height: 14px; clip: true;
+                for k in 2: Path {
+                    y: (root.moving ? root.drop * 0.5px : 0px) - k * 14px;
+                    width: 22px; height: 22px; viewbox-width: 24; viewbox-height: 24;
+                    commands: "M 12 3 L 12 14 M 7.5 9.5 L 12 14 L 16.5 9.5";
+                    stroke: root.ink; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round;
+                }
+            }
+        }
+        ta := TouchArea { mouse-cursor: MouseCursor.pointer; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
+    }
+    if root.count > 0: Rectangle {
+        x: 24px; y: 4px; width: 20px; height: 20px; border-radius: 10px; background: P.accent;
+        Text { text: root.count > 99 ? "99+" : root.count; color: white; font-size: 10px * Fonts.scale; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    if root.updates: Rectangle {
+        x: 29px; y: parent.height - self.height - 7px; width: 10px; height: 10px; border-radius: 5px; background: P.warn;
+    }
+}
+
+/// A small square button with an icon, on a card.
+component IconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    callback clicked;
+    width: 26px; height: 26px; border-radius: 3px;
+    accessible-role: button;
+    accessible-label: root.label;
+    background: ta.pressed ? #3a4252 : ta.has-hover ? #343b49 : #2a303c;
+    animate background { duration: Motion.quick; }
+    Image { source: root.icon; colorize: P.text; width: 16px; height: 16px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
+}
+
+/// A section's heading, with its action on the right.
+component SectionHead inherits Rectangle {
+    in property <string> text;
+    in property <string> action;
+    callback act;
+    Text { x: 4px; text: root.text; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; vertical-alignment: center; }
+    Text {
+        x: parent.width - self.width - 4px; text: root.action; font-size: 13px * Fonts.scale; vertical-alignment: center;
+        color: act-ta.has-hover ? P.accent-hover : P.text;
+        animate color { duration: Motion.quick; }
+        act-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.act(); } }
+    }
+}
+
+/// A game's card; clicking it outside its buttons opens the game.
+component DlCard inherits Rectangle {
+    in property <DlRow> game;
+    // something downloads, so queueing behind it makes sense
+    in property <bool> can-queue;
+    callback start-now;
+    callback enqueue;
+    callback dequeue;
+    callback pause;
+    callback open;
+    // where its section and slot put it
+    in property <length> rest-y;
+    // a queued card dragged by the pointer: it began, how far from `rest-y` the pointer took it, it was let go
+    in property <bool> dragging;
+    // some queued card is being dragged, maybe not this one any more
+    in property <bool> drag-active;
+    callback drag-begin;
+    callback drag-by(length);
+    callback drag-end;
+    border-radius: 4px; clip: true;
+    background: ta.has-hover ? #262c38 : #1f2430;
+    animate background { duration: Motion.quick; }
+    ta := TouchArea {
+        mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
+        // a click without a drag still opens the game
+        clicked => { if !root.dragging { root.open(); } }
+        moved => {
+            if root.game.section == 1 {
+                if !root.dragging && abs(self.mouse-y - self.pressed-y) > 8px { root.drag-begin(); }
+                // the pointer is measured from the card, which has itself moved already
+                if root.dragging { root.drag-by(root.y - root.rest-y + self.mouse-y - self.pressed-y); }
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { FocusCtl.tick += 1; }
+            // whatever the model did meanwhile, letting go (or losing the pointer) ends the drag
+            if root.drag-active && (e.kind == PointerEventKind.cancel || (e.button == PointerEventButton.left && e.kind == PointerEventKind.up)) { root.drag-end(); }
+        }
+    }
+    VerticalLayout {
+        padding: 14px; spacing: 10px; alignment: start;
+        HorizontalLayout {
+            spacing: 10px; height: 30px;
+            Tile { width: 30px; icon: root.game.icon; has-icon: root.game.has-icon; tint: root.game.tint; initials: root.game.initials; }
+            Text { text: root.game.title; color: P.text; font-size: 16px * Fonts.scale; font-weight: 700; vertical-alignment: center; overflow: elide; }
+        }
+        if root.game.section == 0: VerticalLayout {
+            spacing: 6px;
+            Text { text: root.game.status; color: P.text; font-size: 13px * Fonts.scale; font-weight: 700; overflow: elide; }
+            HorizontalLayout {
+                spacing: 12px;
+                Rectangle {
+                    Rectangle {
+                        y: (parent.height - self.height) / 2; height: 6px; border-radius: 3px; background: #2a303c; clip: true;
+                        Rectangle { x: 0; width: parent.width * clamp(root.game.value, 0, 1); background: P.accent; animate width { duration: Motion.medium; easing: ease-out; } }
+                    }
+                }
+                IconBtn { icon: @image-url("pause.svg"); label: "Pause"; clicked => { root.pause(); } }
+            }
+            Text { text: root.game.eta; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+            Rectangle {
+                border-radius: 3px; background: #2a303c;
+                VerticalLayout {
+                    padding: 10px; spacing: 4px;
+                    Text { text: "Download"; color: P.text; font-size: 12px * Fonts.scale; font-weight: 700; }
+                    Text { text: root.game.bytes; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+                    Text { text: root.game.speed; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+                }
+            }
+        }
+        if root.game.section != 0: HorizontalLayout {
+            spacing: 8px; height: 26px;
+            Text {
+                text: root.game.error != "" ? root.game.error : root.game.status;
+                color: root.game.error != "" ? P.bad : P.text;
+                font-size: 13px * Fonts.scale; font-weight: 700; vertical-alignment: center; overflow: elide;
+            }
+            IconBtn { icon: @image-url("download.svg"); label: "Start now"; clicked => { root.start-now(); } }
+            if root.game.section == 1: IconBtn { icon: @image-url("queue-remove.svg"); label: "Remove from the queue"; clicked => { root.dequeue(); } }
+            if root.game.section == 2 && root.can-queue: IconBtn { icon: @image-url("queue-add.svg"); label: "Add to the queue"; clicked => { root.enqueue(); } }
+        }
+    }
+}
+
+/// The Download Manager: drops down below its top bar button (its right edge at `anchor`, its top at `top`) over the
+/// window; a press anywhere else closes it. Lay it over the whole window.
+export component DownloadPanel inherits Rectangle {
+    in-out property <bool> expanded;
+    in property <length> anchor;
+    in property <length> top;
+    in property <[DlRow]> rows;
+    in property <int> running-count;
+    in property <int> queued-count;
+    in property <int> available-count;
+    callback start-now(string);
+    callback enqueue(string);
+    callback dequeue(string);
+    callback pause(string);
+    callback pause-all();
+    callback start-all();
+    callback open(string);
+    // a waiting one to another place among the waiting ones
+    callback move(string, int);
+
+    // Where everything goes in the list: a heading only above a section that has cards; downloading cards are taller.
+    property <length> head: 30px * Fonts.scale;
+    property <length> gap: 8px;
+    property <length> card-h: 94px;
+    property <length> run-h: 144px + 84px * Fonts.scale;
+    property <length> run-y: root.running-count + root.queued-count > 0 ? root.head : 0px;
+    property <length> queue-y: root.run-y + root.running-count * (root.run-h + root.gap);
+    property <length> avail-head-y: root.queue-y + root.queued-count * (root.card-h + root.gap);
+    property <length> avail-y: root.avail-head-y + (root.available-count > 0 ? root.head : 0px);
+    property <length> list-h: root.avail-y + root.available-count * (root.card-h + root.gap);
+    property <bool> empty: root.running-count + root.queued-count + root.available-count == 0;
+    property <length> title-h: 48px * Fonts.scale;
+
+    // a queued card being dragged: its slot, the slot it would land in, how far from its slot the pointer took it
+    property <bool> drag;
+    property <string> drag-name;
+    property <int> drag-from: -1;
+    property <int> drag-to: -1;
+    property <length> drag-dy;
+    property <length> step: root.card-h + root.gap;
+
+    // on screen, fading out included
+    out property <bool> live;
+    property <bool> shown;
+    changed expanded => {
+        if root.expanded {
+            root.live = true;
+            root.shown = false;
+            leave.running = false;
+            appear.running = true;
+        } else {
+            root.shown = false;
+            appear.running = false;
+            leave.running = true;
+        }
+    }
+    appear := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.shown = true; } }
+    leave := Timer { interval: Motion.on ? 240ms : 1ms; running: false; triggered => { self.running = false; root.live = false; } }
+    visible: root.live;
+    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down && root.expanded { root.expanded = false; } } }
+
+    Rectangle {
+        width: 380px;
+        height: min(root.title-h + (root.empty ? 40px : root.list-h) + 8px, root.height - root.top);
+        x: clamp(root.anchor - self.width, 4px, root.width - self.width - 4px);
+        y: root.top;
+        Rectangle {
+            background: P.sidebar; border-radius: 4px; border-width: 1px; border-color: #2a313f; clip: true;
+            opacity: !Motion.on || (root.shown && root.expanded) ? 1 : 0;
+            y: !Motion.on || (root.shown && root.expanded) ? 0px : -8px;
+            animate opacity, y { duration: Motion.medium; easing: ease-out; }
+            // presses inside do not close it
+            TouchArea { }
+            Text { x: 16px; y: 0; height: root.title-h; text: "Download Manager"; color: white; font-size: 17px * Fonts.scale; font-weight: 700; vertical-alignment: center; }
+            ScrollView {
+                y: root.title-h; height: parent.height - root.title-h;
+                content-width: self.visible-width;
+                content-height: root.empty ? 40px : root.list-h;
+                if root.empty: Text { x: 16px; y: 0; height: 40px; text: "Nothing to download"; color: P.weak; font-size: 13px * Fonts.scale; vertical-alignment: center; }
+                SectionHead {
+                    x: 12px; y: 0; width: parent.width - 24px; height: root.head;
+                    text: "IN QUEUE"; action: "Pause all";
+                    opacity: root.running-count + root.queued-count > 0 ? 1 : 0;
+                    visible: self.opacity > 0;
+                    animate opacity { duration: Motion.medium; easing: ease-out; }
+                    act => { root.pause-all(); }
+                }
+                SectionHead {
+                    x: 12px; y: root.avail-head-y; width: parent.width - 24px; height: root.head;
+                    text: "AVAILABLE"; action: "Start all";
+                    opacity: root.available-count > 0 ? 1 : 0;
+                    visible: self.opacity > 0;
+                    animate y, opacity { duration: Motion.medium; easing: ease-out; }
+                    act => { root.start-all(); }
+                }
+                // One card per game whatever its section, so a card slides to its new place instead of being remade.
+                for r in root.rows: DlCard {
+                    game: r;
+                    dragging: root.drag && r.section == 1 && r.name == root.drag-name;
+                    drag-active: root.drag;
+                    // the dragged one rides on top of its neighbours
+                    z: self.dragging ? 10 : 0;
+                    can-queue: root.running-count > 0;
+                    x: 12px; width: parent.width - 24px;
+                    rest-y: r.section == 0 ? root.run-y + r.slot * (root.run-h + root.gap)
+                        : r.section == 1 ? root.queue-y + r.slot * root.step
+                        : r.section == 2 ? root.avail-y + r.slot * root.step
+                        : root.list-h;
+                    // the dragged one follows the pointer inside the queue; the others step aside for it
+                    y: self.rest-y + (!root.drag || r.section != 1 ? 0px
+                        : self.dragging ? clamp(root.drag-dy, -r.slot * root.step, (root.queued-count - 1 - r.slot) * root.step)
+                        : (root.drag-from < root.drag-to && r.slot > root.drag-from && r.slot <= root.drag-to) ? -root.step
+                        : (root.drag-from > root.drag-to && r.slot < root.drag-from && r.slot >= root.drag-to) ? root.step : 0px);
+                    height: r.section == 0 ? root.run-h : root.card-h;
+                    opacity: r.section < 0 ? 0 : 1;
+                    visible: self.opacity > 0;
+                    // no delay for the dragged one: its place now is what the next pointer event is measured from
+                    animate y { duration: root.drag ? (self.dragging ? 0ms : Motion.quick) : Motion.medium; easing: ease-out; }
+                    animate height, opacity { duration: Motion.medium; easing: ease-out; }
+                    changed game => {
+                        // the queue moved under the pointer: follow the card, or let it go once it is not queued
+                        if root.drag && r.name == root.drag-name {
+                            if r.section == 1 { root.drag-from = r.slot; root.drag-to = Math.max(0, Math.min(root.queued-count - 1, root.drag-to)); }
+                            else { root.drag = false; root.drag-from = -1; root.drag-to = -1; }
+                        }
+                    }
+                    drag-begin => { root.drag = true; root.drag-name = r.name; root.drag-from = r.slot; root.drag-to = r.slot; root.drag-dy = 0px; }
+                    drag-by(dy) => {
+                        root.drag-dy = dy;
+                        root.drag-to = Math.max(0, Math.min(root.queued-count - 1, r.slot + Math.round(dy / root.step)));
+                    }
+                    drag-end => {
+                        // no animation on the way out: the model reorders at the same moment
+                        root.drag = false;
+                        root.drag-from = -1;
+                        if r.section == 1 && root.drag-to >= 0 && root.drag-to != r.slot { root.move(r.name, root.drag-to); }
+                        root.drag-to = -1;
+                    }
+                    start-now => { root.start-now(r.name); }
+                    enqueue => { root.enqueue(r.name); }
+                    dequeue => { root.dequeue(r.name); }
+                    pause => { root.pause(r.name); }
+                    open => { root.open(r.name); }
+                }
+            }
+        }
+    }
+}

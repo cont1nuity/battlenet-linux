@@ -3,6 +3,7 @@ mod changelog;
 mod chat;
 mod controller;
 mod desktop;
+mod downloads;
 mod folder;
 mod gifts;
 mod help;

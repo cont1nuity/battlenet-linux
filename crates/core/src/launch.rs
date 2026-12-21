@@ -211,7 +211,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         // A process whose command line looks like a Windows exe under the root folder.
         let mut child = std::process::Command::new("bash").args(["-c", "exec -a 'Z:\\\\FakeGameRoot_7f3a\\\\Fake.exe' sleep 60"]).spawn().unwrap();
-        let game = Game { product: "wow".into(), root, region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None };
+        let game = Game { product: "wow".into(), root, region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None };
         let seen = (0..40).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(50));
             crate::update::game_running(&game.root)
