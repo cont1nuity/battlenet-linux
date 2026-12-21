@@ -13,7 +13,7 @@ Install, update and start Blizzard games through Proton, with friends, chat, sho
 [![Website](https://img.shields.io/badge/website-muleyo.github.io-148eff)](https://muleyo.github.io/battlenet-linux/)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa)](https://github.com/sponsors/muleyo)
 
-<img src="docs/screenshots/main.png" alt="The launcher with the friends list" width="820">
+<img src="docs/screenshots/main.png" alt="The launcher with the games library and the friends list" width="820">
 
 </div>
 

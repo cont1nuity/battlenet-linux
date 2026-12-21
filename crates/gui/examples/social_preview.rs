@@ -19,7 +19,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // A saved game login with a license, so the license list is filled and nothing is looked up.
     // (`BNET_CLIENT_PREVIEW_NO_LOGIN=1` leaves both logins out, so the Log in button and its dialog can be tried.)
     if std::env::var_os("BNET_CLIENT_PREVIEW_NO_LOGIN").is_none() {
-        std::fs::write(state.join("bnet-client/login-wow.json"), r#"{"saved_at":0,"account_id":"1","region":"EU","licenses":[{"id":1,"name":"World of Warcraft"}],"key":"WoW"}"#).unwrap();
+        std::fs::write(state.join("bnet-client/login-wow.json"), r#"{"saved_at":0,"account_id":"1","region":"EU","licenses":[{"id":1,"name":"WoW1"},{"id":2,"name":"WoW3"}],"key":"WoW"}"#).unwrap();
+        // ... one of them picked for Retail, so the account list shows it.
+        std::fs::write(state.join("bnet-client/license-choices.json"), r#"{"1":{"wow":"WoW3"}}"#).unwrap();
     }
     // SAFETY: nothing else is running yet.
     unsafe {
