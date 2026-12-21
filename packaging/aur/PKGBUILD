@@ -12,12 +12,9 @@ depends=(
   glibc
   gtk3
   webkit2gtk-4.1
+  wpewebkit
   fontconfig
   libxkbcommon
-  libxkbcommon-x11
-  libxcb
-  libx11
-  libxcursor
   wayland
 )
 makedepends=(
@@ -28,8 +25,7 @@ makedepends=(
 optdepends=(
   'proton-ge-custom-bin: a Proton runtime to start games with (any Proton in Steam or compatibilitytools.d works)'
   'steam: Proton runtimes'
-  'wl-clipboard: copy your BattleTag on Wayland'
-  'xclip: copy your BattleTag on X11'
+  'wl-clipboard: copy your BattleTag'
   'libnotify: message notifications'
   'libcanberra: sound for message notifications'
 )
