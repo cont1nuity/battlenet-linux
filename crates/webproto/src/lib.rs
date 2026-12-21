@@ -7,6 +7,13 @@ use rustix::net::{AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, Recv
 use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
+/// Where a buffer's `modifier` says it is not a dmabuf but plain memory: one plane, 32 bits per pixel (`AR24`/`XR24`
+/// blue first, `AB24`/`XB24` red first), in a memory file the launcher maps. Used where the launcher cannot show dmabufs (an X11 session).
+pub const SHM_MODIFIER: u64 = u64::MAX;
+
+/// What `BNET_CLIENT_WEB_DMABUF` holds when the launcher cannot show dmabufs and pages go over as plain memory.
+pub const SHM_MODE: &str = "shm";
+
 /// The most planes a buffer can have.
 pub const MAX_PLANES: usize = 4;
 
