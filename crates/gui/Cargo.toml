@@ -16,7 +16,11 @@ name = "bnet-client-gui"
 path = "src/main.rs"
 
 [dependencies]
-x11rb = "0.13"
+bnet-client-webproto = { path = "../webproto" }
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+rustix = { version = "1", default-features = false, features = ["std", "event", "fs"] }
 bnet-core = { path = "../core", package = "bnet-client" }
 bnet-proton = { path = "../proton" }
 anyhow.workspace = true
@@ -24,8 +28,8 @@ tokio.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 slint = { version = "1.19.1", features = ["unstable-winit-030"] }
 pelite = "0.10"
-image = { version = "0.25", default-features = false, features = ["ico", "png", "bmp", "jpeg"] }
-reqwest.workspace = true
+image = { version = "0.25", default-features = false, features = ["ico", "png", "bmp", "jpeg", "webp"] }
+reqwest = { workspace = true, features = ["gzip", "brotli"] }
 serde_json.workspace = true
 hex.workspace = true
 sha2 = "0.11"

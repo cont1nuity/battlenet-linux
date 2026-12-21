@@ -33,8 +33,7 @@ pub fn exe_icon(exe: &Path) -> Option<RawIcon> {
         return Some(to_color_image(&img));
     }
     let data = std::fs::read(exe).ok()?;
-    let ico = ico_bytes(&data)?;
-    let img = image::load_from_memory_with_format(&ico, image::ImageFormat::Ico).ok()?;
+    let img = ico_bytes(&data).into_iter().find_map(|ico| image::load_from_memory_with_format(&ico, image::ImageFormat::Ico).ok())?;
     if let Some(c) = cache {
         if let Some(dir) = c.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -71,26 +70,33 @@ impl RawIcon {
     }
 }
 
-fn to_color_image(img: &image::DynamicImage) -> RawIcon {
+pub(crate) fn to_color_image(img: &image::DynamicImage) -> RawIcon {
     let rgba = img.to_rgba8();
     RawIcon { w: rgba.width(), h: rgba.height(), rgba: rgba.into_raw() }
 }
 
-macro_rules! first_icon {
+// Every icon group as an .ico file. A group can come out broken: the classic PTRs keep each icon id in two languages
+// with different pictures, and the group is put together from the other language's, so the caller tries them in turn.
+macro_rules! icon_groups {
     ($pe:ident, $file:expr) => {{
         use pelite::$pe::Pe;
-        let res = $file.resources().ok()?;
-        let (_, group) = res.icons().filter_map(Result::ok).next()?;
-        let mut out = Vec::new();
-        group.write(&mut out).ok()?;
-        Some(out)
+        let Ok(res) = $file.resources() else { return vec![] };
+        res.icons()
+            .filter_map(Result::ok)
+            .filter_map(|(_, group)| {
+                let mut out = Vec::new();
+                group.write(&mut out).ok()?;
+                Some(out)
+            })
+            .collect()
     }};
 }
 
-fn ico_bytes(data: &[u8]) -> Option<Vec<u8>> {
-    match pelite::PeFile::from_bytes(data).ok()? {
-        pelite::PeFile::T64(f) => first_icon!(pe64, f),
-        pelite::PeFile::T32(f) => first_icon!(pe32, f),
+fn ico_bytes(data: &[u8]) -> Vec<Vec<u8>> {
+    match pelite::PeFile::from_bytes(data) {
+        Ok(pelite::PeFile::T64(f)) => icon_groups!(pe64, f),
+        Ok(pelite::PeFile::T32(f)) => icon_groups!(pe32, f),
+        Err(_) => vec![],
     }
 }
 
@@ -109,27 +115,6 @@ pub(crate) async fn game_svg(client: &reqwest::Client, product: &str) -> Option<
     let _ = std::fs::create_dir_all(file.parent()?);
     let _ = std::fs::write(&file, &bytes);
     Some(bytes.to_vec())
-}
-
-/// A game's key art, from the cache or else from Blizzard's CDN (scaled to 1280 px wide there), decoded.
-pub(crate) async fn background(client: &reqwest::Client, product: &str) -> Option<RawIcon> {
-    let url = bnet_core::catalog::background_url(product)?;
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    // The address is part of the name, so a new picture in a later version is fetched instead of the old one.
-    let tag = url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    let file = base.join("bnet-client").join("backgrounds").join(format!("{product}-{tag:08x}.img"));
-    let decode = |bytes: &[u8]| image::load_from_memory(bytes).ok().map(|i| to_color_image(&i).fit(1280));
-    if let Some(art) = std::fs::read(&file).ok().and_then(|b| decode(&b)) {
-        return Some(art);
-    }
-    let bytes = client.get(format!("{url}?imwidth=1280")).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
-    if bytes.len() > 8_000_000 {
-        return None;
-    }
-    let art = decode(&bytes)?;
-    let _ = std::fs::create_dir_all(file.parent()?);
-    let _ = std::fs::write(&file, &bytes);
-    Some(art)
 }
 
 #[cfg(test)]

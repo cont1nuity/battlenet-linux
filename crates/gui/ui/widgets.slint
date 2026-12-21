@@ -13,6 +13,7 @@ export global Motion {
     in-out property <bool> on: true;
     out property <duration> quick: root.on ? 130ms : 0ms;
     out property <duration> medium: root.on ? 220ms : 0ms;
+    out property <duration> slow: root.on ? 320ms : 0ms;
 }
 
 /// The menu that is open in this window, if any. Menus are drawn inside the window (see `MenuLayer`) so they can fade.
@@ -183,6 +184,39 @@ export component GearButton inherits Rectangle {
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
     }
     ta := TouchArea { mouse-cursor: MouseCursor.pointer; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
+}
+
+/// The cogwheel beside Play: it turns a quarter while the pointer is on it.
+export component CogButton inherits Rectangle {
+    callback clicked;
+    width: 50px; height: 50px; border-radius: 3px;
+    background: ta.pressed ? #0f78d9 : ta.has-hover ? P.accent-hover : P.accent;
+    animate background { duration: Motion.quick; easing: ease-out; }
+    Image {
+        source: @image-url("gear.svg");
+        colorize: white;
+        width: 22px; height: 22px;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        transform-rotation: ta.has-hover ? 90deg : 0deg;
+        animate transform-rotation { duration: Motion.slow; easing: ease-out; }
+    }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
+}
+
+/// A picture that fades over to the next one when its source changes.
+export component FadeImage inherits Rectangle {
+    in property <image> source;
+    in property <ImageFit> fit: cover;
+    property <image> a;
+    property <image> b;
+    property <bool> use-b;
+    init => { root.a = root.source; }
+    changed source => {
+        if root.use-b { root.a = root.source; } else { root.b = root.source; }
+        root.use-b = !root.use-b;
+    }
+    Image { x: 0; y: 0; width: parent.width; height: parent.height; source: root.a; image-fit: root.fit; opacity: root.use-b ? 0 : 1; animate opacity { duration: Motion.medium; easing: ease-out; } }
+    Image { x: 0; y: 0; width: parent.width; height: parent.height; source: root.b; image-fit: root.fit; opacity: root.use-b ? 1 : 0; animate opacity { duration: Motion.medium; easing: ease-out; } }
 }
 
 /// Fades its content in when it appears.
@@ -394,6 +428,35 @@ export component NavTab inherits Rectangle {
         animate x, width { duration: Motion.medium; easing: ease-out; }
     }
     ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+}
+
+/// A drop-down for lists at the bottom of the window: it opens upwards, as a menu (see `MenuLayer`), so it fades like one.
+/// The choices of the menu of the same `kind` are listed where the window's menus are.
+export component UpCombo inherits Rectangle {
+    // How tall its list is, to open it above the button.
+    in property <length> menu-height;
+    in property <string> current-value;
+    in property <string> kind;
+    in property <bool> enabled: true;
+    property <bool> mine: Menu.open && Menu.kind == root.kind;
+    height: 36px; border-radius: 3px;
+    background: !root.enabled ? #1b202a : root.mine || ta.has-hover ? #2c3442 : #222833;
+    animate background { duration: Motion.quick; }
+    Text { x: 12px; width: parent.width - 42px; text: root.current-value; color: root.enabled ? P.text : P.weak; font-size: 14px * Fonts.scale; vertical-alignment: center; overflow: elide; }
+    Chevron {
+        x: parent.width - 24px; y: (parent.height - self.height) / 2;
+        tint: root.enabled ? P.text : P.weak;
+        transform-rotation: root.mine ? 180deg : 0deg;
+        animate transform-rotation { duration: Motion.quick; easing: ease-out; }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } }
+        clicked => {
+            Menu.show(self.absolute-position.x, self.absolute-position.y - root.menu-height - 4px, root.width, root.kind, "", "", false, false, -1);
+        }
+    }
 }
 
 // Grab handles along the edges and corners of a frameless window; they ask the system to start a resize.

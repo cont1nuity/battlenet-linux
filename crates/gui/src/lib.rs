@@ -3,46 +3,30 @@ mod changelog;
 mod chat;
 mod controller;
 mod desktop;
-mod embed;
 mod folder;
 mod gifts;
 mod help;
 mod icons;
 mod instance;
+mod news;
+mod official;
 mod selfupdate;
 mod tray;
 mod ui;
 mod web;
+mod wlweb;
 
 slint::include_modules!();
-
-/// Builds the window, connects it to the app state and runs until it closes.
-/// The window is an X11 window (Xwayland on a Wayland desktop), so the page window can be moved into it.
-static X11_EMBED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn x11_embed() -> bool {
-    X11_EMBED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Makes the toolkit open an X11 window even on a Wayland desktop; returns what to put back once it has.
-fn prefer_x11() -> Option<Option<std::ffi::OsString>> {
-    if std::env::var_os("DISPLAY").is_none() || std::env::var_os("BNET_CLIENT_WAYLAND").is_some() {
-        return None;
-    }
-    let saved = std::env::var_os("WAYLAND_DISPLAY");
-    // SAFETY: called first thing in `run`, before any other thread exists.
-    unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
-    Some(saved)
-}
 
 /// Names the window "bnet-client", the `StartupWMClass` of the desktop entries: that is how a desktop ties a window to
 /// its entry and so to its icon. Without it the window is named after the program (`bnet-client-gui`), matches no
 /// entry, and the desktop may pick another one that is called Battle.net.
 fn select_backend() -> Result<(), slint::PlatformError> {
-    use slint::winit_030::winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
-    slint::BackendSelector::new()
-        .with_winit_window_attributes_hook(|attrs| WindowAttributesExtWayland::with_name(WindowAttributesExtX11::with_name(attrs, "bnet-client", "bnet-client"), "bnet-client", "bnet-client"))
-        .select()
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Err(slint::PlatformError::Other("the launcher needs a Wayland session (WAYLAND_DISPLAY is not set)".into()));
+    }
+    slint::BackendSelector::new().select()?;
+    slint::set_xdg_app_id("bnet-client")
 }
 
 pub fn run() -> Result<(), slint::PlatformError> {
@@ -65,8 +49,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
     ));
     desktop::refresh_autostart();
     log_panics();
-    // The display to use is decided when the backend starts, so the X11 preference comes first.
-    let wayland = prefer_x11();
     select_backend()?;
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), true)));
@@ -93,14 +75,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
     if !hidden {
         win.show()?;
     }
-    // Games and helpers started from here still get the desktop they expect.
-    if let Some(saved) = wayland {
-        if let Some(w) = saved {
-            // SAFETY: the loop has not started and nothing else is running yet.
-            unsafe { std::env::set_var("WAYLAND_DISPLAY", w) };
-        }
-        X11_EMBED.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
     // Closing the window may only hide it (tray); the app ends when something asks the loop to quit.
     slint::run_event_loop_until_quit()?;
     instance::release();
@@ -109,7 +83,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
 /// Opens the window with chat events already applied and no network, for previews and screenshots.
 pub fn run_preview(events: Vec<bnet_core::social::Event>) -> Result<(), slint::PlatformError> {
-    let embed = prefer_x11().is_some();
     select_backend()?;
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), false)));
@@ -143,7 +116,6 @@ pub fn run_preview(events: Vec<bnet_core::social::Event>) -> Result<(), slint::P
         app.borrow_mut().states.entry("wow".into()).or_default().running = true;
     }
     win.show()?;
-    X11_EMBED.store(embed, std::sync::atomic::Ordering::Relaxed);
     slint::run_event_loop_until_quit()?;
     win.hide()
 }
