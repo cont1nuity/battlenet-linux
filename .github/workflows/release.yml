@@ -38,6 +38,16 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           fetch-depth: 0
 
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git curl pkgconf patchelf file mingw-w64-gcc \
+            gtk3 webkit2gtk-4.1 wpewebkit libxkbcommon libxkbcommon-x11 fontconfig \
+            librsvg gdk-pixbuf2 glib-networking github-cli
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
       # The version comes from the tag: the crates, the binaries, the file names and the About page all follow it, so
       # nothing has to be edited by hand before a release.
       - name: Take the version from the tag
@@ -75,16 +85,6 @@ jobs:
           sed -i -e '/./,$!d' notes.md
           sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' notes.md
           packaging/changelog-entry.sh "$VERSION" notes.md
-
-      - name: Install build dependencies
-        run: |
-          pacman -Syu --noconfirm --needed base-devel git curl pkgconf patchelf file mingw-w64-gcc \
-            gtk3 webkit2gtk-4.1 wpewebkit libxkbcommon libxkbcommon-x11 fontconfig \
-            librsvg gdk-pixbuf2 glib-networking github-cli
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
 
       - name: Build
         run: cargo build --release --locked --workspace
