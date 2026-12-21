@@ -26,6 +26,8 @@ fetch() {
 }
 fetch https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage linuxdeploy
 fetch https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh linuxdeploy-plugin-gtk.sh
+# Newer gdk-pixbuf (Arch) builds its loaders in and has no loader directory, which the plugin cannot copy: it gets an empty one.
+sed -i 's|^copy_lib_tree "\$gdk_pixbuf_binarydir" "\$APPDIR/"$|if [ -d "$gdk_pixbuf_binarydir" ]; then copy_lib_tree "$gdk_pixbuf_binarydir" "$APPDIR/"; else mkdir -p "$APPDIR/${gdk_pixbuf_binarydir/$LD_GTK_LIBRARY_PATH//usr/lib}"; fi|' "$TOOLS/linuxdeploy-plugin-gtk.sh"
 fetch https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage appimagetool
 
 export PATH=$TOOLS:$PATH
@@ -65,7 +67,7 @@ cp "$giotls" "$APPDIR/usr/lib/gio/modules/"
 
 # Bundle the libraries the programs need. The WebKit helpers go through the same step as executables and are moved
 # afterwards.
-# SKIP_GTK_PLUGIN=1 is for trying the script on a distribution whose gdk-pixbuf has no loader directory (Arch).
+# SKIP_GTK_PLUGIN=1 leaves the GTK plugin out (a quick try of the script; the login window then runs on the host's GTK setup).
 plugin=(--plugin gtk)
 [ -n "${SKIP_GTK_PLUGIN:-}" ] && plugin=()
 args=(--appdir "$APPDIR" "${plugin[@]}"
