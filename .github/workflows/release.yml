@@ -15,11 +15,17 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
+    # WPE WebKit with its platform API (the page view) is only packaged on distributions that track WebKit closely.
+    container: archlinux:latest
     env:
       TAG: ${{ github.event.release.tag_name }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      # The container is bare: git for the checkout, gh and curl for the steps that call GitHub.
+      - name: Prepare the container
+        run: pacman -Syu --noconfirm --needed git github-cli curl
+
       # A run started by a release belongs to the tag, so GitHub leaves it out of the checks of the commit. A status on
       # the commit puts the build behind the dot next to it.
       - name: Show the build on the commit
@@ -72,11 +78,9 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config patchelf curl file gcc-mingw-w64-x86-64 \
-            libgtk-3-dev libwebkit2gtk-4.1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
-            librsvg2-bin librsvg2-dev librsvg2-common libgdk-pixbuf2.0-dev libgdk-pixbuf2.0-bin glib-networking
+          pacman -Syu --noconfirm --needed base-devel git curl pkgconf patchelf file mingw-w64-gcc \
+            gtk3 webkit2gtk-4.1 wpewebkit libxkbcommon libxkbcommon-x11 fontconfig \
+            librsvg gdk-pixbuf2 glib-networking github-cli
 
       - uses: dtolnay/rust-toolchain@stable
 
