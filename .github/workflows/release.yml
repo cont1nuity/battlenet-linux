@@ -38,6 +38,10 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           fetch-depth: 0
 
+      # The checkout belongs to another user than the container's, which git refuses to read.
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm --needed base-devel git curl pkgconf patchelf file mingw-w64-gcc \
