@@ -1,0 +1,10 @@
+[package]
+name = "bnet-client-webproto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "net", "fs"] }
