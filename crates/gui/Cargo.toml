@@ -20,7 +20,7 @@ bnet-client-webproto = { path = "../webproto" }
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
-rustix = { version = "1", default-features = false, features = ["std", "event", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "event", "fs", "mm"] }
 bnet-core = { path = "../core", package = "bnet-client" }
 bnet-proton = { path = "../proton" }
 anyhow.workspace = true

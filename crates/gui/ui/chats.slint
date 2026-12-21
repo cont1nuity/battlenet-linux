@@ -1,5 +1,5 @@
-import { LineEdit, ListView } from "std-widgets.slint";
-import { P, Fonts, Motion, Menu, FocusCtl, Avatar, WinButton, ResizeEdges } from "widgets.slint";
+import { ListView } from "std-widgets.slint";
+import { Input, P, Fonts, Motion, Menu, FocusCtl, Avatar, WinButton, ResizeEdges } from "widgets.slint";
 import { FriendRow, ChatMsg, ChatPane, MenuLayer } from "social.slint";
 
 component ConversationRow inherits Rectangle {
@@ -101,7 +101,7 @@ export component ChatsWindow inherits Window {
                 VerticalLayout {
                     Rectangle {
                         height: 56px;
-                        LineEdit { x: 12px; width: parent.width - 24px; y: 9px; height: 38px; placeholder-text: "Search"; text <=> root.filter; edited(t) => { root.filter-changed(t); } }
+                        Input { x: 12px; width: parent.width - 24px; y: 9px; height: 38px; placeholder-text: "Search"; text <=> root.filter; edited(t) => { root.filter-changed(t); } }
                     }
                     if root.chats.length == 0: Text {
                         text: "No conversations yet.\nGroup chats are not available in this client.";

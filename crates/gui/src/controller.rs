@@ -38,6 +38,10 @@ pub(crate) enum Msg {
     InstallInfo(String, Result<bnet_core::fresh::ProductInfo, String>),
     SocialCreds(Result<social::Credentials, String>),
     Social(social::Event),
+    /// The web page has a new picture to draw (X11).
+    WebFrame,
+    /// What the product database says about the upgrade of a version (none when it has none).
+    Upgrade(String, Option<crate::official::Upgrade>),
     AppRelease(Result<Option<crate::selfupdate::Release>, String>),
     AppProgress(u8),
     AppInstalled(Result<(), String>),
@@ -84,6 +88,8 @@ pub(crate) struct GameState {
     /// Asking the game service for the BattleTag and the license list.
     pub(crate) lookup_busy: bool,
     pub(crate) lookup_tried: bool,
+    /// The test servers' licenses were asked for (a development build was opened without any).
+    pub(crate) dev_lookup_tried: bool,
     pub(crate) stopping: bool,
 }
 
@@ -217,7 +223,17 @@ pub(crate) struct App {
     pub(crate) gifts: Option<usize>,
     gifts_due: Option<Instant>,
     gifts_busy: bool,
+    /// The expansion to offer for versions that have one, by product.
+    pub(crate) upgrades: HashMap<String, crate::official::Upgrade>,
     pub(crate) app_update: AppUpdate,
+    /// The window about the launcher's update is open, and the result of a check the user asked for is awaited.
+    pub(crate) update_popup: bool,
+    update_manual: bool,
+    /// Where the new version was saved, when it is not a replacement of the running AppImage.
+    pub(crate) update_saved: Option<std::path::PathBuf>,
+    /// The version the user said "later" to, so it is not offered again until the launcher restarts.
+    update_dismissed: Option<String>,
+    update_due: Instant,
     /// The people shown on the About page, once asked for.
     pub(crate) contributors: Vec<String>,
     contributors_asked: bool,
@@ -445,7 +461,14 @@ impl App {
             gifts: None,
             gifts_due: None,
             gifts_busy: false,
+            upgrades: HashMap::new(),
             app_update: AppUpdate::Idle,
+            update_popup: false,
+            update_manual: false,
+            update_saved: None,
+            update_dismissed: None,
+            // A while after start, so the check does not compete with the window coming up; never in a test.
+            update_due: Instant::now() + if live { Duration::from_secs(20) } else { Duration::from_secs(365 * 24 * 3600) },
             contributors: crate::selfupdate::CONTRIBUTORS.iter().map(|s| s.to_string()).collect(),
             contributors_asked: false,
             whats_new,
@@ -564,6 +587,7 @@ impl App {
             if let Err(e) = fresh {
                 login::note_chat(&format!("no fresh game login, using the saved one: {e:#}"));
             }
+            login::keep_license_apart(&game, &name);
             let child = launch::start(&game, &[], Some(&log_path));
             let r = match child {
                 Ok(mut c) => {
@@ -620,10 +644,11 @@ impl App {
                     jobs.push((g.product.clone(), Want { icon: true, ..Want::default() }));
                 }
             }
-            if let Some(product) = self.page_product()
-                && self.icon_requested.insert(format!("panel:{product}"))
-            {
-                jobs.push((product, Want { page: true, ..Want::default() }));
+            // The page's own art, and that of the versions shown beside it.
+            for product in self.page_product().into_iter().chain(self.cfg.settings.side_by_side.iter().cloned()) {
+                if self.icon_requested.insert(format!("panel:{product}")) {
+                    jobs.push((product, Want { page: true, upgrade: true, ..Want::default() }));
+                }
             }
             if !jobs.is_empty() {
                 let send = self.sender();
@@ -640,6 +665,9 @@ impl App {
                                 && let Some(svg) = art.icon
                             {
                                 send(Msg::GameSvg(format!("official:{product}"), svg));
+                            }
+                            if want.upgrade {
+                                send(Msg::Upgrade(product.clone(), art.upgrade));
                             }
                             if want.page {
                                 send(Msg::Icon(format!("panel:{product}"), art.panel));
@@ -725,6 +753,9 @@ impl App {
                 crate::tray::TrayEvent::Show => self.show_window(),
                 crate::tray::TrayEvent::Play(name) => self.tray_play(&name),
                 crate::tray::TrayEvent::CheckUpdates => {
+                    // The answer comes in a window, so there is one to show it in.
+                    self.show_window();
+                    self.check_app_update(true);
                     for n in self.cfg.games.keys().cloned().collect::<Vec<_>>() {
                         self.check(&n);
                     }
@@ -889,7 +920,9 @@ impl App {
     }
 
     /// Asks GitHub for the newest release of the launcher.
-    pub(crate) fn check_app_update(&mut self) {
+    /// `manual`: the user asked, so the answer is shown in a window whatever it is.
+    pub(crate) fn check_app_update(&mut self, manual: bool) {
+        self.update_manual |= manual;
         if matches!(self.app_update, AppUpdate::Checking | AppUpdate::Downloading(..)) {
             return;
         }
@@ -901,10 +934,18 @@ impl App {
         });
     }
 
+    /// The window about the update was closed without updating: the version on offer is not pushed again this run.
+    pub(crate) fn dismiss_update(&mut self) {
+        if let AppUpdate::Available(r) = &self.app_update {
+            self.update_dismissed = Some(r.version.clone());
+        }
+    }
+
     /// Replaces the running AppImage with the release on offer.
     pub(crate) fn install_app_update(&mut self) {
-        let (AppUpdate::Available(release), Some(dest)) = (&self.app_update, crate::selfupdate::running_appimage()) else { return };
+        let (AppUpdate::Available(release), Some((dest, in_place))) = (&self.app_update, crate::selfupdate::install_destination()) else { return };
         let release = release.clone();
+        self.update_saved = (!in_place).then(|| dest.clone());
         self.app_update = AppUpdate::Downloading(release.version.clone(), 0);
         let send = self.sender();
         std::thread::spawn(move || {
@@ -988,31 +1029,35 @@ impl App {
         }
         let send = self.sender();
         let ticket = self.web_ticket.take();
-        // The page is drawn by the helper on the graphics card and shown on a subsurface of this window.
+        // On Wayland the page is drawn by the helper on the graphics card and shown on a subsurface of this window; on
+        // X11 there is nothing to put it on, so its pictures come over as memory and the window draws them.
         use slint::winit_030::WinitWindowAccessor;
-        let Some((display, surface)) = self.win.upgrade().and_then(|w| w.window().with_winit_window(crate::wlweb::handles_of).flatten()) else {
-            login::note_chat("could not start the web view: the launcher's window is not a Wayland window");
-            return;
-        };
-        let (presenter, support) = match crate::wlweb::Presenter::new(display, surface, {
-            let weak = self.win.clone();
-            Box::new(move || {
-                let weak = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak.upgrade() {
-                        w.window().request_redraw();
-                    }
-                });
-            })
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                login::note_chat(&format!("could not start the web view: {e:#}"));
-                return;
+        let handles = self.win.upgrade().and_then(|w| w.window().with_winit_window(crate::wlweb::handles_of).flatten());
+        let (presenter, support) = match handles {
+            Some((display, surface)) => match crate::wlweb::Presenter::new(display, surface, {
+                let weak = self.win.clone();
+                Box::new(move || {
+                    let weak = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak.upgrade() {
+                            w.window().request_redraw();
+                        }
+                    });
+                })
+            }) {
+                Ok((p, support)) => (crate::web::Screen::Wayland(p), Some(support)),
+                Err(e) => {
+                    login::note_chat(&format!("could not start the web view: {e:#}"));
+                    return;
+                }
+            },
+            None => {
+                let wake = self.sender();
+                (crate::web::Screen::Pixels(crate::pixweb::PixelPresenter::new(Box::new(move || wake(Msg::WebFrame)))), None)
             }
         };
         let log = std::fs::File::create(login::logs_dir().join("web.log")).map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from);
-        match crate::web::WebProc::spawn(&helper, url, ticket.as_ref().map(social::Secret::expose), &profile, presenter, &support, log, move |e| send(Msg::Web(e))) {
+        match crate::web::WebProc::spawn(&helper, url, ticket.as_ref().map(social::Secret::expose), &profile, presenter, support.as_ref(), log, move |e| send(Msg::Web(e))) {
             Ok(p) => {
                 let (w, h, s) = self.web_size;
                 if w > 0.0 {
@@ -1028,6 +1073,10 @@ impl App {
     }
 
     fn forget_web(&mut self) {
+        // A page that is gone leaves no picture behind.
+        if let Some(w) = self.win.upgrade() {
+            w.global::<crate::Web>().set_has_frame(false);
+        }
         self.web = None;
         self.web_ctx = None;
         self.web_shown = false;
@@ -1151,6 +1200,20 @@ impl App {
         self.save();
     }
 
+    /// Puts a favorite where `to` is in the strip, which lists only the games the launcher still knows.
+    pub(crate) fn move_favorite(&mut self, name: &str, to: usize) {
+        let games = &self.cfg.games;
+        let fav = &mut self.cfg.settings.favorites;
+        let shown: Vec<&String> = fav.iter().filter(|n| games.contains_key(*n)).collect();
+        let (Some(from), Some(target)) = (fav.iter().position(|n| n == name), shown.get(to).and_then(|t| fav.iter().position(|n| n == *t))) else { return };
+        if from == target {
+            return;
+        }
+        let item = fav.remove(from);
+        fav.insert(target, item);
+        self.save();
+    }
+
     /// Who is logged in for this game; one login covers every game.
     pub(crate) fn account(&self, name: &str) -> Option<login::Saved> {
         self.cfg.games.get(name).and_then(|g| login::account_login(g, name))
@@ -1210,13 +1273,16 @@ impl App {
         });
     }
 
-    pub(crate) fn set_account(&mut self, name: &str, account: &str) {
+    /// Remembers the license a version of the game plays with; it is set for the game at each start.
+    pub(crate) fn set_account(&mut self, name: &str, product: &str, account: &str) {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
-        self.states.entry(name.into()).or_default().account_busy = true;
+        let st = self.states.entry(name.into()).or_default();
+        st.account_busy = true;
+        let current = st.account.clone().flatten();
         let send = self.sender();
-        let (name, account) = (name.to_string(), account.to_string());
+        let (name, product, account) = (name.to_string(), product.to_string(), account.to_string());
         std::thread::spawn(move || {
-            let r = login::set_game_account(&game, &account).map(|_| Some(account)).map_err(|e| format!("{e:#}"));
+            let r = login::set_choice(&game, &name, &product, &account).map(|_| current).map_err(|e| format!("{e:#}"));
             send(Msg::Account(name, r));
         });
     }
@@ -1226,6 +1292,13 @@ impl App {
         // Chat did not answer in time: make the login with a sign-in of its own.
         for (name, _, _, wanted) in take_where(&mut self.token_wait, |w| w.2.elapsed() > Duration::from_secs(20)) {
             self.token_ready(&name, wanted, None);
+        }
+        // Now and then the launcher looks for a new version of itself.
+        if self.cfg.settings.check_for_updates && Instant::now() >= self.update_due {
+            self.update_due = Instant::now() + Duration::from_secs(6 * 3600);
+            if matches!(self.app_update, AppUpdate::Idle | AppUpdate::Current | AppUpdate::Failed(_)) {
+                self.check_app_update(false);
+            }
         }
         if let Some((id, due)) = self.avatar_wait {
             if self.chat.own_avatar == Some(id) {
@@ -1314,6 +1387,7 @@ impl App {
                         st.account = None;
                         st.account_failed = false;
                         st.lookup_tried = false;
+                        st.dev_lookup_tried = false;
                         self.start_lookup(&n);
                         self.refresh_account(&n);
                         if self.account(&n).is_some() {
@@ -1383,12 +1457,42 @@ impl App {
                         self.chat.dirty = true;
                     }
                 }
+                Msg::Upgrade(product, up) => match up {
+                    Some(up) => {
+                        self.upgrades.insert(product, up);
+                    }
+                    None => {
+                        self.upgrades.remove(&product);
+                    }
+                },
+                Msg::WebFrame => {
+                    if let (Some(crate::web::Screen::Pixels(p)), Some(w)) = (self.web.as_ref().map(|w| &w.presenter), self.win.upgrade())
+                        && let Some(img) = p.take()
+                    {
+                        let web = w.global::<crate::Web>();
+                        web.set_frame(slint::Image::from_rgba8(img));
+                        web.set_has_frame(true);
+                    }
+                }
                 Msg::AppRelease(r) => {
                     self.app_update = match r {
                         Ok(Some(rel)) if crate::selfupdate::newer(&rel.version, crate::selfupdate::VERSION) => AppUpdate::Available(rel),
                         Ok(_) => AppUpdate::Current,
                         Err(e) => AppUpdate::Failed(format!("Could not check for updates: {e}")),
                     };
+                    let manual = std::mem::take(&mut self.update_manual);
+                    match &self.app_update {
+                        // Offered unless it was turned down already; a check the user asked for always says something.
+                        AppUpdate::Available(rel) if manual || self.update_dismissed.as_deref() != Some(rel.version.as_str()) => {
+                            self.update_popup = true;
+                            let shown = self.win.upgrade().is_some_and(|w| w.window().is_visible() && !w.window().is_minimized());
+                            if !shown {
+                                desktop_notice("Battle.net update available", &format!("Version {} is available (you have {}). Open the launcher to update.", rel.version, crate::selfupdate::VERSION));
+                            }
+                        }
+                        AppUpdate::Current | AppUpdate::Failed(_) if manual => self.update_popup = true,
+                        _ => {}
+                    }
                 }
                 Msg::AppProgress(p) => {
                     if let AppUpdate::Downloading(_, d) = &mut self.app_update {
@@ -1961,6 +2065,25 @@ impl App {
         out
     }
 
+    /// The versions shown side by side, in order, with the page's own among them; just that one when none are chosen.
+    /// The list is kept as the user arranged it, so the page's version stays where it is when another one takes its place.
+    pub(crate) fn shown_versions(&self, page: &str) -> Vec<String> {
+        let entries = self.version_entries(bnet_core::catalog::family_id(page));
+        arrange(&self.cfg.settings.side_by_side, |p| entries.iter().any(|(_, _, q)| q == p), page)
+    }
+
+    /// The page moved from one version to another: the new one takes the old one's place among those shown, unless it is shown already.
+    pub(crate) fn follow_version(&mut self, from: Option<String>, to: Option<String>) {
+        use bnet_core::catalog::family_id;
+        let (Some(from), Some(to)) = (from, to) else { return };
+        if from == to || family_id(&from) != family_id(&to) {
+            return;
+        }
+        if take_place(&mut self.cfg.settings.side_by_side, &from, &to) {
+            self.save();
+        }
+    }
+
     /// The product whose page is shown: a version waiting to be installed, else the selected game's.
     pub(crate) fn page_product(&self) -> Option<String> {
         let name = self.selected.as_ref().filter(|n| self.cfg.games.contains_key(*n))?;
@@ -1980,12 +2103,17 @@ impl App {
         let Some(saved) = self.account(&name) else { return };
         let Ok((_, region)) = bnet_core::bgs::endpoint(&saved.region) else { return };
         let program = bnet_core::bgs::program_code(if saved.key.is_empty() { "WoW" } else { &saved.key });
-        for l in &saved.licenses {
-            if self.account_asked.get(&l.id).is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
-                continue;
+        // The page's version and the ones beside it; the development builds' licenses are on the test servers, a region of their own.
+        let products: Vec<String> = self.page_product().into_iter().chain(self.cfg.settings.side_by_side.iter().cloned()).collect();
+        for product in products {
+            let (licenses, region) = if bnet_core::catalog::is_test_realm(&product) { (&saved.dev_licenses, bnet_core::bgs::TEST_REGION) } else { (&saved.licenses, region) };
+            for l in licenses {
+                if self.account_asked.get(&l.id).is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+                    continue;
+                }
+                self.account_asked.insert(l.id, Instant::now());
+                self.chat_send(social::Command::AccountStatus { id: l.id, program, region });
             }
-            self.account_asked.insert(l.id, Instant::now());
-            self.chat_send(social::Command::AccountStatus { id: l.id, program, region });
         }
     }
 
@@ -1996,9 +2124,54 @@ impl App {
     }
 }
 
+/// The versions shown side by side, in the user's order: the arranged ones that exist, with the page's own among them
+/// (in front when it is not arranged); just the page's own when nothing is arranged.
+fn arrange(list: &[String], known: impl Fn(&str) -> bool, page: &str) -> Vec<String> {
+    let list: Vec<String> = list.iter().filter(|p| known(p)).cloned().collect();
+    if list.is_empty() {
+        vec![page.to_string()]
+    } else if list.iter().any(|p| p == page) {
+        list
+    } else {
+        std::iter::once(page.to_string()).chain(list).collect()
+    }
+}
+
+/// The page moved from `from` to `to`: `to` takes `from`'s place in the arrangement, unless it is in it already.
+fn take_place(list: &mut [String], from: &str, to: &str) -> bool {
+    if list.iter().any(|p| p == to) {
+        return false;
+    }
+    match list.iter().position(|p| p == from) {
+        Some(i) => {
+            list[i] = to.to_string();
+            true
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_order_of_versions_survives_switching_the_page() {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let known = |p: &str| p != "gone";
+        let mut list = v(&["wow", "wowf", "wow_classic"]);
+        assert_eq!(arrange(&list, known, "wowf"), v(&["wow", "wowf", "wow_classic"]), "the page's own version keeps its place");
+        assert_eq!(arrange(&list, known, "wow_classic"), v(&["wow", "wowf", "wow_classic"]));
+        assert_eq!(arrange(&list, known, "wowt"), v(&["wowt", "wow", "wowf", "wow_classic"]), "a version not arranged goes in front");
+        assert_eq!(arrange(&v(&["gone", "wow"]), known, "wowf"), v(&["wowf", "wow"]), "versions that no longer exist are left out");
+        assert_eq!(arrange(&[], known, "wow"), v(&["wow"]));
+        // Switching to one that is not shown takes the old one's place; to one that is shown changes nothing.
+        assert!(take_place(&mut list, "wowf", "wowt"));
+        assert_eq!(list, v(&["wow", "wowt", "wow_classic"]));
+        assert!(!take_place(&mut list, "wowt", "wow"));
+        assert_eq!(list, v(&["wow", "wowt", "wow_classic"]));
+        assert!(!take_place(&mut list, "wowf", "wow_beta"), "the old one was not shown");
+    }
 
     #[test]
     fn progress_survives_a_byte_count_past_the_total() {

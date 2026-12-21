@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, LineEdit } from "std-widgets.slint";
 
 // Palette and small widgets in the style of the official Battle.net launcher.
 
@@ -324,6 +324,31 @@ export component MenuItem inherits Rectangle {
     ta := TouchArea { enabled: root.enabled; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
 }
 
+/// A menu entry with a box in front that can be ticked.
+export component CheckItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 30px; border-radius: 3px;
+    background: root.enabled && ta.has-hover ? #ffffff14 : transparent;
+    Rectangle {
+        x: 10px; y: 8px; width: 14px; height: 14px; border-radius: 3px; border-width: 1.5px;
+        border-color: root.checked ? P.accent : P.weak;
+        background: root.checked ? P.accent : transparent;
+        animate background, border-color { duration: Motion.quick; }
+        Path {
+            width: parent.width; height: parent.height; viewbox-width: 14; viewbox-height: 14;
+            commands: "M 3 7.5 L 6 10.5 L 11 4";
+            stroke: white; stroke-width: 1.8px; stroke-line-cap: round; stroke-line-join: round;
+            opacity: root.checked ? 1 : 0;
+            animate opacity { duration: Motion.quick; }
+        }
+    }
+    Text { x: 34px; width: parent.width - 44px; text: root.text; color: root.enabled ? P.text : P.weak; font-size: 14px * Fonts.scale; vertical-alignment: center; overflow: elide; }
+    ta := TouchArea { enabled: root.enabled; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
+}
+
 // Progress bar with a label inside, as in the official client's download strip.
 export component Progress inherits Rectangle {
     in property <float> value;
@@ -437,8 +462,10 @@ export component UpCombo inherits Rectangle {
     in property <length> menu-height;
     in property <string> current-value;
     in property <string> kind;
+    // handed to the menu, to tell which one asked
+    in property <string> arg;
     in property <bool> enabled: true;
-    property <bool> mine: Menu.open && Menu.kind == root.kind;
+    property <bool> mine: Menu.open && Menu.kind == root.kind && Menu.arg == root.arg;
     height: 36px; border-radius: 3px;
     background: !root.enabled ? #1b202a : root.mine || ta.has-hover ? #2c3442 : #222833;
     animate background { duration: Motion.quick; }
@@ -454,7 +481,7 @@ export component UpCombo inherits Rectangle {
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } }
         clicked => {
-            Menu.show(self.absolute-position.x, self.absolute-position.y - root.menu-height - 4px, root.width, root.kind, "", "", false, false, -1);
+            Menu.show(self.absolute-position.x, self.absolute-position.y - root.menu-height - 4px, root.width, root.kind, root.arg, "", false, false, -1);
         }
     }
 }
@@ -475,5 +502,33 @@ export component ResizeEdges inherits Rectangle {
         TouchArea { x: parent.width - 6px; y: parent.height - 6px; width: 6px; height: 6px; mouse-cursor: MouseCursor.nwse-resize; pointer-event(e) => { if (e.kind == PointerEventKind.down) { root.resize(4, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); } } }
         // Thin outline, since there is no OS frame.
         Rectangle { border-width: 1px; border-color: #2a313f; background: transparent; }
+    }
+}
+
+/// A text field: the standard one with an accent line that grows from the middle and a faint glow while it has the cursor.
+export component Input inherits Rectangle {
+    in-out property <string> text <=> le.text;
+    in property <string> placeholder-text <=> le.placeholder-text;
+    in property <bool> read-only <=> le.read-only;
+    in property <bool> enabled <=> le.enabled;
+    in property <InputType> input-type <=> le.input-type;
+    out property <bool> has-focus <=> le.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    forward-focus: le;
+    public function paste() { le.paste(); }
+    min-height: le.min-height;
+    preferred-height: le.preferred-height;
+    horizontal-stretch: 1;
+    le := LineEdit {
+        width: parent.width; height: parent.height;
+        edited(t) => { root.edited(t); }
+        accepted(t) => { root.accepted(t); }
+    }
+    Rectangle { background: P.accent; opacity: le.has-focus ? 0.07 : 0; animate opacity { duration: Motion.quick; easing: ease-out; } }
+    Rectangle {
+        y: parent.height - 2px; height: 2px; background: P.accent;
+        x: le.has-focus ? 0px : parent.width / 2; width: le.has-focus ? parent.width : 0px;
+        animate x, width { duration: Motion.medium; easing: ease-out; }
     }
 }

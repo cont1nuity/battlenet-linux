@@ -1,5 +1,5 @@
-import { CheckBox, SpinBox, ComboBox, LineEdit, TextEdit, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
-import { P, Fonts, Motion, Menu, Link, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, CogButton, FadeImage, UpCombo, MenuItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
+import { CheckBox, SpinBox, ComboBox, Slider, TextEdit, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
+import { Input, P, Fonts, Motion, Menu, Link, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, CogButton, FadeImage, UpCombo, MenuItem, CheckItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
 import { FriendsPanel, Social, FriendRow, ChatMsg, MenuLayer, TipLayer } from "social.slint";
 import { ChatsWindow } from "chats.slint";
 export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion, Menu }
@@ -30,6 +30,9 @@ export struct AvatarChoice {
 }
 
 export global Web {
+    // The page's picture, where the window draws it itself (X11) instead of the window system showing it
+    in property <image> frame;
+    in property <bool> has-frame;
     in property <string> url;
     in property <bool> loading;
     in property <bool> can-back;
@@ -75,6 +78,59 @@ export struct GameRow {
     initials: string,
 }
 
+/// A version shown next to the one on the page.
+export struct PanelRow {
+    product: string,
+    // the launcher's name for the installed game, empty when there is none
+    name: string,
+    title: string,
+    art: image,
+    has-art: bool,
+    logo: image,
+    label: string,
+    enabled: bool,
+    version-text: string,
+    version-warn: bool,
+    running: bool,
+    // the license it plays with, and what the service says of it
+    license: string,
+    license-visible: bool,
+    license-enabled: bool,
+    license-count: int,
+    // the license it plays with lacks the newest expansion
+    upgrade: bool,
+    // download progress, while it installs or updates
+    progress-visible: bool,
+    progress-value: float,
+    progress-text: string,
+    // the version on the page
+    selected: bool,
+    // its place among the versions shown, from the left
+    slot: int,
+    notice: string,
+    notice-kind: int,
+    gametime: string,
+}
+
+/// One license a version beside the page's own can play with.
+export struct PanelLicense {
+    product: string,
+    label: string,
+    current: bool,
+}
+
+/// A version in the list of what can be shown next to each other.
+export struct ViewVersion {
+    product: string,
+    title: string,
+    checked: bool,
+    // the one on the page itself
+    main: bool,
+    // ticked ones can be moved
+    can-up: bool,
+    can-down: bool,
+}
+
 /// A card of the library: one game, installed or not.
 export struct LibRow {
     // the launcher's name for the installed game, empty when there is none
@@ -107,6 +163,71 @@ export struct NewsRow {
     has-thumb: bool,
 }
 
+/// The green "Upgrade Available" of the official launcher: the license lacks the newest expansion.
+component UpgradeButton inherits Rectangle {
+    callback clicked();
+    height: 30px; border-radius: 3px; border-width: 1px; border-color: #6cdb00;
+    background: ta.has-hover ? #6cdb0030 : #6cdb0014;
+    animate background { duration: Motion.quick; }
+    Text { text: "↑  Upgrade Available"; color: #6cdb00; font-size: 13px * Fonts.scale; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
+}
+
+/// One version shown next to the page's own: its art and logo, and what Play (or Install) does.
+component GamePanel inherits FadeIn {
+    in property <PanelRow> p;
+    in property <bool> show-art: true;
+    in property <bool> show-account: true;
+    // outline the one on the page (when the tiles are in a grid)
+    in property <bool> highlight;
+    callback act();
+    callback pick();
+    callback cog(length, length);
+    callback upgrade();
+    background: #14171d;
+    border-radius: root.highlight ? 4px : 0px;
+    clip: true;
+    FadeImage { width: parent.width; height: parent.height; source: root.p.art; opacity: root.p.has-art && root.show-art ? 1 : 0; animate opacity { duration: Motion.medium; easing: ease-out; } }
+    Rectangle { y: parent.height - 300px; height: 300px; background: @linear-gradient(180deg, #14171d00 0%, #14171dd8 70%); }
+    // the logo gives way when the tile is short
+    property <length> logo-h: max(48px, min((root.width - 80px) * 0.955, root.height - 250px));
+    FadeImage { x: (parent.width - self.width) / 2; y: 14px; width: root.logo-h / 0.955; height: root.logo-h; source: root.p.logo; fit: contain; }
+    // a click on the artwork makes this the version on the page
+    TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.pick(); } }
+    VerticalLayout {
+        padding-left: 24px; padding-right: 24px; padding-bottom: 24px; spacing: 8px;
+        alignment: end;
+        if root.p.progress-visible: Progress { value: root.p.progress-value; text: root.p.progress-text; }
+        if root.p.upgrade: UpgradeButton { clicked => { root.upgrade(); } }
+        if root.p.notice != "": HorizontalLayout {
+            spacing: 8px; height: 22px; alignment: start;
+            Rectangle {
+                width: 18px;
+                if root.p.notice-kind == 1: Rectangle { x: 1px; y: 2px; width: 14px; height: 14px; border-radius: 7px; border-width: 1.6px; border-color: P.warn; }
+                if root.p.notice-kind == 1: Path { x: 1px; y: 2px; width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14; commands: "M 3 3 L 11 11"; stroke: P.warn; stroke-width: 1.6px; }
+                if root.p.notice-kind != 1: Path { x: 0px; y: 1px; width: 18px; height: 16px; viewbox-width: 18; viewbox-height: 16; commands: "M 9 1.5 L 16.5 14.5 L 1.5 14.5 Z M 9 6 L 9 10 M 9 12 L 9 12.1"; stroke: P.warn; stroke-width: 1.5px; stroke-line-join: round; stroke-line-cap: round; }
+            }
+            Text { text: root.p.notice; color: P.warn; font-size: 13px * Fonts.scale; vertical-alignment: center; }
+        }
+        if root.p.gametime != "": Text { text: root.p.gametime; color: P.weak; font-size: 12px * Fonts.scale; }
+        Text { text: root.p.title; color: P.text; font-size: 16px * Fonts.scale; font-weight: 700; overflow: elide; }
+        if root.p.license-visible && root.show-account: UpCombo { kind: "plicenses"; arg: root.p.product; menu-height: root.p.license-count * 32px + 10px; current-value: root.p.license; enabled: root.p.license-enabled; }
+        HorizontalLayout {
+            spacing: 2px; height: 50px;
+            Btn {
+                horizontal-stretch: 1; height: 50px; text: root.p.label; primary: !root.p.running; text-color: root.p.running ? P.bad : P.text; font-size: 20px * Fonts.scale;
+                enabled: root.p.enabled;
+                clicked => { root.act(); }
+            }
+            if root.p.name != "": CogButton {
+                clicked => { root.cog(self.absolute-position.x + self.width + 6px, self.absolute-position.y); }
+            }
+        }
+        Text { text: root.p.version-text; color: root.p.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+    }
+    Rectangle { border-width: root.highlight && root.p.selected ? 2px : 0px; border-color: P.accent; border-radius: root.highlight ? 4px : 0px; animate border-width { duration: Motion.quick; } }
+}
+
 /// An article below the carousel.
 component NewsCard inherits Rectangle {
     in property <NewsRow> item;
@@ -135,7 +256,7 @@ component NewsView inherits Rectangle {
     property <int> cols: Math.max(1, Math.floor((root.width - 2 * root.side + root.gap) / (280px + root.gap)));
     property <int> rows: Math.ceil(root.more.length / self.cols);
     property <length> carousel-h: 340px;
-    property <length> list-y: 20px + root.carousel-h + 54px;
+    property <length> list-y: root.featured.length > 0 ? 20px + root.carousel-h + 54px : 20px;
     // The carousel moves on by itself, unless the animations are off.
     Timer {
         interval: 7s;
@@ -143,10 +264,10 @@ component NewsView inherits Rectangle {
         triggered => { root.idx = Math.mod(root.idx + 1, root.featured.length); }
     }
     changed featured => { if root.idx >= root.featured.length { root.idx = 0; } }
-    if root.featured.length == 0: Text { x: root.side; y: 24px; text: root.status; color: P.weak; font-size: 15px * Fonts.scale; }
+    if root.featured.length == 0 && root.more.length == 0: Text { x: root.side; y: 24px; text: root.status; color: P.weak; font-size: 15px * Fonts.scale; }
     ScrollView {
         width: parent.width; height: parent.height;
-        opacity: root.featured.length > 0 ? 1 : 0;
+        opacity: root.featured.length + root.more.length > 0 ? 1 : 0;
         animate opacity { duration: Motion.medium; easing: ease-out; }
         content-height: root.list-y + 36px + root.rows * (240px + root.gap) + 20px;
         if root.featured.length > 0: Rectangle {
@@ -181,7 +302,7 @@ component NewsView inherits Rectangle {
                 TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.idx = i; } }
             }
         }
-        if root.more.length > 0: Text { x: root.side; y: root.list-y - 4px; text: "More news"; color: P.text; font-size: 20px * Fonts.scale; font-weight: 700; }
+        if root.more.length > 0: Text { x: root.side; y: root.list-y - 4px; text: root.featured.length > 0 ? "More news" : "News"; color: P.text; font-size: 20px * Fonts.scale; font-weight: 700; }
         for r[i] in root.more: NewsCard {
             x: root.side + Math.mod(i, root.cols) * (280px + root.gap);
             y: root.list-y + 36px + Math.floor(i / root.cols) * (240px + root.gap);
@@ -198,7 +319,6 @@ component Field inherits HorizontalLayout {
     @children
 }
 
-/// The favorite games, which can be dragged into another order.
 /// A tab above the library: a list of games and how many there are.
 component LibTab inherits Rectangle {
     in property <string> text;
@@ -314,6 +434,7 @@ component WebPane inherits Rectangle {
             init => { Web.resized(self.width, self.height); Web.geometry(self.ax, self.ay, self.width, self.height); }
             // Behind the page, which is shown over it by the window system.
             Text { text: "Loading..."; color: P.weak; font-size: 16px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+            if Web.has-frame: Image { x: 0; y: 0; width: parent.width; height: parent.height; source: Web.frame; image-fit: fill; }
             fs := FocusScope {
                 key-pressed(e) => { Web.key(true, e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? 4 : 0) + (e.modifiers.alt ? 8 : 0) + (e.modifiers.meta ? 64 : 0)); return accept; }
                 key-released(e) => { Web.key(false, e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? 4 : 0) + (e.modifiers.alt ? 8 : 0) + (e.modifiers.meta ? 64 : 0)); return accept; }
@@ -413,10 +534,37 @@ export component MainWindow inherits Window {
     in property <[NewsRow]> news-more;
     in property <string> news-status;
     callback open-news(string);
+    // What the page shows, and the other versions beside it.
+    in property <bool> view-news: true;
+    in property <bool> view-featured: true;
+    in property <bool> view-art: true;
+    in property <bool> view-grid: false;
+    in property <bool> view-version-box: true;
+    in property <bool> view-account-box: true;
+    // the size of a tile (set while the sliders move; the values are kept when they are let go)
+    in-out property <float> tile-w-val: 250;
+    in-out property <float> tile-h-val: 640;
+    in-out property <bool> tile-fit: true;
+    callback tile-changed(float, float, bool);
+    in property <[PanelRow]> panels;
+    in property <[PanelLicense]> panel-licenses;
+    callback panel-pick-license(string, string);
+    // make a version the one on the page
+    callback panel-select(string, string);
+    // where the page's own version stands among the ones shown
+    in property <int> main-slot;
+    in property <[ViewVersion]> view-versions;
+    // "news", "featured", "art" or "side:<product>"
+    callback view-option(string);
+    callback panel-action(string, string);
+    callback panel-install(string);
     // The page shows a version that is not set up: Play is Install, and there is no cogwheel.
     in property <bool> page-virtual;
     callback install-version();
     // What the service says about the license in use: a line when it is banned or locked, and the game time.
+    // The product of the version on the page when it has an upgrade to offer, else empty.
+    in property <string> page-upgrade;
+    callback open-upgrade(string);
     in property <string> account-notice;
     in property <int> account-notice-kind;
     in property <string> gametime-text;
@@ -436,6 +584,11 @@ export component MainWindow inherits Window {
     callback set-lib-filter(int);
     callback lib-search-changed(string);
     callback toggle-favorite(string);
+    // moves a favorite to a place (an index in the favorites strip)
+    callback move-favorite(string, int);
+    property <bool> fav-drag;
+    property <int> fav-from: -1;
+    property <int> fav-to: -1;
     callback add-game-open();
 
     // ---- selected game's page
@@ -540,6 +693,17 @@ export component MainWindow inherits Window {
     in property <string> repo-url;
     // the launcher's own updates: what to tell, whether to wait, and what can be done about it
     in property <string> update-status;
+    in-out property <bool> update-popup-open;
+    in property <string> update-popup-heading;
+    in property <string> update-popup-title;
+    in property <string> update-popup-detail;
+    // download progress 0..1, or below 0 when there is none
+    in property <float> update-progress: -1;
+    // the running AppImage is what gets replaced
+    in property <bool> update-in-place;
+    callback update-popup-closed();
+    in-out property <bool> check-for-updates: true;
+    property <bool> update-popup-live;
     in property <bool> update-busy;
     in property <bool> update-available;
     in property <bool> update-can-install;
@@ -610,8 +774,9 @@ export component MainWindow inherits Window {
     changed settings-open => { if root.settings-open { root.settings-live = true; } }
     changed add-open => { if root.add-open { root.add-live = true; } }
     changed login-open => { if root.login-open { root.login-live = true; } }
+    changed update-popup-open => { if root.update-popup-open { root.update-popup-live = true; } }
     changed changes-open => { if root.changes-open { root.changes-live = true; } }
-    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live || root.changes-live;
+    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live || root.changes-live || root.update-popup-live;
     in property <bool> login-window-mode;
     in property <string> login-url;
     in-out property <string> login-paste;
@@ -687,21 +852,45 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 padding-left: 14px; spacing: 0px;
                                 Text { text: "FAVORITES"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; vertical-alignment: center; width: 86px * Fonts.scale; }
-                                for f in root.favorites: Rectangle {
+                                for f[i] in root.favorites: Rectangle {
                                     width: 58px;
-                                    background: fav-ta.has-hover && !f.selected ? #ffffff0c : transparent;
-                                    animate background { duration: Motion.quick; }
-                                    Tile { x: (parent.width - self.width) / 2; y: 7px; width: 32px; height: 32px; icon: f.icon; has-icon: f.has-icon; tint: f.tint; initials: f.initials; }
-                                    Rectangle {
-                                        y: parent.height - 3px; height: 3px; background: P.accent;
-                                        x: f.selected ? 0px : parent.width / 2; width: f.selected ? parent.width : 0px;
-                                        animate x, width { duration: Motion.medium; easing: ease-out; }
+                                    // the dragged one rides on top of its neighbours
+                                    z: root.fav-from == i ? 10 : 0;
+                                    cell := Rectangle {
+                                        width: parent.width; height: parent.height;
+                                        // the others step aside while one is dragged over them; the dragged one follows the pointer
+                                        x: root.fav-from == i ? min(max(fav-ta.mouse-x - fav-ta.pressed-x, -i * 58px), (root.favorites.length - 1 - i) * 58px)
+                                            : root.fav-from < 0 ? 0px
+                                            : (root.fav-from < root.fav-to && i > root.fav-from && i <= root.fav-to) ? -58px
+                                            : (root.fav-from > root.fav-to && i < root.fav-from && i >= root.fav-to) ? 58px : 0px;
+                                        animate x { duration: root.fav-from >= 0 && root.fav-from != i ? Motion.quick : 0ms; easing: ease-out; }
+                                        background: root.fav-from == i ? #2a313f : fav-ta.has-hover && !f.selected ? #ffffff0c : transparent;
+                                        animate background { duration: Motion.quick; }
+                                        Tile { x: (parent.width - self.width) / 2; y: 7px; width: 32px; height: 32px; icon: f.icon; has-icon: f.has-icon; tint: f.tint; initials: f.initials; }
+                                        Rectangle {
+                                            y: parent.height - 3px; height: 3px; background: P.accent;
+                                            x: f.selected ? 0px : parent.width / 2; width: f.selected ? parent.width : 0px;
+                                            animate x, width { duration: Motion.medium; easing: ease-out; }
+                                        }
                                     }
                                     fav-ta := TouchArea {
-                                        mouse-cursor: MouseCursor.pointer;
-                                        clicked => { root.select-game(f.name); }
+                                        mouse-cursor: root.fav-from == i ? MouseCursor.grabbing : MouseCursor.pointer;
+                                        clicked => { if !root.fav-drag { root.select-game(f.name); } }
+                                        moved => {
+                                            if !root.fav-drag && abs(self.mouse-x - self.pressed-x) > 8px { root.fav-drag = true; root.fav-from = i; root.fav-to = i; }
+                                            if root.fav-drag && root.fav-from == i {
+                                                root.fav-to = Math.max(0, Math.min(root.favorites.length - 1, i + Math.round((self.mouse-x - self.pressed-x) / 58px)));
+                                            }
+                                        }
                                         pointer-event(e) => {
                                             if e.kind == PointerEventKind.down { FocusCtl.tick += 1; }
+                                            if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.fav-drag {
+                                                // no animation on the way out: the model reorders at the same moment
+                                                root.fav-drag = false;
+                                                root.fav-from = -1;
+                                                if root.fav-to != i { root.move-favorite(f.name, root.fav-to); }
+                                                root.fav-to = -1;
+                                            }
                                             if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
                                                 Menu.show(fav-ta.absolute-position.x + fav-ta.mouse-x, fav-ta.absolute-position.y + fav-ta.mouse-y, 210px, "game", f.name, "", true, false, -1);
                                             }
@@ -716,94 +905,159 @@ export component MainWindow inherits Window {
                                         animate background { duration: Motion.quick; }
                                         Text { text: "+"; color: P.text; font-size: 20px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
                                     }
-                                    add-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { add-pop.show(); } }
-                                    add-pop := PopupWindow {
-                                        x: 0px; y: parent.height + 4px; width: 280px;
-                                        close-policy: close-on-click-outside;
-                                        Rectangle { background: #1b202a; border-radius: 4px; border-width: 1px; border-color: P.line; }
-                                        VerticalLayout {
-                                            padding: 6px; spacing: 0px;
-                                            for g in root.games: Rectangle {
-                                                height: g.favorite ? 0px : 40px;
-                                                visible: !g.favorite;
-                                                background: pick-ta.has-hover ? P.row-hover : transparent;
-                                                Tile { x: 8px; y: 6px; width: 28px; height: 28px; icon: g.icon; has-icon: g.has-icon; tint: g.tint; initials: g.initials; }
-                                                Text { x: 46px; width: parent.width - 54px; text: g.title; color: P.text; font-size: 14px * Fonts.scale; vertical-alignment: center; overflow: elide; }
-                                                pick-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.toggle-favorite(g.name); add-pop.close(); } }
-                                            }
-                                            if root.games.length == root.favorites.length: Text { height: 36px; x: 12px; width: parent.width - 36px; text: "All your games are favorites"; color: P.weak; font-size: 13px * Fonts.scale; vertical-alignment: center; overflow: elide; }
-                                            Rectangle {
-                                                height: 40px;
-                                                background: more-ta.has-hover ? P.row-hover : transparent;
-                                                Text { x: 12px; width: parent.width - 24px; text: "Add a game..."; color: P.text; font-size: 14px * Fonts.scale; vertical-alignment: center; overflow: elide; }
-                                                more-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { add-pop.close(); root.add-game-open(); } }
-                                            }
-                                        }
+                                    add-ta := TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } }
+                                        clicked => { Menu.show(self.absolute-position.x, self.absolute-position.y + 46px, 280px, "favadd", "", "", false, false, -1); }
                                     }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
+                                // what the page shows
+                                Rectangle {
+                                    width: root.selected >= 0 ? 118px * Fonts.scale : 0px;
+                                    visible: root.selected >= 0;
+                                    Rectangle {
+                                        x: 0px; y: 8px; width: parent.width - 12px; height: 30px; border-radius: 3px;
+                                        background: view-ta.has-hover || (Menu.open && Menu.kind == "view") ? #ffffff1e : #ffffff0e;
+                                        animate background { duration: Motion.quick; }
+                                        Text { text: "Customize"; color: P.text; font-size: 13px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    view-ta := TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } }
+                                        clicked => { Menu.show(self.absolute-position.x + self.width - 276px, self.absolute-position.y + 40px, 280px, "view", "", "", false, false, -1); }
+                                    }
+                                }
                             }
                         }
                     }
 
                     HorizontalLayout {
-                        // ===== a game's page: its art and the controls, with its news beside it =====
-                        if root.selected >= 0: FadeIn {
-                            width: 340px;
-                            background: #14171d;
-                            clip: true;
-                            FadeImage {
-                                width: parent.width; height: parent.height;
-                                source: root.page-panel;
-                                opacity: root.has-page-panel ? 1 : 0;
-                                animate opacity { duration: Motion.medium; easing: ease-out; }
-                            }
-                            Rectangle { y: parent.height - 340px; height: 340px; background: @linear-gradient(180deg, #14171d00 0%, #14171dd8 70%); }
-                            FadeImage {
-                                x: 40px; y: 18px; width: parent.width - 80px; height: self.width * 0.955;
-                                source: root.page-logo; fit: contain;
-                            }
-                            VerticalLayout {
-                                padding-left: 24px; padding-right: 24px; padding-bottom: 24px; spacing: 8px;
-                                alignment: end;
-                                if root.progress-visible: Progress { value: root.progress-value; text: root.progress-text; }
-                                if root.account-notice != "": HorizontalLayout {
-                                    spacing: 8px; height: 22px; alignment: start;
-                                    Rectangle {
-                                        width: 18px;
-                                        // a triangle with a bar for a lock or a suspension, a crossed circle for a ban
-                                        if root.account-notice-kind == 1: Rectangle { x: 1px; y: 2px; width: 14px; height: 14px; border-radius: 7px; border-width: 1.6px; border-color: P.warn; }
-                                        if root.account-notice-kind == 1: Path { x: 1px; y: 2px; width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14; commands: "M 3 3 L 11 11"; stroke: P.warn; stroke-width: 1.6px; }
-                                        if root.account-notice-kind != 1: Path { x: 0px; y: 1px; width: 18px; height: 16px; viewbox-width: 18; viewbox-height: 16; commands: "M 9 1.5 L 16.5 14.5 L 1.5 14.5 Z M 9 6 L 9 10 M 9 12 L 9 12.1"; stroke: P.warn; stroke-width: 1.5px; stroke-line-join: round; stroke-line-cap: round; }
-                                    }
-                                    Text { text: root.account-notice; color: P.warn; font-size: 13px * Fonts.scale; vertical-alignment: center; }
-                                }
-                                if root.gametime-text != "": Text { text: root.gametime-text; color: P.weak; font-size: 12px * Fonts.scale; }
-                                Text { text: "GAME VERSION & ACCOUNT"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; }
-                                UpCombo { kind: "versions"; menu-height: root.version-menu-height; current-value: root.version-current; enabled: root.versions.length + root.versions-dev.length > 1; }
-                                if root.license-visible: UpCombo { kind: "licenses"; menu-height: root.licenses.length * 32px + 10px; current-value: root.license-current; enabled: root.license-enabled; }
-                                // While the game runs, Play turns into the way to close it.
-                                HorizontalLayout {
-                                    spacing: 2px; height: 50px;
-                                    Btn {
-                                        horizontal-stretch: 1; height: 50px; text: root.primary-label; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: 20px * Fonts.scale;
-                                        enabled: root.primary-enabled;
-                                        clicked => { if root.page-virtual { root.install-version(); } else if root.show-close-game { root.close-game(); } else { root.primary-clicked(); } }
-                                    }
-                                    if root.show-cancel: Btn { width: 80px * Fonts.scale; height: 50px; text: "Cancel"; font-size: 14px * Fonts.scale; clicked => { root.cancel-update(); } }
-                                    if !root.page-virtual: CogButton {
-                                        clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, "options", "", "", false, false, -1); }
-                                    }
-                                }
-                                Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
-                            }
-                        }
-
-                        // ===== a game's news =====
-                        if root.selected >= 0: NewsView {
+                        // ===== a game's page: its art and the controls, other versions beside it, and its news =====
+                        // When the versions do not all fit, they scroll sideways with the arrows, so the news and the friends keep their room.
+                        if root.selected >= 0: pg := Rectangle {
                             horizontal-stretch: 1;
-                            featured: root.news-featured; more: root.news-more; status: root.news-status;
-                            open(url) => { root.open-news(url); }
+                            property <length> tile: root.tile-w-val * 1px;
+                            property <length> th: root.tile-fit ? self.height : min(root.tile-h-val * 1px, self.height);
+                            property <length> total: self.tile + 40px + root.panels.length * self.tile;
+                            property <length> strip-w: root.view-grid ? max(self.tile + 16px, self.width - (root.view-news ? 460px : 0px)) : min(self.total, max(self.tile + 40px, self.width - (root.view-news ? 460px : 0px)));
+                            property <length> max-off: max(0px, self.total - self.strip-w);
+                            property <length> off;
+                            property <length> shown-off: min(self.off, self.max-off);
+                            if !root.view-grid: strip := Rectangle {
+                                x: 0px; width: pg.strip-w; height: pg.th;
+                                animate width, height { duration: Motion.medium; easing: ease-out; }
+                                clip: true;
+                                row := Rectangle {
+                                    x: -pg.shown-off; width: pg.total; height: parent.height;
+                                    animate x { duration: Motion.medium; easing: ease-out; }
+                                        FadeIn {
+                                            x: root.main-slot * pg.tile; width: pg.tile + 40px; height: parent.height;
+                                            animate x { duration: Motion.medium; easing: ease-out; }
+                                            background: #14171d;
+                                            clip: true;
+                                            FadeImage {
+                                                width: parent.width; height: parent.height;
+                                                source: root.page-panel;
+                                                opacity: root.has-page-panel && root.view-art ? 1 : 0;
+                                                animate opacity { duration: Motion.medium; easing: ease-out; }
+                                            }
+                                            Rectangle { y: parent.height - 340px; height: 340px; background: @linear-gradient(180deg, #14171d00 0%, #14171dd8 70%); }
+                                            FadeImage {
+                                                x: 40px; y: 18px; width: parent.width - 80px; height: self.width * 0.955;
+                                                source: root.page-logo; fit: contain;
+                                            }
+                                            VerticalLayout {
+                                                padding-left: 24px; padding-right: 24px; padding-bottom: 24px; spacing: 8px;
+                                                alignment: end;
+                                                if root.progress-visible: Progress { value: root.progress-value; text: root.progress-text; }
+                                                if root.page-upgrade != "": UpgradeButton { clicked => { root.open-upgrade(root.page-upgrade); } }
+                                                if root.account-notice != "": HorizontalLayout {
+                                                    spacing: 8px; height: 22px; alignment: start;
+                                                    Rectangle {
+                                                        width: 18px;
+                                                        // a triangle with a bar for a lock or a suspension, a crossed circle for a ban
+                                                        if root.account-notice-kind == 1: Rectangle { x: 1px; y: 2px; width: 14px; height: 14px; border-radius: 7px; border-width: 1.6px; border-color: P.warn; }
+                                                        if root.account-notice-kind == 1: Path { x: 1px; y: 2px; width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14; commands: "M 3 3 L 11 11"; stroke: P.warn; stroke-width: 1.6px; }
+                                                        if root.account-notice-kind != 1: Path { x: 0px; y: 1px; width: 18px; height: 16px; viewbox-width: 18; viewbox-height: 16; commands: "M 9 1.5 L 16.5 14.5 L 1.5 14.5 Z M 9 6 L 9 10 M 9 12 L 9 12.1"; stroke: P.warn; stroke-width: 1.5px; stroke-line-join: round; stroke-line-cap: round; }
+                                                    }
+                                                    Text { text: root.account-notice; color: P.warn; font-size: 13px * Fonts.scale; vertical-alignment: center; }
+                                                }
+                                                if root.gametime-text != "": Text { text: root.gametime-text; color: P.weak; font-size: 12px * Fonts.scale; }
+                                                if root.view-version-box || (root.view-account-box && root.license-visible): Text { text: root.view-version-box && root.view-account-box ? "GAME VERSION & ACCOUNT" : root.view-version-box ? "GAME VERSION" : "ACCOUNT"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; }
+                                                if root.view-version-box: UpCombo { kind: "versions"; menu-height: root.version-menu-height; current-value: root.version-current; enabled: root.versions.length + root.versions-dev.length > 1; }
+                                                if root.license-visible && root.view-account-box: UpCombo { kind: "licenses"; menu-height: root.licenses.length * 32px + 10px; current-value: root.license-current; enabled: root.license-enabled; }
+                                                // While the game runs, Play turns into the way to close it.
+                                                HorizontalLayout {
+                                                    spacing: 2px; height: 50px;
+                                                    Btn {
+                                                        horizontal-stretch: 1; height: 50px; text: root.primary-label; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: 20px * Fonts.scale;
+                                                        enabled: root.primary-enabled;
+                                                        clicked => { if root.page-virtual { root.install-version(); } else if root.show-close-game { root.close-game(); } else { root.primary-clicked(); } }
+                                                    }
+                                                    if root.show-cancel: Btn { width: 80px * Fonts.scale; height: 50px; text: "Cancel"; font-size: 14px * Fonts.scale; clicked => { root.cancel-update(); } }
+                                                    if !root.page-virtual: CogButton {
+                                                        clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, "options", "", "", false, false, -1); }
+                                                    }
+                                                }
+                                                Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                                            }
+                                        }
+                                    for p in root.panels: GamePanel {
+                                        x: p.slot * pg.tile + (p.slot > root.main-slot ? 40px : 0px); width: pg.tile; height: parent.height; p: p; show-art: root.view-art; show-account: root.view-account-box;
+                                        animate x { duration: Motion.medium; easing: ease-out; }
+                                        pick => { root.panel-select(p.product, p.name); }
+                                        act => { if p.name == "" { root.panel-install(p.product); } else { root.panel-action(p.product, p.name); } }
+                                        upgrade => { root.open-upgrade(p.product); }
+                                        cog(x, y) => { root.panel-select(p.product, p.name); Menu.show(x, y, 240px, "options", "", "", false, false, -1); }
+                                    }
+                                }
+                                Rectangle {
+                                    x: 8px; y: parent.height / 2 - 20px; width: 40px; height: 40px; border-radius: 20px; background: #000000b0;
+                                    opacity: pg.shown-off > 0px ? 1 : 0; visible: self.opacity > 0.01;
+                                    animate opacity { duration: Motion.quick; }
+                                    Text { text: "‹"; color: white; font-size: 26px; horizontal-alignment: center; vertical-alignment: center; }
+                                    TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { pg.off = max(0px, pg.shown-off - pg.tile); } }
+                                }
+                                Rectangle {
+                                    x: parent.width - 48px; y: parent.height / 2 - 20px; width: 40px; height: 40px; border-radius: 20px; background: #000000b0;
+                                    opacity: pg.shown-off < pg.max-off ? 1 : 0; visible: self.opacity > 0.01;
+                                    animate opacity { duration: Motion.quick; }
+                                    Text { text: "›"; color: white; font-size: 26px; horizontal-alignment: center; vertical-alignment: center; }
+                                    TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { pg.off = min(pg.max-off, pg.shown-off + pg.tile); } }
+                                }
+                            }
+                            // the tiles wrap into rows, and the rows scroll
+                            if root.view-grid: gridv := Rectangle {
+                                x: 0px; width: pg.strip-w; height: parent.height;
+                                animate width { duration: Motion.medium; easing: ease-out; }
+                                clip: true;
+                                property <int> cols: Math.max(1, Math.floor((self.width - 4px) / (pg.tile + 12px)));
+                                property <length> th: root.tile-h-val * 1px;
+                                ScrollView {
+                                    width: parent.width; height: parent.height;
+                                    content-height: Math.ceil(root.panels.length / gridv.cols) * (gridv.th + 12px) + 16px;
+                                    for p[i] in root.panels: GamePanel {
+                                        x: 8px + Math.mod(i, gridv.cols) * (pg.tile + 12px);
+                                        y: 8px + Math.floor(i / gridv.cols) * (gridv.th + 12px);
+                                        animate x, y { duration: Motion.medium; easing: ease-out; }
+                                        width: pg.tile; height: gridv.th; p: p; show-art: root.view-art; show-account: root.view-account-box; highlight: true;
+                                        pick => { root.panel-select(p.product, p.name); }
+                                        act => { if p.name == "" { root.panel-install(p.product); } else { root.panel-action(p.product, p.name); } }
+                                        upgrade => { root.open-upgrade(p.product); }
+                                        cog(x, y) => { root.panel-select(p.product, p.name); Menu.show(x, y, 240px, "options", "", "", false, false, -1); }
+                                    }
+                                }
+                            }
+                            if root.view-news: FadeIn {
+                                x: pg.strip-w; width: pg.width - pg.strip-w; height: parent.height;
+                                animate x, width { duration: Motion.medium; easing: ease-out; }
+                                NewsView {
+                                    width: parent.width; height: parent.height;
+                                    featured: root.news-featured; more: root.news-more; status: root.news-status;
+                                    open(url) => { root.open-news(url); }
+                                }
+                            }
                         }
 
                         // ===== the library: the games, with what to show above them =====
@@ -817,7 +1071,7 @@ export component MainWindow inherits Window {
                                     LibTab { text: "Installed"; count: root.lib-installed; active: root.lib-filter == 1; clicked => { root.set-lib-filter(1); } }
                                     LibTab { text: "Favorites"; count: root.lib-favorites; active: root.lib-filter == 2; clicked => { root.set-lib-filter(2); } }
                                     Rectangle { horizontal-stretch: 1; }
-                                    LineEdit {
+                                    Input {
                                         y: 8px; height: 34px; width: 200px;
                                         placeholder-text: "Search games";
                                         edited(t) => { root.lib-search-changed(t); }
@@ -965,12 +1219,12 @@ export component MainWindow inherits Window {
                                 if i == root.gs-open: VerticalLayout {
                                     padding-left: 12px; padding-right: 12px; padding-bottom: 10px; spacing: 10px;
                                     Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.gs-region-index; selected(v) => { root.settings-changed(); } } }
-                                    Field { label: "Wine prefix"; LineEdit { text <=> root.gs-prefix; edited(t) => { root.settings-changed(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(3); } } }
+                                    Field { label: "Wine prefix"; Input { text <=> root.gs-prefix; edited(t) => { root.settings-changed(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(3); } } }
                                     Field { label: "Proton runtime"; ComboBox { width: 260px; model: root.gs-runtimes; current-index <=> root.gs-runtime-index; selected(v) => { root.settings-changed(); } } }
                                     Field { label: "Launcher"; ComboBox { width: 160px; model: ["proton", "umu"]; current-index <=> root.gs-launcher-index; selected(v) => { root.settings-changed(); } } }
                                     Field {
                                         label: "Arguments";
-                                        LineEdit { text <=> root.gs-args; edited(t) => { root.settings-changed(); } }
+                                        Input { text <=> root.gs-args; edited(t) => { root.settings-changed(); } }
                                         HelpTip { y: 6px; heading: "Command line arguments (click one to add it)"; items: root.gs-args-help; use(i) => { root.gs-use-help(0, i); } }
                                     }
                                     Field {
@@ -1026,10 +1280,11 @@ export component MainWindow inherits Window {
                         spacing: 10px; alignment: start;
                         Btn { text: "Check for updates"; width: 170px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; enabled: !root.update-busy; clicked => { root.check-app-update(); } }
                         Btn { text: "Changelog"; width: 110px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.show-changelog(); } }
-                        if root.update-can-install: Btn { text: "Update now"; primary: true; width: 120px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.install-app-update(); } }
+                        if root.update-can-install: Btn { text: root.update-in-place ? "Update now" : "Download AppImage"; primary: true; width: (root.update-in-place ? 120px : 170px) * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.install-app-update(); } }
                         if root.update-available: Btn { text: "View release"; width: 120px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.open-release(); } }
                     }
                     if root.update-status != "": Text { text: root.update-status; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+                    CheckBox { text: "Look for updates by itself"; checked <=> root.check-for-updates; toggled => { root.settings-changed(); } }
                     CheckBox { text: "Show what's new after an update"; checked <=> root.show-whats-new; toggled => { root.settings-changed(); } }
                     Text { text: "Contributors"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     Text { text: root.contributors; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
@@ -1037,6 +1292,50 @@ export component MainWindow inherits Window {
                         height: 96px;
                         AboutSlint { x: 0px; width: 230px; height: parent.height; }
                     }
+                }
+            }
+        }
+    }
+
+    // ===== a new version of the launcher, or the answer to "check for updates" =====
+    if root.update-popup-live: Dialog {
+        open: root.update-popup-open; faded-out => { root.update-popup-live = false; }
+        heading: root.update-popup-heading; dialog-width: 540px; dialog-height: root.update-progress >= 0 ? 300px : 260px; close-outside: true;
+        closed => { root.update-popup-open = false; root.update-popup-closed(); }
+        VerticalLayout {
+            Rectangle {
+                vertical-stretch: 1;
+                HorizontalLayout {
+                    padding-left: 28px; padding-right: 28px; padding-top: 26px; padding-bottom: 12px; spacing: 22px;
+                    // the circle is centered beside the text, which is centered in the same space
+                    Rectangle {
+                        width: 64px;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2; width: 64px; height: 64px; border-radius: 32px;
+                            background: @linear-gradient(135deg, #3ca2ff 0%, #148eff 55%, #0f6ad9 100%);
+                            Path {
+                                x: 18px; y: 18px; width: 28px; height: 28px; viewbox-width: 28; viewbox-height: 28;
+                                commands: "M 14 4 L 14 18 M 7.5 12.5 L 14 19 L 20.5 12.5 M 5 24 L 23 24";
+                                stroke: white; stroke-width: 2.6px; stroke-line-cap: round; stroke-line-join: round;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 10px; alignment: center;
+                        Text { text: root.update-popup-title; color: white; font-size: 21px * Fonts.scale; font-weight: 700; wrap: word-wrap; }
+                        Text { text: root.update-popup-detail; color: P.weak; font-size: 14px * Fonts.scale; wrap: word-wrap; }
+                        if root.update-progress >= 0: Progress { value: root.update-progress; text: round(root.update-progress * 100) + "%"; }
+                    }
+                }
+            }
+            Rectangle {
+                height: 68px; background: #11141a;
+                Rectangle { y: 0px; height: 1px; background: #2a313f; }
+                HorizontalLayout {
+                    padding-left: 24px; padding-right: 24px; padding-top: 16px; padding-bottom: 16px; spacing: 10px; alignment: end;
+                    Btn { text: root.update-available ? "Later" : "Close"; flat: true; width: 100px * Fonts.scale; height: 36px; font-size: 14px * Fonts.scale; clicked => { root.update-popup-open = false; root.update-popup-closed(); } }
+                    if root.update-available: Btn { text: "View release"; width: 130px * Fonts.scale; height: 36px; font-size: 14px * Fonts.scale; clicked => { root.open-release(); } }
+                    if root.update-can-install: Btn { text: root.update-in-place ? "Update now" : "Download AppImage"; primary: true; width: (root.update-in-place ? 130px : 180px) * Fonts.scale; height: 36px; font-size: 14px * Fonts.scale; enabled: !root.update-busy; clicked => { root.install-app-update(); } }
                 }
             }
         }
@@ -1094,8 +1393,8 @@ export component MainWindow inherits Window {
                 Field { label: "Game"; ComboBox { model: root.inst-games; current-index <=> root.inst-game-index; selected(v) => { root.inst-game-picked(self.current-index); } } }
                 Field { label: "Language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-locale-index; enabled: root.inst-locales.length > 0; } }
                 Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }
-                Field { label: "Install folder"; LineEdit { text <=> root.inst-dir; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(0); } } }
-                Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; placeholder-text: "same as your other games"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
+                Field { label: "Install folder"; Input { text <=> root.inst-dir; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(0); } } }
+                Field { label: "Wine prefix"; Input { text <=> root.add-prefix; placeholder-text: "same as your other games"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
                 for p[i] in root.inst-packages: Field {
                     label: i == 0 ? "Optional content" : "";
                     CheckBox { text: p.title; checked: p.checked; toggled => { root.inst-package-toggled(i); } }
@@ -1119,11 +1418,11 @@ export component MainWindow inherits Window {
                         for d[i] in root.add-detected: Btn { text: d; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.add-pick-detected(i); } }
                     }
                 }
-                Field { label: "Name"; LineEdit { text <=> root.add-name; } }
-                Field { label: "Install folder"; LineEdit { text <=> root.add-root; edited(t) => { root.add-root-edited(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(1); } } }
+                Field { label: "Name"; Input { text <=> root.add-name; } }
+                Field { label: "Install folder"; Input { text <=> root.add-root; edited(t) => { root.add-root-edited(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(1); } } }
                 Field { label: "Product"; ComboBox { width: 220px; model: root.add-products; current-index <=> root.add-product-index; } }
                 Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }
-                Field { label: "Wine prefix"; LineEdit { text <=> root.add-prefix; placeholder-text: "a new one is created for you"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
+                Field { label: "Wine prefix"; Input { text <=> root.add-prefix; placeholder-text: "a new one is created for you"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
                 Text { text: "Leave the prefix empty to get a new one, for an install moved over from Windows. It is set up the first time the game starts."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
                 if root.add-found != "": Text { text: root.add-found; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
                 HorizontalLayout {
@@ -1177,13 +1476,13 @@ export component MainWindow inherits Window {
             if !root.login-window-mode: Text { text: "1. Log in on Blizzard's page (it opened in your browser, 2FA included):"; color: P.text; font-size: 14px * Fonts.scale; }
             if !root.login-window-mode: HorizontalLayout {
                 spacing: 8px;
-                LineEdit { text: root.login-url; read-only: true; }
+                Input { text: root.login-url; read-only: true; }
                 Btn { text: "Open again"; width: 110px * Fonts.scale; clicked => { root.login-open-browser(); } }
             }
             if !root.login-window-mode: Text { text: "2. When the login is done, the browser keeps loading or shows an error. That is normal: Blizzard sent it to http://localhost:0/?ST=..., which nothing answers. Copy that whole address from the browser's address bar (click it, Ctrl+A, Ctrl+C), then press Paste:"; color: P.text; font-size: 14px * Fonts.scale; wrap: word-wrap; }
             if !root.login-window-mode: HorizontalLayout {
                 spacing: 8px;
-                paste-field := LineEdit { text <=> root.login-paste; input-type: password; placeholder-text: "http://localhost:0/?ST=..."; edited(t) => { root.login-pasted(); } }
+                paste-field := Input { text <=> root.login-paste; input-type: password; placeholder-text: "http://localhost:0/?ST=..."; edited(t) => { root.login-pasted(); } }
                 Btn { text: "Paste"; width: 90px * Fonts.scale; enabled: !root.login-busy; clicked => { paste-field.focus(); paste-field.paste(); } }
             }
             if root.login-error != "": Text { text: root.login-error; color: P.bad; font-size: 13px * Fonts.scale; wrap: word-wrap; }
@@ -1207,6 +1506,75 @@ export component MainWindow inherits Window {
             for v in root.versions: MenuItem { text: v; text-color: v == root.version-current ? P.accent-hover : P.text; clicked => { Menu.open = false; root.pick-version(v); } }
             if root.versions-dev.length > 0: Rectangle { height: 24px; Text { x: 10px; text: "Development"; color: P.weak; font-size: 11px * Fonts.scale; font-weight: 700; vertical-alignment: center; } }
             for v in root.versions-dev: MenuItem { text: v; text-color: v == root.version-current ? P.accent-hover : P.text; clicked => { Menu.open = false; root.pick-version(v); } }
+        }
+        if Menu.kind == "favadd": VerticalLayout {
+            spacing: 0px;
+            for g in root.games: Rectangle {
+                height: g.favorite ? 0px : 40px;
+                visible: !g.favorite;
+                background: pick-ta.has-hover ? P.row-hover : transparent;
+                Tile { x: 8px; y: 6px; width: 28px; height: 28px; icon: g.icon; has-icon: g.has-icon; tint: g.tint; initials: g.initials; }
+                Text { x: 46px; width: parent.width - 54px; text: g.title; color: P.text; font-size: 14px * Fonts.scale; vertical-alignment: center; overflow: elide; }
+                pick-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { Menu.open = false; root.toggle-favorite(g.name); } }
+            }
+            if root.games.length == root.favorites.length: Text { height: 36px; x: 12px; width: parent.width - 36px; text: "All your games are favorites"; color: P.weak; font-size: 13px * Fonts.scale; vertical-alignment: center; overflow: elide; }
+            Rectangle {
+                height: 40px;
+                background: more-ta.has-hover ? P.row-hover : transparent;
+                Text { x: 12px; width: parent.width - 24px; text: "Add a game..."; color: P.text; font-size: 14px * Fonts.scale; vertical-alignment: center; overflow: elide; }
+                more-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { Menu.open = false; root.add-game-open(); } }
+            }
+        }
+        if Menu.kind == "view": VerticalLayout {
+            spacing: 2px;
+            Rectangle { height: 24px; Text { x: 10px; text: "SHOW"; color: P.weak; font-size: 11px * Fonts.scale; font-weight: 700; vertical-alignment: center; } }
+            CheckItem { text: "News"; checked: root.view-news; clicked => { root.view-option("news"); } }
+            CheckItem { text: "Featured carousel"; checked: root.view-featured; enabled: root.view-news; clicked => { root.view-option("featured"); } }
+            CheckItem { text: "Artwork"; checked: root.view-art; clicked => { root.view-option("art"); } }
+            CheckItem { text: "Tiles in a grid"; checked: root.view-grid; clicked => { root.view-option("grid"); } }
+            CheckItem { text: "Version list"; checked: root.view-version-box; clicked => { root.view-option("versionbox"); } }
+            CheckItem { text: "Account list"; checked: root.view-account-box; clicked => { root.view-option("accountbox"); } }
+            Rectangle { height: 24px; Text { x: 10px; text: "TILE SIZE"; color: P.weak; font-size: 11px * Fonts.scale; font-weight: 700; vertical-alignment: center; } }
+            Rectangle {
+                height: 30px;
+                Text { x: 10px; width: 52px; text: "Width"; color: P.text; font-size: 13px * Fonts.scale; vertical-alignment: center; }
+                Slider { x: 64px; width: parent.width - 76px; minimum: 200; maximum: 440; value <=> root.tile-w-val; released(v) => { root.tile-changed(root.tile-w-val, root.tile-h-val, root.tile-fit); } }
+            }
+            if !root.view-grid: CheckItem { text: "Fit the height to the window"; checked: root.tile-fit; clicked => { root.tile-fit = !root.tile-fit; root.tile-changed(root.tile-w-val, root.tile-h-val, root.tile-fit); } }
+            Rectangle {
+                height: 30px; opacity: root.tile-fit && !root.view-grid ? 0.4 : 1;
+                Text { x: 10px; width: 52px; text: "Height"; color: P.text; font-size: 13px * Fonts.scale; vertical-alignment: center; }
+                Slider { x: 64px; width: parent.width - 76px; minimum: root.view-grid ? 150 : 420; maximum: 1000; enabled: !root.tile-fit || root.view-grid; value <=> root.tile-h-val; released(v) => { root.tile-changed(root.tile-w-val, root.tile-h-val, root.tile-fit); } }
+            }
+            if root.view-versions.length > 1: Rectangle { height: 24px; Text { x: 10px; text: "VERSIONS NEXT TO EACH OTHER"; color: P.weak; font-size: 11px * Fonts.scale; font-weight: 700; vertical-alignment: center; } }
+            if root.view-versions.length > 1: VerticalLayout {
+                spacing: 2px;
+                for v in root.view-versions: Rectangle {
+                    height: 30px;
+                    CheckItem { width: v.checked ? parent.width - 58px : parent.width; text: v.title; checked: v.checked || v.main; enabled: !v.main; clicked => { root.view-option("side:" + v.product); } }
+                    // where it stands among the versions shown
+                    if v.checked: Rectangle {
+                        x: parent.width - 54px; width: 24px; height: 24px; y: 3px; border-radius: 3px;
+                        opacity: v.can-up ? 1 : 0.3;
+                        background: up-ta.has-hover && v.can-up ? #ffffff14 : transparent;
+                        Text { text: "↑"; color: P.text; font-size: 15px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+                        up-ta := TouchArea { enabled: v.can-up; mouse-cursor: v.can-up ? MouseCursor.pointer : MouseCursor.default; clicked => { root.view-option("up:" + v.product); } }
+                    }
+                    if v.checked: Rectangle {
+                        x: parent.width - 28px; width: 24px; height: 24px; y: 3px; border-radius: 3px;
+                        opacity: v.can-down ? 1 : 0.3;
+                        background: down-ta.has-hover && v.can-down ? #ffffff14 : transparent;
+                        Text { text: "↓"; color: P.text; font-size: 15px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+                        down-ta := TouchArea { enabled: v.can-down; mouse-cursor: v.can-down ? MouseCursor.pointer : MouseCursor.default; clicked => { root.view-option("down:" + v.product); } }
+                    }
+                }
+            }
+        }
+        if Menu.kind == "plicenses": VerticalLayout {
+            spacing: 2px;
+            for l in root.panel-licenses: VerticalLayout {
+                if l.product == Menu.arg: MenuItem { text: l.label; text-color: l.current ? P.accent-hover : P.text; clicked => { Menu.open = false; root.panel-pick-license(l.product, l.label); } }
+            }
         }
         if Menu.kind == "licenses": VerticalLayout { spacing: 2px; for l in root.licenses: MenuItem { text: l; text-color: l == root.license-current ? P.accent-hover : P.text; clicked => { Menu.open = false; root.pick-license(l); } } }
         if Menu.kind == "game": MenuItem { text: Menu.flag-a ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.open = false; root.toggle-favorite(Menu.arg); } }

@@ -10,6 +10,7 @@ mod icons;
 mod instance;
 mod news;
 mod official;
+mod pixweb;
 mod selfupdate;
 mod tray;
 mod ui;
@@ -22,8 +23,9 @@ slint::include_modules!();
 /// its entry and so to its icon. Without it the window is named after the program (`bnet-client-gui`), matches no
 /// entry, and the desktop may pick another one that is called Battle.net.
 fn select_backend() -> Result<(), slint::PlatformError> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return Err(slint::PlatformError::Other("the launcher needs a Wayland session (WAYLAND_DISPLAY is not set)".into()));
+    // Wayland when the session is one, else X11 (the window system picks by what is set: WAYLAND_DISPLAY, then DISPLAY).
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
+        return Err(slint::PlatformError::Other("no display to open a window on (neither WAYLAND_DISPLAY nor DISPLAY is set)".into()));
     }
     slint::BackendSelector::new().select()?;
     slint::set_xdg_app_id("bnet-client")

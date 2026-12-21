@@ -1,8 +1,9 @@
-//! The launcher's web view: a helper process draws the page on the graphics card and hands over its pictures, and this
-//! module talks to it (see `bnet-client-web` and `bnet-client-webproto`). The pictures go to a Wayland subsurface (see
-//! `wlweb`); mouse and keyboard go back as one-line commands.
-use crate::wlweb::Presenter;
-use bnet_client_webproto::{self as proto, DMABUF_ENV, DmabufSupport, SOCKET_ENV, ToHelper, ToLauncher};
+//! The launcher's web view: a helper process draws the page and hands over its pictures, and this module talks to it
+//! (see `bnet-client-web` and `bnet-client-webproto`). On Wayland the pictures go to a subsurface (see `wlweb`); on
+//! X11 they are copied into an image the window draws (see `pixweb`). Mouse and keyboard go back as one-line commands.
+use crate::pixweb::PixelPresenter;
+use crate::wlweb::{Place, Presenter};
+use bnet_client_webproto::{self as proto, BufferInfo, DMABUF_ENV, DmabufSupport, SHM_MODE, SOCKET_ENV, ToHelper, ToLauncher};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -37,19 +38,74 @@ fn event_of(kind: &str, text: String) -> WebEvent {
     }
 }
 
+/// Where the page's pictures go.
+#[derive(Clone)]
+pub(crate) enum Screen {
+    /// A subsurface of the window, fed dmabufs straight from the graphics card.
+    Wayland(Arc<Presenter>),
+    /// Images the window draws itself.
+    Pixels(Arc<PixelPresenter>),
+}
+
+impl Screen {
+    fn set_socket(&self, sock: Arc<OwnedFd>) {
+        match self {
+            Self::Wayland(p) => p.set_socket(sock),
+            Self::Pixels(p) => p.set_socket(sock),
+        }
+    }
+
+    fn add_buffer(&self, info: BufferInfo, fds: Vec<OwnedFd>) {
+        match self {
+            Self::Wayland(p) => p.add_buffer(info, fds),
+            Self::Pixels(p) => p.add_buffer(info, fds),
+        }
+    }
+
+    fn present(&self, id: u32) {
+        match self {
+            Self::Wayland(p) => p.present(id),
+            Self::Pixels(p) => p.present(id),
+        }
+    }
+
+    fn forget(&self, id: u32) {
+        match self {
+            Self::Wayland(p) => p.forget(id),
+            Self::Pixels(p) => p.forget(id),
+        }
+    }
+
+    /// The window the page sits on is a new one (Wayland only).
+    pub(crate) fn set_parent(&self, surface: usize) {
+        if let Self::Wayland(p) = self {
+            p.set_parent(surface);
+        }
+    }
+
+    /// Where the page goes and whether it shows. True when the window should repaint to make it take effect.
+    pub(crate) fn set(&self, place: Place, visible: bool) -> bool {
+        match self {
+            Self::Wayland(p) => p.set(place, visible),
+            // The image is part of the window's own drawing.
+            Self::Pixels(_) => false,
+        }
+    }
+}
+
 pub(crate) struct WebProc {
     child: Child,
     sock: Arc<OwnedFd>,
-    pub(crate) presenter: Arc<Presenter>,
+    pub(crate) presenter: Screen,
 }
 
 impl WebProc {
     /// Starts the helper on `url`. `ticket` is the account login that Battle.net's sign-in may be given; `presenter`
-    /// shows the pictures the helper sends, drawn on the card `support` names.
-    pub(crate) fn spawn(helper: &Path, url: &str, ticket: Option<&str>, profile: &Path, presenter: Arc<Presenter>, support: &DmabufSupport, log: Stdio, on_event: impl Fn(WebEvent) + Send + 'static) -> std::io::Result<WebProc> {
+    /// shows the pictures the helper sends, drawn on the card `support` names (or in memory without it).
+    pub(crate) fn spawn(helper: &Path, url: &str, ticket: Option<&str>, profile: &Path, presenter: Screen, support: Option<&DmabufSupport>, log: Stdio, on_event: impl Fn(WebEvent) + Send + 'static) -> std::io::Result<WebProc> {
         let (mine, theirs) = proto::pair()?;
         let mut cmd = Command::new(helper);
-        cmd.arg(url).env("BNET_CLIENT_LOGIN_DATA", profile).env(SOCKET_ENV, theirs.as_raw_fd().to_string()).env(DMABUF_ENV, support.to_env());
+        cmd.arg(url).env("BNET_CLIENT_LOGIN_DATA", profile).env(SOCKET_ENV, theirs.as_raw_fd().to_string()).env(DMABUF_ENV, support.map_or_else(|| SHM_MODE.to_string(), DmabufSupport::to_env));
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
         if let Some(t) = ticket {
             cmd.env("BNET_CLIENT_WEB_ST", t);

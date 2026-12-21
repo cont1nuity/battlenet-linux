@@ -20,6 +20,8 @@ pub(crate) struct Want {
     pub card: bool,
     /// The small vector icon.
     pub icon: bool,
+    /// Whether the game has an expansion to buy, and which licenses mean it is owned.
+    pub upgrade: bool,
 }
 
 #[derive(Default)]
@@ -28,6 +30,85 @@ pub(crate) struct Art {
     pub logo: Option<RawIcon>,
     pub card: Option<RawIcon>,
     pub icon: Option<Vec<u8>>,
+    pub upgrade: Option<Upgrade>,
+}
+
+/// What the official launcher offers a game account that lacks the newest expansion: where it is sold, and the licenses
+/// that mean the account has it (then there is no upgrade to offer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Upgrade {
+    /// The product's name in the shop's address.
+    pub slug: String,
+    pub owned: Vec<u64>,
+}
+
+/// The product type the database knows a WoW version by, where an upgrade is offered.
+fn upgrade_type(product: &str) -> Option<&'static str> {
+    match product {
+        "wow" => Some("retail"),
+        "wowf" => Some("wowf"),
+        _ => None,
+    }
+}
+
+/// The upgrade link of a version, and the licenses that hide it. The database says it in two places: the version's quick
+/// links hold the link, and a variant of the product that hides it is added by a rule that matches the licenses of an
+/// account that has the expansion.
+fn upgrade_of(frag: &Value, db_type: &str) -> Option<Upgrade> {
+    let product = frag["products"].as_array()?.iter().find(|p| p["id"] == "WoW")?;
+    let link = product["base"]["types"][db_type]["quick_links"].as_array()?.iter().find(|l| l["id"] == "upgrade" && l["hidden"] != true)?;
+    let slug = link["action"]["url"].as_str()?.split_once("/shop/product/")?.1.trim_matches('/').to_string();
+    let hiding: Vec<&str> = product["variants"]
+        .as_object()?
+        .iter()
+        .filter(|(_, v)| v["types"][db_type]["quick_links"].as_array().is_some_and(|l| l.iter().any(|q| q["id"] == "upgrade" && q["hidden"] == true)))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let mut owned = Vec::new();
+    licenses_of_rules(&frag["program_configuration"]["WoW"]["run_each_rule"], &hiding, db_type, &mut owned);
+    owned.sort_unstable();
+    owned.dedup();
+    (!slug.is_empty() && !owned.is_empty()).then_some(Upgrade { slug, owned })
+}
+
+/// The licenses in the match of every rule that adds one of the `hiding` variants for `db_type`.
+fn licenses_of_rules(v: &Value, hiding: &[&str], db_type: &str, out: &mut Vec<u64>) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| licenses_of_rules(x, hiding, db_type, out)),
+        Value::Object(o) => {
+            let adds = o.get("actions").and_then(Value::as_array).is_some_and(|acts| {
+                acts.iter().any(|a| {
+                    let id = &a["add_product"]["product_id"];
+                    id["type"] == db_type && id["id"].as_str().is_some_and(|i| hiding.contains(&i))
+                })
+            });
+            if let (true, Some(m)) = (adds, o.get("match")) {
+                licenses_in(m, out);
+            }
+            o.values().for_each(|x| licenses_of_rules(x, hiding, db_type, out));
+        }
+        _ => {}
+    }
+}
+
+/// Every number under a `license_id` in a rule's condition.
+fn licenses_in(v: &Value, out: &mut Vec<u64>) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| licenses_in(x, out)),
+        Value::Object(o) => {
+            for (k, x) in o {
+                if k == "license_id" {
+                    match x {
+                        Value::Array(a) => out.extend(a.iter().filter_map(Value::as_u64)),
+                        n => out.extend(n.as_u64()),
+                    }
+                } else {
+                    licenses_in(x, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn dir() -> Option<PathBuf> {
@@ -127,7 +208,7 @@ fn fragment_name(product: &str) -> Option<&'static str> {
         "fenris" => "fenris",
         "d3" => "diablo_iii",
         "osi" => "osi",
-        "w3" => "warcraft_iii",
+        "w3" | "w3-legacy-tft" => "warcraft_iii",
         "w1r" => "warcraft_i_remastered",
         "s2" => "starcraft_ii",
         "s1" => "starcraft_remastered",
@@ -137,7 +218,7 @@ fn fragment_name(product: &str) -> Option<&'static str> {
         "d1" => "diablo_i",
         "w2" => "warcraft_ii",
         "w2r" => "warcraft_ii_remastered",
-        "drtl" => "diablo_i",
+        "drtl" | "drtl2" => "diablo_i",
         "war1" => "warcraft_i",
         "w2bn" => "warcraft_ii",
         "anbs" => "anbs",
@@ -155,6 +236,11 @@ fn fragment_name(product: &str) -> Option<&'static str> {
         "lyra" => "lyra",
         "lbra" => "libra",
         "wlby" => "wlby",
+        "rtro" => "rtro",
+        "pinta" => "pinta",
+        "zeus" => "zeus",
+        "viper" => "viper",
+        "scor" => "scorpio",
         _ => return None,
     })
 }
@@ -204,6 +290,9 @@ pub(crate) async fn fetch(client: &reqwest::Client, product: &str, want: Want) -
     let Some(root) = json(client, &root_hash(client).await.unwrap_or_default()).await else { return art };
     let Some(frag) = fragment(client, &root, name).await else { return art };
     let keys = if name == "world_of_warcraft" { wow_keys(product) } else { plain_keys(&frag) };
+    if want.upgrade {
+        art.upgrade = upgrade_type(product).and_then(|t| upgrade_of(&frag, t));
+    }
     if want.page {
         if let Some(h) = file_hash(&frag, &keys.panel) {
             art.panel = blob(client, h).await.and_then(|b| decode(&b, 900));
@@ -228,6 +317,32 @@ pub(crate) async fn fetch(client: &reqwest::Client, product: &str, want: Want) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upgrade_is_the_base_link_unless_a_license_adds_the_variant_that_hides_it() {
+        let frag: Value = serde_json::json!({
+            "products": [{"id": "WoW",
+                "base": {"types": {
+                    "retail": {"quick_links": [{"id": "patch_notes"}, {"id": "upgrade", "action": {"type": "upgrade", "url": "nydus://client/shop/product/world-of-warcraft-midnight"}}]},
+                    "wowf": {"quick_links": [{"id": "upgrade", "action": {"type": "url", "url": "nydus://client/shop/product/world-of-warcraft-forever"}}]},
+                    "wow_classic": {"quick_links": []}}},
+                "variants": {
+                    "WoWX12": {"types": {"retail": {"quick_links": [{"id": "upgrade", "hidden": true}]}}},
+                    "WoWFNoUpgrade": {"types": {"wowf": {"quick_links": [{"id": "upgrade", "hidden": true}]}}},
+                    "WoWPTR": {"supported_regions": ["XX"]}}}],
+            "program_configuration": {"WoW": {"run_each_rule": [
+                {"match": {"game_account": {"program_id": "WoW"}}, "actions": [{"run_first_rule": [
+                    {"match": {"license_id": [1106089]}, "actions": [{"add_product": {"product_id": {"id": "WoWX12", "type": "retail"}}}]},
+                    {"actions": [{"add_product": {"product_id": {"id": "WoW", "type": "retail"}}}]}]}]},
+                {"actions": [{"run_first_rule": [
+                    {"match": {"any_of": [{"all_of": [{"game_account": {"region": ["EU"]}}, {"license_id": [1209987]}]}, {"all_of": [{"license_id": [1177708]}]}]},
+                     "actions": [{"add_product": {"product_id": {"id": "WoWFNoUpgrade", "type": "wowf"}}}]}]}]}]}}
+        });
+        assert_eq!(upgrade_of(&frag, "retail"), Some(Upgrade { slug: "world-of-warcraft-midnight".into(), owned: vec![1106089] }));
+        assert_eq!(upgrade_of(&frag, "wowf"), Some(Upgrade { slug: "world-of-warcraft-forever".into(), owned: vec![1177708, 1209987] }));
+        assert_eq!(upgrade_of(&frag, "wow_classic"), None, "a version with no upgrade link has none");
+        assert_eq!((upgrade_type("wow"), upgrade_type("wowf"), upgrade_type("wow_classic")), (Some("retail"), Some("wowf"), None));
+    }
 
     #[test]
     fn every_wow_version_has_its_own_panel_and_logo() {

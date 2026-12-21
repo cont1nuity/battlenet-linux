@@ -24,6 +24,8 @@ pub(crate) struct Row {
     pub(crate) kind: RowKind,
     pub(crate) id: u64,
     pub(crate) name: String,
+    /// The whole BattleTag (or Real ID name), for the hover tip; the list itself shows the short name.
+    pub(crate) tag: String,
     pub(crate) sub: String,
     pub(crate) status: Status,
     pub(crate) unread: u32,
@@ -367,7 +369,7 @@ impl Chats {
                 }
             };
             let (since, since_date) = f.since.and_then(|t| friendship(now_us, t)).unwrap_or_default();
-            let row = Row { kind: RowKind::Friend, id: f.id, name: label(f, &counts), sub, status: p.status, unread, favorite: f.favorite, real_id: f.real_id, friend: true, avatar: p.avatar, game: p.game.clone(), note: f.note.clone().unwrap_or_default(), since, since_date, key: "", expanded: false };
+            let row = Row { kind: RowKind::Friend, id: f.id, name: label(f, &counts), tag: f.battletag.clone(), sub, status: p.status, unread, favorite: f.favorite, real_id: f.real_id, friend: true, avatar: p.avatar, game: p.game.clone(), note: f.note.clone().unwrap_or_default(), since, since_date, key: "", expanded: false };
             let online = p.status != Status::Offline;
             if f.favorite {
                 fav_online += u32::from(online);
@@ -437,7 +439,8 @@ impl Chats {
                     Some(m) => format!("{}{}", if m.from == self.own_id { "You: " } else { "" }, m.text.lines().next().unwrap_or("")),
                     None => ago(now_us, when).map_or(String::new(), |d| format!("{d} ago")),
                 };
-                let row = Row { kind: RowKind::Friend, id, name, sub, status: p.status, unread: self.unread.get(&id).copied().unwrap_or(0), favorite: friend.is_some_and(|f| f.favorite), real_id: friend.is_some_and(|f| f.real_id), friend: friend.is_some(), avatar: p.avatar, game: p.game.clone(), note: friend.and_then(|f| f.note.clone()).unwrap_or_default(), since: String::new(), since_date: String::new(), key: "", expanded: false };
+                let tag = friend.map_or_else(|| name.clone(), |f| f.battletag.clone());
+                let row = Row { kind: RowKind::Friend, id, name, tag, sub, status: p.status, unread: self.unread.get(&id).copied().unwrap_or(0), favorite: friend.is_some_and(|f| f.favorite), real_id: friend.is_some_and(|f| f.real_id), friend: friend.is_some(), avatar: p.avatar, game: p.game.clone(), note: friend.and_then(|f| f.note.clone()).unwrap_or_default(), since: String::new(), since_date: String::new(), key: "", expanded: false };
                 Some((when, row))
             })
             .collect();
@@ -447,7 +450,7 @@ impl Chats {
 }
 
 fn request_row(kind: RowKind, i: &Invite, sub: &str) -> Row {
-    Row { kind, id: i.id, name: i.name.clone(), sub: sub.into(), status: Status::Offline, unread: 0, favorite: false, real_id: false, friend: false, avatar: None, game: None, note: String::new(), since: String::new(), since_date: String::new(), key: "", expanded: false }
+    Row { kind, id: i.id, name: i.name.clone(), tag: i.name.clone(), sub: sub.into(), status: Status::Offline, unread: 0, favorite: false, real_id: false, friend: false, avatar: None, game: None, note: String::new(), since: String::new(), since_date: String::new(), key: "", expanded: false }
 }
 
 /// "3 hours", "9 days": how long ago a time in microseconds was, in the largest unit that fits; `None` for the future.
@@ -527,7 +530,7 @@ fn label(f: &Friend, counts: &HashMap<String, u32>) -> String {
 }
 
 fn header(key: &'static str, text: String, expanded: bool) -> Row {
-    Row { kind: RowKind::Header, id: 0, name: text, sub: String::new(), status: Status::Offline, unread: 0, favorite: false, real_id: false, friend: false, avatar: None, game: None, note: String::new(), since: String::new(), since_date: String::new(), key, expanded }
+    Row { kind: RowKind::Header, id: 0, name: text, tag: String::new(), sub: String::new(), status: Status::Offline, unread: 0, favorite: false, real_id: false, friend: false, avatar: None, game: None, note: String::new(), since: String::new(), since_date: String::new(), key, expanded }
 }
 
 #[cfg(test)]

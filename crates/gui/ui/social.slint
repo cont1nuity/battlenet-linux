@@ -1,11 +1,13 @@
-import { LineEdit, ListView, ScrollView } from "std-widgets.slint";
-import { P, Fonts, Motion, Menu, Tip, FadeIn, SlideIn, FocusCtl, Btn, MenuItem, Avatar, Chevron } from "widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Input, P, Fonts, Motion, Menu, Tip, FadeIn, SlideIn, FocusCtl, Btn, MenuItem, Avatar, Chevron } from "widgets.slint";
 
 export struct FriendRow {
     // 0 header, 1 friend, 2 received request, 3 sent request
     kind: int,
     id: string,
     name: string,
+    // the whole BattleTag, for the hover tip
+    tag: string,
     sub: string,
     // 0 offline, 1 online, 2 away, 3 busy
     status: int,
@@ -152,7 +154,7 @@ export component MenuLayer inherits Rectangle {
                 if Menu.kind == "note": VerticalLayout {
                     padding: 6px; spacing: 10px;
                     Text { text: "Note for " + Menu.label + " (only you see it)"; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
-                    note-edit := LineEdit {
+                    note-edit := Input {
                         text <=> Menu.note; placeholder-text: "Write a note"; height: 34px;
                         accepted(t) => { Menu.pick("note:" + t); }
                         init => { self.focus(); }
@@ -230,8 +232,17 @@ export component TipLayer inherits Rectangle {
 component Row inherits Rectangle {
     in property <FriendRow> r;
     in property <bool> menu-enabled: true;
-    // the hover tip shows at once, once per visit; in the narrow list it says who the avatar is
+    // the hover tip shows after a short rest, once per visit; in the narrow list it says who the avatar is
     property <bool> tipped;
+    tip-wait := Timer {
+        interval: 400ms; running: false;
+        triggered => {
+            self.running = false;
+            if ta.has-hover && !Menu.open {
+                Tip.show(ta.absolute-position.x, ta.absolute-position.y, r.tag != "" ? r.tag : r.name, Social.compact && r.note == "" ? r.sub : r.note, r.since, r.since-date);
+            }
+        }
+    }
     height: Social.compact ? (r.kind == 1 ? 58px : r.kind == 0 ? 14px : 0px) : r.kind == 0 ? 34px : 58px;
     visible: !Social.compact || r.kind < 2;
     background: r.kind != 0 && ta.has-hover ? P.row-hover : transparent;
@@ -280,14 +291,14 @@ component Row inherits Rectangle {
         // A conversation needs the room: the list widens for it.
         clicked => { if r.kind == 0 { Social.toggle-group(r.key); } else { Social.compact = false; Social.pick(r.id); } }
         changed has-hover => {
-            if !self.has-hover { root.tipped = false; Tip.open = false; }
+            if !self.has-hover { root.tipped = false; tip-wait.running = false; Tip.open = false; }
             else if root.menu-enabled && r.kind == 1 && (Social.compact || r.note != "" || r.since != "") && !root.tipped && !Menu.open {
                 root.tipped = true;
-                Tip.show(self.absolute-position.x, self.absolute-position.y, r.name, Social.compact && r.note == "" ? r.sub : r.note, r.since, r.since-date);
+                tip-wait.running = true;
             }
         }
         pointer-event(e) => {
-            if e.kind == PointerEventKind.down { FocusCtl.tick += 1; Tip.open = false; }
+            if e.kind == PointerEventKind.down { FocusCtl.tick += 1; tip-wait.running = false; Tip.open = false; }
             if root.menu-enabled && r.kind == 1 && r.can-manage && e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
                 Menu.note = r.note;
                 Menu.show(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, 200px, "friend", r.id, r.name, r.favorite, r.real-id, -1);
@@ -394,7 +405,7 @@ export component ChatPane inherits VerticalLayout {
         height: 52px; background: #11141a;
         HorizontalLayout {
             padding: 10px; spacing: 8px;
-            input := LineEdit {
+            input := Input {
                 placeholder-text: root.can-send ? "Write a message" : "Offline";
                 enabled: root.can-send;
                 edited(t) => { root.typing(t != ""); }
@@ -486,22 +497,34 @@ component FriendList inherits VerticalLayout {
         HorizontalLayout {
             padding-left: 12px; padding-right: 12px; spacing: 8px;
             Btn { text: "+"; width: 38px * Fonts.scale; height: 38px; y: 7px; font-size: 20px * Fonts.scale; clicked => { Social.adding = !Social.adding; } }
-            LineEdit { y: 7px; height: 38px; placeholder-text: "Search"; text <=> Social.filter; edited(t) => { Social.filter-changed(t); } }
+            Input { y: 7px; height: 38px; placeholder-text: "Search"; text <=> Social.filter; edited(t) => { Social.filter-changed(t); } }
         }
     }
-    if Social.adding && !Social.compact: Rectangle {
-        height: 48px; background: #151922;
+    // slides open and shut under the + instead of popping in
+    Rectangle {
+        height: Social.adding && !Social.compact ? 48px : 0px;
+        animate height { duration: Motion.medium; easing: ease-out; }
+        opacity: Social.adding && !Social.compact ? 1 : 0;
+        animate opacity { duration: Motion.medium; easing: ease-out; }
+        visible: self.height > 0.5px;
+        clip: true;
+        background: #151922;
         HorizontalLayout {
+            y: 0px; height: 48px;
             padding: 8px; spacing: 6px;
-            add := LineEdit { placeholder-text: "BattleTag#1234"; accepted(t) => { if (t != "") { Social.add-friend(t); self.text = ""; Social.adding = false; } } }
+            add := Input { placeholder-text: "BattleTag#1234"; accepted(t) => { if (t != "") { Social.add-friend(t); self.text = ""; Social.adding = false; } } }
             Btn { text: "Add"; primary: true; width: 56px * Fonts.scale; font-size: 13px * Fonts.scale; enabled: add.text != ""; clicked => { Social.add-friend(add.text); add.text = ""; Social.adding = false; } }
         }
     }
     if (Social.link == 3 || Social.link == 1) && !Social.compact: NoteBar { }
-    ListView {
+    // Not a ListView: that one lays every row out at the height of the first, and these differ (headers, friends, folded).
+    ScrollView {
         vertical-stretch: 1;
         changed viewport-y => { Tip.open = false; }
-        for r in Social.rows: Row { r: r; }
+        VerticalLayout {
+            alignment: start;
+            for r in Social.rows: Row { r: r; }
+        }
     }
     FootBar { }
 }

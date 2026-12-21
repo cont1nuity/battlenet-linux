@@ -118,6 +118,16 @@ pub(crate) fn running_appimage() -> Option<PathBuf> {
     std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file())
 }
 
+/// Where an update is put: over the AppImage that runs (`true`), or, when this is not an AppImage, as a new one in
+/// `~/.local/bin`, which most shells already search.
+pub(crate) fn install_destination() -> Option<(PathBuf, bool)> {
+    if let Some(p) = running_appimage() {
+        return Some((p, true));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    Some((home.join(".local/bin/bnet-client.AppImage"), false))
+}
+
 /// The checksum listed for `name` in a `sha256sum` file.
 fn checksum_for(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|l| {
@@ -135,6 +145,9 @@ pub(crate) async fn install(release: &Release, dest: &Path, progress: impl Fn(u6
     let sums = client.get(&sums.url).timeout(Duration::from_secs(30)).send().await?.error_for_status()?.text().await?;
     let want = checksum_for(&sums, &image.name).with_context(|| format!("no checksum listed for {}", image.name))?;
 
+    if let Some(dir) = dest.parent() {
+        tokio::fs::create_dir_all(dir).await.with_context(|| format!("cannot create {}", dir.display()))?;
+    }
     let mut part = dest.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
@@ -257,6 +270,19 @@ mod tests {
     fn release(base: &str, name: &str) -> Release {
         let asset = |n: &str, p: &str| Asset { name: n.into(), url: format!("{base}{p}"), size: 0 };
         Release { version: "0.2.0".into(), page: String::new(), appimage: Some(asset(name, "/image")), sums: Some(asset("SHA256SUMS", "/sums")) }
+    }
+
+    #[tokio::test]
+    async fn a_new_install_creates_its_folder() {
+        let body = b"fresh appimage".to_vec();
+        let good = hex::encode(Sha256::digest(&body));
+        let base = serve(vec![("/image", body.clone()), ("/sums", format!("{good}  app-x86_64.AppImage\n").into_bytes())]).await;
+        let dir = std::env::temp_dir().join(format!("bnet-client-selfupdate-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("bin/bnet-client.AppImage");
+        install(&release(&base, "app-x86_64.AppImage"), &dest, |_, _| {}).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
