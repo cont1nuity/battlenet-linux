@@ -138,11 +138,14 @@ Settings live in `~/.config/bnet-client/config.toml`, state (login, logs) in `~/
 
 ## Notes
 
-- **Wayland only.** The launcher is a native Wayland window and does not start without a Wayland session. The shop,
-  gifts and news pages are drawn by WPE WebKit on the graphics card and shown on a subsurface of the launcher's window,
-  so the compositor scrolls them like any other window (no copies, no Xwayland). This needs a compositor with
-  `linux-dmabuf` v4, `wp_viewporter` and `wl_subcompositor` (KDE, GNOME, Sway and Hyprland have them).
-  `BNET_CLIENT_WEB_STATS=1` logs how many pictures the page makes per second.
+- **Wayland and X11.** The launcher is a native window on either. On Wayland the shop, gifts and news pages are drawn by
+  WPE WebKit on the graphics card and shown on a subsurface of the launcher's window, so the compositor scrolls them
+  like any other window (no copies, no Xwayland). That needs a compositor with `linux-dmabuf` v4, `wp_viewporter` and
+  `wl_subcompositor` (KDE, GNOME, Sway and Hyprland have them). On X11 there is nothing to put a page on, so the helper
+  reads each picture back from the graphics card (through EGL, which works on NVIDIA too) and the launcher draws it
+  itself: a little more work for the processor, the same page.
+  A session with both set uses Wayland; start it with `env -u WAYLAND_DISPLAY bnet-client` to use X11 (through Xwayland).
+  `BNET_CLIENT_WEB_STATS=1` logs how many pictures the page makes per second on Wayland.
 - **Groups** in the chat window are not implemented yet; whispers and friends are.
 - The first version has only been used with World of Warcraft in daily life. Other games install and launch through
   the same code, but are less tested. Reports are welcome.
