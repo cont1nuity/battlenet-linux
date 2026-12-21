@@ -796,6 +796,8 @@ dependencies = [
  "bnet-client-webproto",
  "gio",
  "glib",
+ "libloading",
+ "rustix 1.1.6",
  "soup3",
  "url",
  "wpe-platform",
