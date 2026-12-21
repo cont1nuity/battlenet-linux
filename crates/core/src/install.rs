@@ -8,11 +8,23 @@ pub struct Install {
     pub info: BuildInfo,
 }
 
+/// The `.build.info` of the install in `root`. Some games (Diablo IV) leave the Product cell empty; a single-game install
+/// names its product in `.product.db` (field 2), and the cell is filled from there. Read it this way, never directly.
+pub(crate) fn read_build_info(root: &Path) -> Result<BuildInfo> {
+    let path = root.join(".build.info");
+    let mut info = BuildInfo::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    if info.rows.iter().any(|r| r.product.is_empty()) {
+        let own = std::fs::read(root.join(".product.db")).ok().and_then(|d| Some(String::from_utf8_lossy(crate::wire::Msg::parse(&d).ok()?.bytes(2).ok()?).into_owned()));
+        for r in info.rows.iter_mut().filter(|r| r.product.is_empty()) {
+            r.product = own.clone().unwrap_or_default();
+        }
+    }
+    Ok(info)
+}
+
 impl Install {
     pub fn open(root: &Path) -> Result<Self> {
-        let path = root.join(".build.info");
-        let info = BuildInfo::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(Self { root: root.to_path_buf(), info })
+        Ok(Self { root: root.to_path_buf(), info: read_build_info(root)? })
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -276,6 +288,20 @@ mod tests {
         assert_eq!(found[0].root, inside);
         assert_eq!(prefix_of(&inside), Some(prefix));
         assert!(scan_folder(&d.path().join("nothing")).is_empty());
+    }
+
+    #[test]
+    fn an_empty_product_cell_is_named_by_the_product_db() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join(".build.info"), build_info(&[("", "aa")])).unwrap();
+        assert_eq!(products_of(root), [""], "nothing to name it by");
+        let mut db = crate::wire::Writer::default();
+        db.string(1, "fenris");
+        db.string(2, "fenris");
+        std::fs::write(root.join(".product.db"), &db.0).unwrap();
+        assert_eq!(products_of(root), ["fenris"]);
+        assert!(Install::open(root).unwrap().row("fenris").is_ok());
     }
 
     #[test]

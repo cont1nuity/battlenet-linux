@@ -171,6 +171,31 @@ pub(crate) fn valid_battletag(t: &str) -> Option<String> {
     ok.then(|| t.to_string())
 }
 
+/// A reply as text for the log, nested messages included, with the account's own numbers blanked: which fields say a
+/// license is banned, locked or how much game time is left is read off real replies.
+fn describe(bytes: &[u8], hide: &[u64], depth: u32) -> String {
+    use crate::wire::Value;
+    let Ok(m) = Msg::parse(bytes) else { return format!("bytes[{}]", bytes.len()) };
+    let mut keys: Vec<_> = m.f.keys().copied().collect();
+    keys.sort_unstable();
+    let mut out = Vec::new();
+    for k in keys {
+        for v in &m.f[&k] {
+            out.push(match v {
+                Value::Varint(x) | Value::Fixed64(x) if hide.contains(x) => format!("{k}=#"),
+                Value::Varint(x) | Value::Fixed64(x) => format!("{k}={x}"),
+                Value::Fixed32(x) => format!("{k}={x}"),
+                Value::Bytes(b) => match std::str::from_utf8(b) {
+                    Ok(t) if !t.is_empty() && t.len() <= 64 && !t.contains('#') && t.chars().all(|c| !c.is_control()) => format!("{k}=\"{t}\""),
+                    _ if depth < 4 && !b.is_empty() && Msg::parse(b).is_ok() => format!("{k}={{{}}}", describe(b, hide, depth + 1)),
+                    _ => format!("{k}=bytes[{}]", b.len()),
+                },
+            });
+        }
+    }
+    out.join(" ")
+}
+
 fn valid_license_name(n: &str) -> bool {
     !n.is_empty() && n.chars().count() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric())
 }
@@ -213,6 +238,7 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, p: &Para
     }
 
     let list = ses.call(SVC_ACCOUNT, 108, &[]).await?;
+    crate::login::note_launcher(&format!("account list reply: {}", describe(&list, &[owner], 0)));
     let links = Msg::parse(&list)?.message(1)?.repeated_bytes(1)?.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>();
     if links.len() > MAX_LINKS {
         bail!("account list too long");
@@ -241,6 +267,7 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, p: &Para
         if info.uint(1, None)? != owner {
             bail!("the service returned an account of someone else");
         }
+        crate::login::note_launcher(&format!("license reply: {}", describe(&reply, &[owner, id], 0)));
         let name = std::str::from_utf8(info.bytes(2)?).context("account name")?.to_string();
         if !valid_license_name(&name) {
             bail!("unusable account name from the service");

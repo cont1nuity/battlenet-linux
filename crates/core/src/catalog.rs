@@ -11,16 +11,50 @@ pub struct Entry {
 pub const CATALOG: &[Entry] = &[
     Entry { product: "wow", name: "World of Warcraft", program: "WoW" },
     Entry { product: "wow_classic", name: "World of Warcraft Classic", program: "WoW" },
+    Entry { product: "wow_classic_era", name: "World of Warcraft Classic Era", program: "WoW" },
+    Entry { product: "wow_anniversary", name: "World of Warcraft Classic Anniversary", program: "WoW" },
+    Entry { product: "wowf", name: "World of Warcraft: Forever", program: "WoW" },
+    Entry { product: "wowt", name: "World of Warcraft PTR", program: "WoW" },
+    Entry { product: "wowxptr", name: "World of Warcraft Test", program: "WoW" },
+    Entry { product: "wow_classic_ptr", name: "World of Warcraft Classic PTR", program: "WoW" },
+    Entry { product: "wow_classic_era_ptr", name: "World of Warcraft Classic Era PTR", program: "WoW" },
     Entry { product: "fenris", name: "Diablo IV", program: "Fen" },
     Entry { product: "d3", name: "Diablo III", program: "D3" },
     Entry { product: "osi", name: "Diablo II: Resurrected", program: "OSI" },
+    Entry { product: "anbs", name: "Diablo Immortal", program: "ANBS" },
+    Entry { product: "drtl", name: "Diablo", program: "D1" },
+    Entry { product: "drtl2", name: "Diablo: Hellfire", program: "D1" },
     Entry { product: "w3", name: "Warcraft III: Reforged", program: "W3" },
+    Entry { product: "w3-legacy-tft", name: "Warcraft III (Legacy)", program: "W3" },
     Entry { product: "w1r", name: "Warcraft: Orcs & Humans Remastered", program: "W1" },
+    Entry { product: "war1", name: "Warcraft: Orcs & Humans", program: "W1" },
+    Entry { product: "w2r", name: "Warcraft II Remastered", program: "W2R" },
+    Entry { product: "w2bn", name: "Warcraft II: Battle.net Edition", program: "W2" },
+    Entry { product: "gryphon", name: "Warcraft Rumble", program: "GRY" },
     Entry { product: "s2", name: "StarCraft II", program: "S2" },
     Entry { product: "s1", name: "StarCraft: Remastered", program: "S1" },
     Entry { product: "pro", name: "Overwatch", program: "Pro" },
     Entry { product: "hero", name: "Heroes of the Storm", program: "Hero" },
     Entry { product: "hsb", name: "Hearthstone", program: "WTCG" },
+    Entry { product: "rtro", name: "Blizzard Arcade Collection", program: "RTRO" },
+    // Other publishers' games the Battle.net app sells.
+    Entry { product: "auks", name: "Call of Duty", program: "AUKS" },
+    Entry { product: "btlr", name: "Call of Duty: Black Ops 6", program: "AUKS" },
+    Entry { product: "pinta", name: "Call of Duty: Modern Warfare III", program: "AUKS" },
+    Entry { product: "nina", name: "Call of Duty: Modern Warfare II", program: "AUKS" },
+    Entry { product: "fore", name: "Call of Duty: Vanguard", program: "FORE" },
+    Entry { product: "zeus", name: "Call of Duty: Black Ops Cold War", program: "ZEUS" },
+    Entry { product: "odin", name: "Call of Duty: Modern Warfare", program: "ODIN" },
+    Entry { product: "lazr", name: "Call of Duty: Modern Warfare 2 Campaign Remastered", program: "LAZR" },
+    Entry { product: "viper", name: "Call of Duty: Black Ops 4", program: "VIPR" },
+    Entry { product: "wlby", name: "Crash Bandicoot 4: It's About Time", program: "WLBY" },
+    Entry { product: "lbra", name: "Tony Hawk's Pro Skater 3 + 4", program: "LBRA" },
+    Entry { product: "aqua", name: "Avowed", program: "AQUA" },
+    Entry { product: "aris", name: "DOOM: The Dark Ages", program: "ARIS" },
+    Entry { product: "ark", name: "The Outer Worlds 2", program: "ARK" },
+    Entry { product: "scor", name: "Sea of Thieves", program: "SCOR" },
+    Entry { product: "malb", name: "Cyberpunk 2077", program: "MALB" },
+    Entry { product: "lyra", name: "The Witcher 3: Wild Hunt", program: "LYRA" },
 ];
 
 pub fn find(product: &str) -> Option<&'static Entry> {
@@ -37,18 +71,8 @@ pub struct Other {
 }
 
 pub const OTHER_GAMES: &[Other] = &[
-    Other { program: "ANBS", product: "anbs", name: "Diablo Immortal" },
-    Other { program: "RTRO", product: "rtro", name: "Blizzard Arcade Collection" },
-    Other { program: "D1", product: "d1", name: "Diablo" },
     Other { program: "D2", product: "d2", name: "Diablo II" },
-    Other { program: "W2", product: "w2", name: "Warcraft II" },
-    Other { program: "W2R", product: "w2r", name: "Warcraft II Remastered" },
     Other { program: "WoWC", product: "wow_classic", name: "World of Warcraft Classic" },
-    Other { program: "VIPR", product: "vipr", name: "Call of Duty: Black Ops 4" },
-    Other { program: "ODIN", product: "odin", name: "Call of Duty: Modern Warfare" },
-    Other { program: "LAZR", product: "lazr", name: "Call of Duty: Modern Warfare 2 Campaign Remastered" },
-    Other { program: "ZEUS", product: "zeus", name: "Call of Duty: Black Ops Cold War" },
-    Other { program: "FORE", product: "fore", name: "Call of Duty: Vanguard" },
 ];
 
 pub fn other_game(program: &str) -> Option<&'static Other> {
@@ -60,7 +84,7 @@ pub const REGIONS: &[(&str, &str)] = &[("us", "Americas (US)"), ("eu", "Europe (
 
 /// Where a product sits in a list: WoW versions in the order the official client shows them, then the rest as listed.
 pub fn product_order(product: &str) -> usize {
-    const WOW: [&str; 9] = ["wow", "wow_classic", "wow_classic_era", "wowf", "wowt", "wowxptr", "wow_beta", "wow_classic_ptr", "wow_classic_beta"];
+    const WOW: [&str; 11] = ["wow", "wow_classic", "wow_classic_era", "wow_anniversary", "wowf", "wowt", "wowxptr", "wow_beta", "wow_classic_ptr", "wow_classic_era_ptr", "wow_classic_beta"];
     WOW.iter().position(|p| *p == product).or_else(|| CATALOG.iter().position(|e| e.product == product).map(|i| 100 + i)).unwrap_or(1000)
 }
 
@@ -71,6 +95,19 @@ pub fn family_id(product: &str) -> &str {
 
 pub fn family_name(id: &str) -> &str {
     if id == "wow" { "World of Warcraft" } else { display_name(id) }
+}
+
+/// The versions of a game that are offered even when none is installed: every WoW the Battle.net app offers, or the game itself.
+pub fn family_products(family: &str) -> Vec<&'static str> {
+    match family {
+        "wow" => vec!["wow", "wow_classic", "wow_classic_era", "wow_anniversary", "wowf", "wowt", "wowxptr", "wow_classic_ptr", "wow_classic_era_ptr"],
+        _ => CATALOG.iter().filter(|e| e.product == family).map(|e| e.product).collect(),
+    }
+}
+
+/// A version for testing (test realms and betas) rather than the live game.
+pub fn is_test_realm(product: &str) -> bool {
+    matches!(product, "wowt" | "wowxptr") || product.ends_with("_ptr") || product.ends_with("_beta")
 }
 
 /// Every game the launcher knows, WoW first.
@@ -118,25 +155,6 @@ pub fn icon_url(product: &str) -> Option<&'static str> {
     })
 }
 
-/// Blizzard's key art for a game's page, as the shop shows it (textless where there is one): the same public CDN as the
-/// icons. None for a game without a picture here; its page keeps the plain gradient.
-pub fn background_url(product: &str) -> Option<&'static str> {
-    Some(match product {
-        // Every WoW version shares one picture.
-        p if family_id(p) == "wow" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/bltb5a24e5ab1e2cfb0/6a88e3589b942efdb6f74110/wow-thumbnail-homepage.jpg",
-        "fenris" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt8de255bf153ad1e2/63d0275cd791066264c678f4/en_D4_pre-purchase_blog_1920x1080_Primary_TS01.jpg",
-        "d3" => "https://catalog.blzstatic.com/f96/8d92f4d8bd316d3787f02d8a86935d6a-Store_Product_960x540_D3.jpg",
-        "w3" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt66c211421d2c5495/6a7e66d8dee8846a67cba6fa/WC_Rebirth_Announce_BnetShop_ComparsionCard_Reforged_1920x1080.png",
-        "w1r" => "https://catalog.blzstatic.com/7d/405b3c58ecc70c495dcf4b333cdd9e01-WC01_keyArt_finalcopy.png",
-        "s2" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt4b6d6857f147a6de/61254804841f180993fedb61/6885-32192.png",
-        "s1" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt03d69a4563a6ae63/6a34b50f799ece2cb2da248c/9458-28298.jpg",
-        "pro" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt2477dcaf4ebd440c/blt45586c965db08717/6823abc24dee72d806fff5e2/OpenGraph.jpg",
-        "hero" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt73de967d17ca81ca/67db7dea931b380b4c76239a/Hanamura_Loading_Screen7.png",
-        "hsb" => "https://blz-contentstack-images.akamaized.net/v3/assets/bltf408a0557f4e4998/blt5a3d84e1d0b2bbcf/662aea9f842cecfd4fd95327/HS_Key_Art_SG2.png",
-        _ => return None,
-    })
-}
-
 /// The products that have a picture to download.
 pub const ICON_PRODUCTS: [&str; 16] = ["wow", "wowf", "wow_classic", "wow_classic_era", "hsb", "fenris", "d3", "osi", "hero", "pro", "s2", "s1", "w3", "w1r", "anbs", "rtro"];
 
@@ -151,6 +169,8 @@ pub fn product_label(product: &str) -> String {
         "wowxptr" => "XPTR",
         "wow_beta" => "Beta",
         "wow_classic_ptr" => "Classic PTR",
+        "wow_classic_era_ptr" => "Classic Era PTR",
+        "wow_anniversary" => "Classic Anniversary",
         "wow_classic_beta" => "Classic Beta",
         other => return display_name(other).to_string(),
     }
@@ -190,6 +210,8 @@ pub fn game_title(product: &str, version: Option<&str>) -> String {
         "wowxptr" => "Test",
         "wow_beta" => "Beta",
         "wow_classic_ptr" => "Classic PTR",
+        "wow_classic_era_ptr" => "Classic Era PTR",
+        "wow_anniversary" => "Classic Anniversary",
         "wow_classic_beta" => "Classic Beta",
         other => return display_name(other).to_string(),
     };
@@ -210,8 +232,6 @@ mod tests {
     fn slugs_and_names() {
         assert_eq!(slug("Diablo II: Resurrected"), "diablo-ii-resurrected");
         assert_eq!(display_name("fenris"), "Diablo IV");
-        assert!(["wowt", "wow_classic", "wow_classic_era", "wowf", "wow_beta"].iter().all(|p| background_url(p) == background_url("wow") && background_url(p).is_some()), "every WoW shares the art");
-        assert!(CATALOG.iter().filter(|e| e.product != "osi").all(|e| background_url(e.product).is_some_and(|u| u.starts_with("https://"))));
         assert_eq!(display_name("nope"), "nope");
         assert_eq!((product_label("wow").as_str(), product_label("wowf").as_str(), product_label("fenris").as_str(), product_label("nope").as_str()), ("Retail", "Forever", "Diablo IV", "nope"));
         assert_eq!(game_title("wow", Some("12.1.7.71586")), "WoW: Midnight");
@@ -219,10 +239,13 @@ mod tests {
         assert_eq!(game_title("wowf", Some("1.60.1.71542")), "WoW: Forever");
         assert_eq!(game_title("wow_classic", Some("5.5.1.1")), "WoW: MOP Classic");
         assert_eq!(game_title("wow_classic_era", None), "WoW: Classic Era");
+        assert_eq!((game_title("wow_anniversary", None), product_label("wow_classic_era_ptr")), ("WoW: Classic Anniversary".into(), "Classic Era PTR".into()));
         assert_eq!(game_title("fenris", None), "Diablo IV");
         assert_eq!((family_id("wow_classic_era"), family_id("fenris"), family_name("wow")), ("wow", "fenris", "World of Warcraft"));
         assert_eq!(families()[..2], ["wow", "fenris"]);
-        assert_eq!(families().len(), CATALOG.len() - 1);
+        assert_eq!(families().iter().filter(|f| **f == "wow").count(), 1, "every WoW is one family");
+        assert!(families().len() < CATALOG.len());
+        assert!(is_test_realm("wow_classic_era_ptr") && is_test_realm("wowt") && !is_test_realm("wow_classic_era") && !is_test_realm("wowf"));
         let mut ids: Vec<_> = CATALOG.iter().map(|e| e.product).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -231,7 +254,7 @@ mod tests {
 
     #[test]
     fn games_only_friends_play_are_known_by_name() {
-        assert_eq!(other_game("anbs").map(|o| o.name), Some("Diablo Immortal"));
+        assert_eq!(other_game("d2").map(|o| o.name), Some("Diablo II"));
         assert!(other_game("Fen").is_none(), "installable games are in the catalog");
         assert!(OTHER_GAMES.iter().all(|o| CATALOG.iter().all(|e| !e.program.eq_ignore_ascii_case(o.program))), "a game is either installable or not");
         assert!(ICON_PRODUCTS.iter().all(|p| icon_url(p).is_some()), "every listed picture has an address");
