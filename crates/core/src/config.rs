@@ -12,6 +12,49 @@ pub struct Config {
     /// How each game (all its versions together) is run, keyed by `catalog::family_id`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub game_settings: BTreeMap<String, GameSettings>,
+    /// The games (by name) waiting to download, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<String>,
+    /// Downloads that were started and not finished, by game name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub downloads: BTreeMap<String, Partial>,
+}
+
+/// Whether a version updates itself or only when asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    Keep,
+    OnDemand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadKind {
+    Install,
+    Update,
+    Repair,
+}
+
+/// A download that was started and not finished, kept to resume it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Partial {
+    pub kind: DownloadKind,
+    /// Paused by the user, so it stays put until resumed.
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub build: String,
+    /// Bytes to download, and bytes done.
+    #[serde(default)]
+    pub full: u64,
+    #[serde(default)]
+    pub done: u64,
+    /// When it last started, in seconds since 1970.
+    #[serde(default)]
+    pub started: u64,
 }
 
 /// Run settings shared by every version of a game.
@@ -79,6 +122,12 @@ pub struct Settings {
     /// Update games as soon as a check finds a new build.
     #[serde(default)]
     pub auto_update: bool,
+    /// How many downloads run together.
+    #[serde(default = "default_downloads_at_once")]
+    pub downloads_at_once: u32,
+    /// Downloads wait while a game is running.
+    #[serde(default)]
+    pub pause_while_playing: bool,
     #[serde(default)]
     pub after_launch: AfterLaunch,
     /// Games (by name) shown in the tray menu.
@@ -158,6 +207,10 @@ fn default_tile_width() -> u32 {
     250
 }
 
+fn default_downloads_at_once() -> u32 {
+    2
+}
+
 fn yes() -> bool {
     true
 }
@@ -178,6 +231,8 @@ impl Default for Settings {
             limit_while_playing: false,
             playing_limit_kbps: default_playing_limit(),
             auto_update: false,
+            downloads_at_once: default_downloads_at_once(),
+            pause_while_playing: false,
             after_launch: AfterLaunch::Keep,
             favorites: vec![],
             notify_messages: true,
@@ -261,6 +316,9 @@ pub struct Game {
     /// What the game was installed with, kept so an interrupted install can be resumed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<InstallChoice>,
+    /// Empty in an older config until `Config::fill_update_modes` sets it from the global switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_mode: Option<UpdateMode>,
 }
 
 impl Game {
@@ -276,6 +334,12 @@ pub struct InstallChoice {
     /// Optional packages left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skip: Vec<String>,
+    /// The folder was empty when the install started, so all in it came from the install.
+    #[serde(default)]
+    pub own_folder: bool,
+    /// The launcher made the Wine prefix for this install.
+    #[serde(default)]
+    pub own_prefix: bool,
 }
 
 fn default_region() -> String {
@@ -313,6 +377,7 @@ impl Config {
             Ok(s) => {
                 let mut cfg: Self = toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
                 cfg.apply_settings();
+                cfg.fill_update_modes();
                 Ok(cfg)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -344,6 +409,18 @@ impl Config {
                 s.apply_to(g);
             }
         }
+    }
+
+    /// Gives each version without an update mode the one the global switch says now, so it keeps it after the switch changes.
+    pub fn fill_update_modes(&mut self) {
+        let mode = if self.settings.auto_update { UpdateMode::Keep } else { UpdateMode::OnDemand };
+        for g in self.games.values_mut() {
+            g.update_mode.get_or_insert(mode);
+        }
+    }
+
+    pub fn update_mode(&self, name: &str) -> UpdateMode {
+        self.games.get(name).and_then(|g| g.update_mode).unwrap_or(if self.settings.auto_update { UpdateMode::Keep } else { UpdateMode::OnDemand })
     }
 
     /// The settings of a game, or what a game added now would start with.
@@ -422,6 +499,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn update_modes_start_from_the_global_switch() {
+        let old: Config = toml::from_str("[settings]\nauto_update = true\n[games.wow]\nproduct = \"wow\"\nroot = \"/g\"\nregion = \"eu\"\n").unwrap();
+        assert_eq!(old.settings.downloads_at_once, 2);
+        assert!(!old.settings.pause_while_playing);
+        assert!(old.queue.is_empty() && old.downloads.is_empty());
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        old.save(&p).unwrap();
+        let mut back = Config::load(&p).unwrap();
+        assert_eq!(back.games["wow"].update_mode, Some(UpdateMode::Keep), "filled once from the global switch");
+        back.settings.auto_update = false;
+        assert_eq!(back.update_mode("wow"), UpdateMode::Keep, "a game keeps its own after the switch changes");
+    }
+
+    #[test]
+    fn queue_and_partial_downloads_survive_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let mut c = Config { queue: vec!["wow".into(), "classic".into()], ..Default::default() };
+        c.downloads.insert("wow".into(), Partial { kind: DownloadKind::Repair, held: true, error: Some("disk full".into()), build: "11.0.7".into(), full: 100, done: 98, started: 7 });
+        c.save(&p).unwrap();
+        let back = Config::load(&p).unwrap();
+        assert_eq!(back.queue, c.queue);
+        assert_eq!(back.downloads, c.downloads);
+    }
+
+    #[test]
     fn effective_limit_follows_playing_state() {
         let mut s = Settings::default();
         assert_eq!(s.effective_limit(false), 0);
@@ -436,7 +540,7 @@ mod tests {
     }
 
     fn game(product: &str, prefix: Option<&str>) -> Game {
-        Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: prefix.map(Into::into), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: BTreeMap::new(), install: None }
+        Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: prefix.map(Into::into), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: BTreeMap::new(), install: None, update_mode: None }
     }
 
     #[test]
@@ -508,6 +612,7 @@ mod tests {
                 launcher_login: false,
                 launch_key: None,
                 install: None,
+                update_mode: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },

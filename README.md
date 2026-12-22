@@ -32,6 +32,7 @@ launcher does.
 
 - **Install and update** games straight from Blizzard's CDN. Resumable, verified, with download limits.
   Existing installs (also from the official client) are picked up with "Add a game".
+- **Download manager** with a queue you order by drag and drop: pause, resume, start now, and how many run at once.
 - **Launch through Proton** with your own prefix, runtime, environment variables and arguments, per game.
   Proton and Proton-GE from Steam or `compatibilitytools.d` are found automatically.
 - **Log in once.** Your Battle.net account, 2FA included, in a built-in window. The game starts logged in,

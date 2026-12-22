@@ -2,7 +2,8 @@ import { CheckBox, SpinBox, ComboBox, Slider, TextEdit, ListView, ScrollView, Ab
 import { Input, P, Fonts, Motion, Menu, Link, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, CogButton, FadeImage, UpCombo, MenuItem, CheckItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
 import { FriendsPanel, Social, FriendRow, ChatMsg, MenuLayer, TipLayer } from "social.slint";
 import { ChatsWindow } from "chats.slint";
-export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion, Menu }
+import { DlRow, DownloadButton, DownloadPanel } from "downloads.slint";
+export { Social, FriendRow, ChatMsg, HelpItem, ChatsWindow, Fonts, Motion, Menu, DlRow }
 
 /// An install found in Faugus or Lutris.
 export struct ImportRow {
@@ -63,6 +64,12 @@ export global News {
 export struct FamilyRow {
     title: string,
     detail: string,
+}
+
+export struct GsVersion {
+    name: string,
+    title: string,
+    keep: bool,
 }
 
 export struct GameRow {
@@ -644,6 +651,11 @@ export component MainWindow inherits Window {
     in-out property <bool> limit-playing;
     in-out property <int> playing-limit: 512;
     in-out property <bool> auto-update;
+    in-out property <int> downloads-at-once: 2;
+    // 0 keep downloading, 1 pause all downloads
+    in-out property <int> pause-while-playing;
+    in property <[GsVersion]> gs-versions;
+    callback gs-update-mode(string, bool);
     in property <[FamilyRow]> gs-families;
     // index of the game whose settings are open, -1 for none
     in-out property <int> gs-open: -1;
@@ -687,6 +699,18 @@ export component MainWindow inherits Window {
     callback close-settings();
     callback settings-changed();
     callback remove-game();
+    // what to do with the files of an unfinished install that is cancelled, or removed from the launcher
+    in property <bool> cancel-open;
+    in property <string> cancel-title;
+    in property <string> cancel-folder;
+    in property <bool> cancel-removes;
+    // the Wine prefix made for that install; empty when there is none that may go
+    in property <string> cancel-prefix;
+    property <bool> cancel-prefix-too;
+    property <bool> cancel-live;
+    changed cancel-open => { if root.cancel-open { root.cancel-prefix-too = false; root.cancel-live = true; } }
+    callback cancel-answer(delete: bool, prefix: bool);
+    callback cancel-dismiss();
     callback start-login();
     callback logout();
     in property <string> about-version;
@@ -720,6 +744,24 @@ export component MainWindow inherits Window {
     callback open-release();
     callback open-link(string);
     callback about-opened();
+
+    // ---- Download Manager
+    in-out property <bool> dl-open;
+    // downloads running plus queued, for the button's badge
+    in property <int> dl-count;
+    in property <bool> dl-updates;
+    in property <bool> dl-active;
+    in property <[DlRow]> dl-rows;
+    in property <int> dl-running;
+    in property <int> dl-queued;
+    in property <int> dl-available;
+    callback dl-start-now(string);
+    callback dl-enqueue(string);
+    // stops a running download, or takes a waiting one out of the queue
+    callback dl-pause(string);
+    callback dl-pause-all();
+    callback dl-start-all();
+    callback dl-move(string, int);
 
     // ---- add-game dialog
     in-out property <bool> add-open;
@@ -776,7 +818,7 @@ export component MainWindow inherits Window {
     changed login-open => { if root.login-open { root.login-live = true; } }
     changed update-popup-open => { if root.update-popup-open { root.update-popup-live = true; } }
     changed changes-open => { if root.changes-open { root.changes-live = true; } }
-    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live || root.changes-live || root.update-popup-live;
+    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live || root.cancel-live || root.changes-live || root.update-popup-live || dl-panel.live;
     in property <bool> login-window-mode;
     in property <string> login-url;
     in-out property <string> login-paste;
@@ -823,6 +865,7 @@ export component MainWindow inherits Window {
                         Text { text: Social.unread-total > 99 ? "99+" : Social.unread-total; color: white; font-size: 10px * Fonts.scale; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
+                dl-btn := DownloadButton { count: root.dl-count; updates: root.dl-updates; active: root.dl-active; open: root.dl-open; clicked => { root.dl-open = !root.dl-open; } }
                 if root.show-gifts: Rectangle {
                     width: 44px;
                     GiftButton { y: (parent.height - self.height) / 2; active: root.nav-page == 3; clicked => { if root.nav-page == 3 { root.nav-page = root.prev-page; } else { root.prev-page = root.nav-page; root.nav-page = 3; } } }
@@ -1187,7 +1230,17 @@ export component MainWindow inherits Window {
                         Text { text: "KB/s"; color: P.weak; vertical-alignment: center; }
                     }
                     Text { text: "Updates"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
-                    CheckBox { text: "Update games automatically when a new build is found"; checked <=> root.auto-update; toggled => { root.settings-changed(); } }
+                    CheckBox { text: "New games: keep them up to date"; checked <=> root.auto-update; toggled => { root.settings-changed(); } }
+                    HorizontalLayout {
+                        spacing: 10px; alignment: start;
+                        Text { text: "Downloads at once"; color: P.text; vertical-alignment: center; }
+                        SpinBox { minimum: 1; maximum: 8; value <=> root.downloads-at-once; edited(v) => { root.settings-changed(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px; alignment: start;
+                        Text { text: "While a game is running"; color: P.text; vertical-alignment: center; }
+                        ComboBox { width: 220px; model: ["Keep downloading", "Pause all downloads"]; current-index <=> root.pause-while-playing; selected(v) => { root.settings-changed(); } }
+                    }
                     Text { text: "Limits apply to a running download immediately."; color: P.weak; font-size: 12px * Fonts.scale; }
                 }
                 if root.settings-tab == 2: VerticalLayout {
@@ -1225,6 +1278,17 @@ export component MainWindow inherits Window {
                                         HelpTip { y: 6px; heading: "Environment variables (click one to add it)"; items: root.gs-env-help; use(i) => { root.gs-use-help(1, i); } }
                                     }
                                     if root.gs-show-login: Field { label: "Saved login"; CheckBox { text: "Start with -launcherlogin"; checked <=> root.gs-launcher-login; toggled => { root.settings-changed(); } } }
+                                    Field {
+                                        label: "Updates";
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            for v in root.gs-versions: HorizontalLayout {
+                                                spacing: 10px;
+                                                Text { text: v.title; color: P.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                                ComboBox { width: 180px; model: ["Keep up to date", "On demand"]; current-index: v.keep ? 0 : 1; selected(i) => { root.gs-update-mode(v.name, i == 0); } }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1454,6 +1518,28 @@ export component MainWindow inherits Window {
         }
     }
 
+    // ===== cancelling an install =====
+    if root.cancel-live: Dialog {
+        open: root.cancel-open; faded-out => { root.cancel-live = false; }
+        heading: "Cancel install"; dialog-width: 540px; dialog-height: 150px + (root.cancel-prefix != "" ? 200px : 130px) * Fonts.scale; close-outside: true;
+        closed => { root.cancel-dismiss(); }
+        VerticalLayout {
+            padding: 22px; spacing: 12px;
+            Text { text: "Delete what " + root.cancel-title + " has downloaded so far?"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; wrap: word-wrap; }
+            Text { text: "Deleting empties " + root.cancel-folder + " and removes the game from the launcher."; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            Text { text: root.cancel-removes ? "Keeping the files only removes the game from the launcher." : "Keeping the files pauses the install, and it can go on later."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            if root.cancel-prefix != "": CheckBox { text: "When deleting, delete its Wine prefix too"; checked <=> root.cancel-prefix-too; }
+            if root.cancel-prefix != "": Text { text: root.cancel-prefix; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 10px; alignment: end;
+                Btn { text: "Back"; width: 90px * Fonts.scale; clicked => { root.cancel-dismiss(); } }
+                Btn { text: "Delete files"; text-color: P.bad; width: 120px * Fonts.scale; clicked => { root.cancel-answer(true, root.cancel-prefix-too); } }
+                Btn { text: "Keep files"; primary: true; width: 120px * Fonts.scale; clicked => { root.cancel-answer(false, false); } }
+            }
+        }
+    }
+
     // ===== login dialog =====
     if root.login-live: Dialog {
         open: root.login-open; faded-out => { root.login-live = false; }
@@ -1484,6 +1570,26 @@ export component MainWindow inherits Window {
                 Btn { text: root.login-busy ? "Saving..." : "Save login"; primary: true; width: 130px * Fonts.scale; enabled: !root.login-busy && root.login-paste != ""; clicked => { root.login-save(); } }
             }
         }
+    }
+
+    // ===== the Download Manager, below its button =====
+    dl-panel := DownloadPanel {
+        width: root.width; height: root.height;
+        expanded <=> root.dl-open;
+        anchor: dl-btn.absolute-position.x + dl-btn.width;
+        top: 46px;
+        rows: root.dl-rows;
+        running-count: root.dl-running;
+        queued-count: root.dl-queued;
+        available-count: root.dl-available;
+        start-now(n) => { root.dl-start-now(n); }
+        enqueue(n) => { root.dl-enqueue(n); }
+        dequeue(n) => { root.dl-pause(n); }
+        pause(n) => { root.dl-pause(n); }
+        pause-all => { root.dl-pause-all(); }
+        start-all => { root.dl-start-all(); }
+        open(n) => { root.dl-open = false; root.nav-page = 0; root.select-game(n); }
+        move(n, i) => { root.dl-move(n, i); }
     }
 
     // ===== the tip of a friend the mouse rests on =====

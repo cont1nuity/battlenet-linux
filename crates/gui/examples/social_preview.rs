@@ -31,7 +31,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let mut c = Config::default();
     c.games.insert(
         "wow".into(),
-        Game { product: "wow".into(), root: real.as_ref().map_or_else(|| dir.clone(), |g| g.root.clone()), region: "eu".into(), prefix: real.and_then(|g| g.prefix), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None },
+        Game { product: "wow".into(), root: real.as_ref().map_or_else(|| dir.clone(), |g| g.root.clone()), region: "eu".into(), prefix: real.and_then(|g| g.prefix), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None },
     );
     // `BNET_CLIENT_PREVIEW_FAVORITES=1` adds a few more games, all of them favorites, to try dragging them around.
     if std::env::var_os("BNET_CLIENT_PREVIEW_FAVORITES").is_some() {

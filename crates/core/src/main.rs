@@ -156,7 +156,7 @@ async fn main() -> Result<()> {
             let launcher_login = product.starts_with("wow");
             cfg.games.insert(
                 name.clone(),
-                Game { product, root, region, prefix, runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None },
+                Game { product, root, region, prefix, runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None, update_mode: None },
             );
             cfg.apply_settings();
             cfg.save(&path)?;
@@ -205,7 +205,7 @@ async fn main() -> Result<()> {
                 std::fs::create_dir_all(&prefix)?;
             }
             let prefix = Some(prefix);
-            let game = bnet_core::fresh::new_game(&product, &root, &region, prefix, &info, bnet_core::config::InstallChoice { locale: locale.clone(), skip: skip.clone() });
+            let game = bnet_core::fresh::new_game(&product, &root, &region, prefix, &info, bnet_core::config::InstallChoice { locale: locale.clone(), skip: skip.clone(), own_folder: false, own_prefix: false });
             let opts = update::Options { dry_run, force: true, concurrency: jobs, cancel: Default::default(), limiter: bnet_core::throttle::RateLimiter::new(limit_kbps * 1024) };
             bnet_core::fresh::install(&game, &locale, &skip, &opts, &update::stderr_reporter).await?;
             if !dry_run {

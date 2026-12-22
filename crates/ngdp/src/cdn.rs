@@ -1,6 +1,8 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use md5::{Digest, Md5};
 
 use crate::{Error, build_client, patch::CdnEntry};
@@ -28,6 +30,7 @@ pub struct CdnClient {
     hosts: Vec<String>,
     path: String,
     client: reqwest::Client,
+    received: Arc<AtomicU64>,
 }
 
 impl CdnClient {
@@ -36,6 +39,7 @@ impl CdnClient {
             hosts,
             path: path.trim_end_matches('/').to_string(),
             client: build_client(),
+            received: Arc::default(),
         }
     }
 
@@ -155,10 +159,25 @@ impl CdnClient {
         Ok(String::from_utf8(data.to_vec())?)
     }
 
+    /// Bytes that arrived so far over all requests, unfinished ones included.
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+
+    async fn body(&self, mut resp: reqwest::Response) -> Result<Bytes, Error> {
+        // The size is the server's word, so it only reserves up to a sane amount.
+        let mut body = BytesMut::with_capacity(resp.content_length().unwrap_or(0).min(16 << 20) as usize);
+        while let Some(chunk) = resp.chunk().await? {
+            self.received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body.freeze())
+    }
+
     async fn get(&self, url: &str) -> Result<Bytes, Error> {
         let resp = self.client.get(url).send().await?;
         let status = resp.status();
-        let body = resp.bytes().await?;
+        let body = self.body(resp).await?;
         if status.is_success() {
             Ok(body)
         } else {
@@ -178,7 +197,7 @@ impl CdnClient {
             .send()
             .await?;
         let status = resp.status();
-        let body = resp.bytes().await?;
+        let body = self.body(resp).await?;
         if status == reqwest::StatusCode::PARTIAL_CONTENT {
             return Ok(body);
         }

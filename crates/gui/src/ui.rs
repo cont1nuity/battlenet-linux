@@ -1,8 +1,8 @@
 //! Maps the controller's state onto the Slint window and routes the window's callbacks back to it.
-use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, progress_line, PRODUCTS};
+use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, human_bytes, human_eta, progress_line, speeds, time_left, PRODUCTS};
 use crate::chat::{Link, RowKind};
-use crate::{ChangeLine, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, LibRow, NewsRow, PanelLicense, PanelRow, ViewVersion, ImportRow, MainWindow, News, AvatarChoice, PackageRow, Social};
-use bnet_core::config::{AfterLaunch, Launcher};
+use crate::{ChangeLine, DlRow, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, LibRow, NewsRow, PanelLicense, PanelRow, ViewVersion, GsVersion, ImportRow, MainWindow, News, AvatarChoice, PackageRow, Social};
+use bnet_core::config::{AfterLaunch, DownloadKind, Launcher, UpdateMode};
 use bnet_core::install::Install;
 use bnet_core::login;
 use bnet_core::social::{Command, Status};
@@ -51,6 +51,7 @@ struct Models {
     inst_games: Rc<VecModel<SharedString>>,
     inst_locales: Rc<VecModel<SharedString>>,
     inst_packages: Rc<VecModel<PackageRow>>,
+    dl_rows: Rc<VecModel<DlRow>>,
 }
 
 /// The name a game is listed under; WoW flavors follow the installed version.
@@ -60,6 +61,11 @@ pub(crate) fn game_title(app: &App, name: &str, product: &str) -> String {
         _ => None,
     };
     bnet_core::catalog::game_title(product, version)
+}
+
+/// A game's icon: the official one, else the one from its folder, else the web's.
+fn game_icon<'a>(app: &'a App, name: &str, product: &str) -> Option<&'a slint::Image> {
+    app.icons.get(&format!("official:{product}")).or_else(|| app.icons.get(&format!("game:{name}"))).or_else(|| app.icons.get(&format!("web:{product}")))
 }
 
 fn initials(name: &str) -> String {
@@ -209,6 +215,7 @@ fn give_popout_icon(app: &App, m: &Models) {
 
 fn sync(app: &App, w: &MainWindow, m: &Models) {
     sync_install(app, w, m);
+    sync_downloads(app, w, m);
     sync_about(app, w);
     w.set_tray_available(app.tray.is_some());
     match &app.picker {
@@ -266,7 +273,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         let g = &app.cfg.games[n];
         let title = game_title(app, n, &g.product);
         let (status, color) = status_of(n);
-        let icon = app.icons.get(&format!("official:{}", g.product)).or_else(|| app.icons.get(&format!("game:{n}"))).or_else(|| app.icons.get(&format!("web:{}", g.product)));
+        let icon = game_icon(app, n, &g.product);
         GameRow {
             name: ss(n.as_str()),
             selected: app.selected.as_deref() == Some(n.as_str()),
@@ -381,6 +388,8 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             Some(Check::Done(s)) => (format!("Version {} - {} available", s.local_version, s.remote_version), true, false),
             Some(Check::Failed(e)) => (format!("Could not check for updates: {e}"), false, false),
         };
+        let failed = download_error(app, name);
+        let version = failed.clone().unwrap_or(version);
         // A version that is not set up shows its own page, with Install in place of Play.
         let family = bnet_core::catalog::family_id(&game.product);
         let virt = app.page_product().filter(|p| *p != game.product);
@@ -452,12 +461,16 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         }
         w.set_page_favorite(app.cfg.settings.favorites.iter().any(|f| f == name));
         w.set_version_text(ss(version));
-        w.set_version_warn(can_update);
+        w.set_version_warn(can_update || failed.is_some());
         let not_installed = matches!(st.map(|s| &s.check), Some(Check::NotInstalled));
         let (label, enabled) = if running {
             (if stopping { "Closing..." } else { "Close Game" }, !stopping)
         } else if updating {
             (if not_installed { "Installing" } else { "Updating" }, false)
+        } else if app.cfg.queue.iter().any(|q| q == name) {
+            ("Queued", true)
+        } else if app.folder_downloading(name) {
+            ("Downloading", false)
         } else if not_installed {
             ("Install", true)
         } else if can_update {
@@ -472,28 +485,11 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_repair_enabled(!running && !updating && !not_installed);
         w.set_check_enabled(!updating && !checking);
 
-        // Download progress
-        let speed = st.and_then(|s| match (s.samples.front(), s.samples.back()) {
-            (Some((t0, b0)), Some((t1, b1))) if t1 > t0 => Some(b1.saturating_sub(*b0) as f64 / t1.duration_since(*t0).as_secs_f64()),
-            _ => None,
-        });
         w.set_progress_visible(updating);
         if updating {
-            match st.and_then(|s| s.progress) {
-                Some((_, _, bd, bt)) if bt > 0 => {
-                    let (frac, text) = progress_line(bd, bt, speed);
-                    w.set_progress_value(frac);
-                    w.set_progress_text(ss(text));
-                }
-                Some((d, t, _, _)) => {
-                    w.set_progress_value(d as f32 / t.max(1) as f32);
-                    w.set_progress_text(ss(format!("Checking files...  {d} / {t}")));
-                }
-                None => {
-                    w.set_progress_value(0.0);
-                    w.set_progress_text(ss("Preparing..."));
-                }
-            }
+            let (frac, text) = download_progress(app, name, st);
+            w.set_progress_value(frac);
+            w.set_progress_text(ss(text));
         }
 
         if virt.is_some() {
@@ -533,6 +529,17 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_gametime_text(ss(gametime));
     }
 
+    // Asking about the files of a cancelled install; the text stays while the dialog fades out.
+    if let Some((name, remove)) = &app.cancel_ask
+        && let Some(g) = app.cfg.games.get(name)
+    {
+        w.set_cancel_title(ss(game_title(app, name, &g.product)));
+        w.set_cancel_folder(ss(g.root.display().to_string()));
+        w.set_cancel_removes(*remove);
+        w.set_cancel_prefix(ss(app.clearable_prefix(name).map(|p| p.display().to_string()).unwrap_or_default()));
+    }
+    w.set_cancel_open(app.cancel_ask.is_some());
+
     // Login dialog
     match &app.login {
         Some(f) => {
@@ -562,6 +569,113 @@ fn upgrade_available(app: &App, lead: &str, product: &str) -> bool {
     matches!(app.account_status.get(&license.id), Some(Ok(st)) if !st.banned && !st.suspended && !st.locked && !st.licenses.is_empty() && !st.licenses.iter().any(|l| up.owned.contains(l)))
 }
 
+/// A running download's bar and line. Once its full size is known the figure is the overall one, across pauses and
+/// restarts; the saved figure stays while the engine reports no bytes (it reports none while it checks files).
+fn download_progress(app: &App, name: &str, st: Option<&GameState>) -> (f32, String) {
+    let speed = st.and_then(|s| speeds(&s.samples)).map(|s| s.0);
+    let flow = st.map(|s| s.flow).unwrap_or_default();
+    let overall = app.cfg.downloads.get(name).filter(|p| p.full > 0).map(|p| progress_line(p.done, p.full, speed, &flow));
+    match st.and_then(|s| s.progress) {
+        Some((_, _, bd, bt)) if bd >= bt && flow.files_left > 0 => {
+            let left = time_left(0, None, &flow).map(|s| format!("  {} left", human_eta(s))).unwrap_or_default();
+            (1.0, format!("Writing files...{left}"))
+        }
+        Some((_, _, bd, bt)) if bt > 0 => overall.unwrap_or_else(|| progress_line(bd, bt, speed, &flow)),
+        Some((d, t, _, _)) => (overall.map_or(d as f32 / t.max(1) as f32, |o| o.0), format!("Checking files...  {d} / {t}")),
+        None => overall.unwrap_or((0.0, "Preparing...".to_string())),
+    }
+}
+
+/// The Download Manager: one row per set-up game, by name, so a card stays the same row of the model while it moves
+/// between the sections, and slides there.
+fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
+    // One told to stop is on its way back to the queue or to Available, and shows there already.
+    let running = |n: &str| app.states.get(n).is_some_and(|s| s.updating.is_some() && !s.cancelling);
+    let mut run: Vec<&String> = app.cfg.games.keys().filter(|n| running(n)).collect();
+    run.sort_by_key(|n| app.states[*n].started);
+    let queued: Vec<&String> = app.cfg.queue.iter().filter(|n| app.cfg.games.contains_key(*n) && !running(n)).collect();
+    let available = app.available();
+    let rows = app
+        .cfg
+        .games
+        .iter()
+        .map(|(n, g)| {
+            let (section, slot) = [run.iter().position(|r| *r == n), queued.iter().position(|q| *q == n), available.iter().position(|a| a == n)]
+                .into_iter()
+                .enumerate()
+                .find_map(|(sec, at)| at.map(|i| (sec as i32, i as i32)))
+                .unwrap_or((-1, 0));
+            let st = app.states.get(n);
+            let saved = app.cfg.downloads.get(n);
+            let pct = saved.filter(|p| p.full > 0).map_or(0, |p| p.done.min(p.full) * 100 / p.full);
+            let mut row = DlRow { section, slot, ..Default::default() };
+            match section {
+                0 => {
+                    let value = download_progress(app, n, st).0;
+                    row.value = value;
+                    let flow = st.map(|s| s.flow).unwrap_or_default();
+                    let writing = flow.files_left > 0 && st.and_then(|s| s.progress).is_some_and(|(_, _, bd, bt)| bd >= bt);
+                    row.status = ss(match st.and_then(|s| s.progress) {
+                        Some(_) if writing => "Writing files…".into(),
+                        Some((.., bt)) if bt > 0 => format!("Downloading – {:.0}%", value * 100.0),
+                        Some(_) => "Checking files…".into(),
+                        None => "Initializing… please wait".into(),
+                    });
+                    // The overall figure once the full size is known, else what the engine reports.
+                    let bytes = saved.filter(|p| p.full > 0).map(|p| (p.done.min(p.full), p.full)).or_else(|| st.and_then(|s| s.progress).filter(|p| p.3 > 0).map(|p| (p.2.min(p.3), p.3)));
+                    let speeds = st.and_then(|s| speeds(&s.samples));
+                    let rate = |s: Option<f64>| ss(s.map_or_else(|| "-".into(), |s| format!("{}/s", human_bytes(s))));
+                    row.bytes = ss(bytes.map_or_else(|| "-".into(), |(d, t)| format!("{} / {}", human_bytes(d as f64), human_bytes(t as f64))));
+                    row.speed = rate(speeds.map(|s| s.0).filter(|_| !writing));
+                    row.disk = rate(speeds.map(|s| s.1));
+                    // The engine counts from its last start; what was done before that is on the disk too.
+                    let now = st.and_then(|s| s.progress).map_or(0, |p| p.2);
+                    row.written = ss(bytes.map_or_else(|| "-".into(), |(d, _)| format!("{} written", human_bytes((d.saturating_sub(now) + flow.written) as f64))));
+                    let rest = if writing { Some(0) } else { bytes.map(|(d, t)| t - d) };
+                    let left = rest.and_then(|b| time_left(b, speeds.map(|s| s.0), &flow));
+                    row.eta = ss(left.map_or_else(|| "Calculating".into(), |s| format!("{} left", human_eta(s))));
+                }
+                1 if app.waits_for_game(n) => row.status = "Waiting – close the game first".into(),
+                1 => row.status = ss(format!("Queued – {pct}%")),
+                2 => {
+                    // A newer build releases a paused one, which is then an update like any other.
+                    row.status = ss(match saved.filter(|p| p.held) {
+                        Some(p) if p.kind == DownloadKind::Repair => format!("Repair paused – {pct}%"),
+                        Some(_) => format!("Paused – {pct}%"),
+                        None if matches!(st.map(|s| &s.check), Some(Check::NotInstalled)) => format!("Paused – {pct}%"),
+                        None => "Update Available".into(),
+                    });
+                    row.error = ss(download_error(app, n).unwrap_or_default());
+                }
+                _ => {}
+            }
+            let title = game_title(app, n, &g.product);
+            let icon = game_icon(app, n, &g.product);
+            DlRow {
+                name: ss(n.as_str()),
+                icon: icon.cloned().unwrap_or_default(),
+                has_icon: icon.is_some(),
+                tint: tint(&title),
+                initials: ss(initials(&title)),
+                title: ss(title),
+                ..row
+            }
+        })
+        .collect();
+    set_vec(&m.dl_rows, rows);
+    w.set_dl_running(run.len() as i32);
+    w.set_dl_queued(queued.len() as i32);
+    w.set_dl_available(available.len() as i32);
+    w.set_dl_count((run.len() + queued.len()) as i32);
+    w.set_dl_updates(available.iter().any(|n| matches!(app.states.get(n).map(|s| &s.check), Some(Check::Done(s)) if !s.up_to_date)));
+    w.set_dl_active(!run.is_empty());
+}
+
+/// The error a paused download failed with, for the version line.
+fn download_error(app: &App, name: &str) -> Option<String> {
+    app.cfg.downloads.get(name).filter(|p| p.held).and_then(|p| p.error.as_ref()).map(|e| format!("Download failed: {e}"))
+}
+
 /// One version shown beside the page's own: the same Play, Install, Update or Close as on the page.
 fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &str) -> (PanelRow, Vec<PanelLicense>) {
     let st = game.and_then(|n| app.states.get(n));
@@ -573,10 +687,16 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
         (_, Some(Check::Checking)) => ("Checking for updates...".to_string(), false, true, false),
         _ => (String::new(), false, true, false),
     };
+    let failed = game.and_then(|n| download_error(app, n));
+    let (version, warn) = (failed.clone().unwrap_or(version), warn || failed.is_some());
     let (label, enabled) = if running {
         (if stopping { "Closing..." } else { "Close Game" }, !stopping)
     } else if updating {
         (if installed { "Updating" } else { "Installing" }, false)
+    } else if game.is_some_and(|n| app.cfg.queue.iter().any(|q| q == n)) {
+        ("Queued", true)
+    } else if game.is_some_and(|n| app.folder_downloading(n)) {
+        ("Downloading", false)
     } else if !installed {
         ("Install", true)
     } else if can_update {
@@ -584,15 +704,9 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
     } else {
         ("Play", true)
     };
-    let speed = st.and_then(|s| match (s.samples.front(), s.samples.back()) {
-        (Some((t0, b0)), Some((t1, b1))) if t1 > t0 => Some(b1.saturating_sub(*b0) as f64 / t1.duration_since(*t0).as_secs_f64()),
-        _ => None,
-    });
-    let progress = match st.and_then(|s| s.progress) {
-        _ if !updating => (0.0, String::new()),
-        Some((_, _, bd, bt)) if bt > 0 => progress_line(bd, bt, speed),
-        Some((d, t, _, _)) => (d as f32 / t.max(1) as f32, format!("Checking files...  {d} / {t}")),
-        None => (0.0, "Preparing...".to_string()),
+    let progress = match game {
+        Some(n) if updating => download_progress(app, n, st),
+        _ => (0.0, String::new()),
     };
     let art = app.icons.get(&format!("panel:{product}"));
     let logo = app.icons.get(&format!("logo:{product}"));
@@ -1119,6 +1233,8 @@ fn load_settings(app: &App, w: &MainWindow, m: &Models) {
     w.set_limit_playing(s.limit_while_playing);
     w.set_playing_limit(s.playing_limit_kbps as i32);
     w.set_auto_update(s.auto_update);
+    w.set_downloads_at_once(s.downloads_at_once as i32);
+    w.set_pause_while_playing(s.pause_while_playing as i32);
     w.set_notify_messages(s.notify_messages);
     w.set_message_sound(s.message_sound);
     w.set_close_to_tray(s.close_to_tray);
@@ -1150,6 +1266,11 @@ fn load_family(app: &App, w: &MainWindow) {
     w.set_gs_env(ss(g.env.iter().map(|(k, v)| format!("{k}={v}\n")).collect::<String>()));
     w.set_gs_launcher_login(g.launcher_login);
     w.set_gs_show_login(family == "wow");
+    let versions = app.version_entries(family).into_iter().filter_map(|(title, name, _)| {
+        let name = name?;
+        Some(GsVersion { keep: app.cfg.update_mode(&name) == UpdateMode::Keep, name: ss(name), title: ss(title) })
+    });
+    w.set_gs_versions(ModelRc::new(VecModel::from(versions.collect::<Vec<_>>())));
     w.set_gs_args_help(help_items(crate::help::args(family)));
     w.set_gs_env_help(help_items(crate::help::ENV));
 }
@@ -1167,6 +1288,8 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     s.limit_while_playing = w.get_limit_playing();
     s.playing_limit_kbps = w.get_playing_limit().max(16) as u32;
     s.auto_update = w.get_auto_update();
+    s.downloads_at_once = w.get_downloads_at_once().clamp(1, 8) as u32;
+    s.pause_while_playing = w.get_pause_while_playing() == 1;
     s.notify_messages = w.get_notify_messages();
     s.message_sound = w.get_message_sound();
     s.close_to_tray = w.get_close_to_tray();
@@ -1197,6 +1320,7 @@ fn store_settings(app: &mut App, w: &MainWindow) {
         app.cfg.set_settings(&family, g);
     }
     app.save();
+    app.pump();
 }
 
 /// Opens the add-game dialog on installing `product`.
@@ -1326,6 +1450,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         inst_games: Rc::new(VecModel::default()),
         inst_locales: Rc::new(VecModel::default()),
         inst_packages: Rc::new(VecModel::default()),
+        dl_rows: Rc::new(VecModel::default()),
     });
     w.set_regions(ModelRc::new(VecModel::from(bnet_core::catalog::REGIONS.iter().map(|r| ss(r.1)).collect::<Vec<_>>())));
     apply_interface(&app.borrow(), w);
@@ -1368,6 +1493,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     w.set_inst_games(ModelRc::from(m.inst_games.clone()));
     w.set_inst_locales(ModelRc::from(m.inst_locales.clone()));
     w.set_inst_packages(ModelRc::from(m.inst_packages.clone()));
+    w.set_dl_rows(ModelRc::from(m.dl_rows.clone()));
 
     // Runs `$body` with the app and window, then refreshes the view.
     macro_rules! on {
@@ -1420,6 +1546,26 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     });
     on!(on_move_favorite, |a, win, name, to| {
         a.move_favorite(&name, to.max(0) as usize);
+    });
+    on!(on_dl_start_now, |a, win, name| {
+        let kind = a.resume_kind(&name);
+        a.start_now(&name, kind);
+    });
+    on!(on_dl_enqueue, |a, win, name| {
+        let kind = a.resume_kind(&name);
+        a.enqueue(&name, kind);
+    });
+    on!(on_dl_pause, |a, win, name| {
+        a.pause(&name);
+    });
+    on!(on_dl_pause_all, |a, win| {
+        a.pause_all();
+    });
+    on!(on_dl_start_all, |a, win| {
+        a.start_all();
+    });
+    on!(on_dl_move, |a, win, name, to| {
+        a.move_in_queue(&name, to.max(0) as usize);
     });
     on!(on_open_upgrade, |a, win, product| {
         // The shop page of the expansion, in the launcher's own Shop tab.
@@ -1497,36 +1643,27 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     });
     on!(on_panel_action, |a, win, _product, name| {
         let name = name.to_string();
-        // 0 close it, 1 install, 2 update, 3 play; nothing while it closes
-        let act = match a.states.get(&name) {
-            Some(st) if st.stopping => return,
-            Some(st) if st.running => 0,
-            Some(st) => match &st.check {
-                Check::NotInstalled => 1,
-                Check::Done(s) if !s.up_to_date => 2,
-                _ => 3,
+        // Close it, download it, or play; nothing while it closes
+        match a.states.get(&name) {
+            Some(st) if st.stopping => {}
+            Some(st) if st.running => a.stop_game(&name),
+            _ => match a.download_kind(&name) {
+                Some(kind) => a.start_now(&name, kind),
+                None => a.play(&name),
             },
-            None => 3,
-        };
-        match act {
-            0 => a.stop_game(&name),
-            1 => a.start_install(&name),
-            2 => a.start_update(&name, false),
-            _ => a.play(&name),
         }
     });
     on!(on_primary_clicked, |a, win| {
         if let Some(n) = a.selected.clone() {
-            match a.states.get(&n).map(|s| &s.check) {
-                Some(Check::NotInstalled) => a.start_install(&n),
-                Some(Check::Done(s)) if !s.up_to_date => a.start_update(&n, false),
-                _ => a.play(&n),
+            match a.download_kind(&n) {
+                Some(kind) => a.start_now(&n, kind),
+                None => a.play(&n),
             }
         }
     });
     on!(on_scan_repair, |a, win| {
         if let Some(n) = a.selected.clone() {
-            a.start_update(&n, true);
+            a.start_now(&n, bnet_core::config::DownloadKind::Repair);
         }
     });
     on!(on_check_updates, |a, win| {
@@ -1584,8 +1721,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         }
     });
     on!(on_cancel_update, |a, win| {
-        if let Some(c) = a.selected.as_ref().and_then(|n| a.states.get(n)).and_then(|s| s.updating.clone()) {
-            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(n) = a.selected.clone().filter(|n| !a.ask_cancel(n, false)) {
+            a.pause(&n);
         }
     });
     on!(on_pick_license, |a, win, v| {
@@ -1645,6 +1782,22 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         });
     }
     {
+        let app = app.clone();
+        w.on_gs_update_mode(move |name, keep| {
+            let mut a = app.borrow_mut();
+            let name = name.to_string();
+            let Some(g) = a.cfg.games.get_mut(&name) else { return };
+            g.update_mode = Some(if keep { UpdateMode::Keep } else { UpdateMode::OnDemand });
+            a.save();
+            let waiting = matches!(a.states.get(&name).map(|s| &s.check), Some(Check::Done(c)) if !c.up_to_date);
+            // One queued or running keeps its place, and a repair stays one.
+            let taken = a.cfg.queue.contains(&name) || a.states.get(&name).is_some_and(|s| s.updating.is_some());
+            if keep && waiting && !taken {
+                a.enqueue(&name, DownloadKind::Update);
+            }
+        });
+    }
+    {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_gs_toggle(move |i| {
             let Some(win) = weak.upgrade() else { return };
@@ -1692,15 +1845,16 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         });
     }
     on!(on_remove_game, |a, win| {
-        if let Some(n) = a.selected.clone() {
-            a.cfg.games.remove(&n);
-            a.cfg.settings.favorites.retain(|f| f != &n);
-            a.states.remove(&n);
-            a.selected = None;
-            a.settings = None;
-            a.save();
+        if let Some(n) = a.selected.clone().filter(|n| !a.ask_cancel(n, true)) {
+            a.remove_game(&n);
             win.set_settings_open(false);
         }
+    });
+    on!(on_cancel_answer, |a, win, delete, prefix| {
+        a.cancel_install(delete, prefix);
+    });
+    on!(on_cancel_dismiss, |a, win| {
+        a.cancel_ask = None;
     });
     on!(on_start_login, |a, win| {
         // No game is needed: without one it is the account's login.

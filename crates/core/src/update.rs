@@ -13,7 +13,7 @@ use bnet_tact::blte;
 use bnet_tact::config::{BuildConfig, CdnConfig};
 use bnet_tact::download::DownloadManifest;
 use bnet_tact::encoding::EncodingFile;
-use bnet_tact::install::InstallManifest;
+use bnet_tact::install::{InstallEntry, InstallManifest};
 use bnet_tact::{Key, hex_key};
 use futures_util::{StreamExt, stream};
 use md5::{Digest, Md5};
@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 pub struct Options {
     pub dry_run: bool,
@@ -42,7 +43,19 @@ impl Options {
 pub enum Event {
     Log(String),
     /// `done`/`total` count blobs (or archives while indexing); the byte fields are 0 while indexing.
-    Progress { done: usize, total: usize, bytes_done: u64, bytes_total: u64 },
+    Progress { done: usize, total: usize, bytes_done: u64, bytes_total: u64, flow: Flow },
+}
+
+/// What a download moves, for its speeds and the time it still takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Flow {
+    /// Bytes that arrived from the network, unfinished pieces included.
+    pub received: u64,
+    /// Bytes checked and written to the disk, and the time that took.
+    pub written: u64,
+    pub writing: Duration,
+    /// Bytes of the files that are written once everything is downloaded.
+    pub files_left: u64,
 }
 
 pub type Reporter<'a> = &'a (dyn Fn(Event) + Send + Sync);
@@ -89,6 +102,12 @@ pub async fn status(inst: &Install, game: &Game) -> Result<Status> {
         remote_version: remote.versions_name.clone(),
         up_to_date: row.build_key == remote.build_config && row.cdn_key == remote.cdn_config,
     })
+}
+
+/// The list of the files the game has outside its storage.
+async fn install_manifest(cdn: &CdnClient, bc: &BuildConfig) -> Result<InstallManifest> {
+    let key = bc.install.1.context("build config has no install ekey")?;
+    Ok(InstallManifest::parse(&fetch_manifest(cdn, &key).await?)?)
 }
 
 /// Tags the install was made with, as the manifests name them.
@@ -165,7 +184,7 @@ async fn locate(cache: &Path, cdn: &CdnClient, cc: &CdnConfig, missing: &HashMap
             }
         }
         n += 1;
-        rep(Event::Progress { done: n, total: cc.archives.len(), bytes_done: 0, bytes_total: 0 });
+        rep(Event::Progress { done: n, total: cc.archives.len(), bytes_done: 0, bytes_total: 0, flow: Flow::default() });
         if n.is_multiple_of(200) {
             rep(Event::Log(format!("indexed {n}/{} archives, {} of {} located", cc.archives.len(), locs.len(), missing.len())));
         }
@@ -264,15 +283,6 @@ enum Work {
     Loose(Key),
 }
 
-impl Work {
-    fn size(&self, missing: &HashMap<Key, u64>) -> u64 {
-        match self {
-            Work::Range(j) => j.len,
-            Work::Loose(k) => missing.get(k).copied().unwrap_or(0),
-        }
-    }
-}
-
 enum Fetched {
     Range(Job, bytes::Bytes),
     Loose(Key, bytes::Bytes),
@@ -283,6 +293,22 @@ struct Prog {
     bytes_done: u64,
     total: usize,
     bytes_total: u64,
+    flow: Flow,
+}
+
+impl Prog {
+    fn new(plan: &Plan) -> Prog {
+        let size = |(k, l): (&Key, &Loc)| match l {
+            Loc::Archive { size, .. } => u64::from(*size),
+            Loc::Loose => plan.missing.get(k).copied().unwrap_or(0),
+        };
+        Prog { done: 0, bytes_done: 0, total: plan.missing.len(), bytes_total: plan.locs.iter().map(size).sum(), flow: Flow::default() }
+    }
+
+    fn report(&self, cdn: &CdnClient, rep: Reporter<'_>) {
+        let flow = Flow { received: cdn.received(), ..self.flow };
+        rep(Event::Progress { done: self.done, total: self.total, bytes_done: self.bytes_done.min(self.bytes_total), bytes_total: self.bytes_total, flow });
+    }
 }
 
 async fn fetch_work(w: Work, cdn: &CdnClient, missing: &HashMap<Key, u64>, opts: &Options) -> Result<Fetched> {
@@ -300,33 +326,43 @@ async fn fetch_work(w: Work, cdn: &CdnClient, missing: &HashMap<Key, u64>, opts:
     }
 }
 
-/// Downloads one batch into `upd`. Returns true when it stopped early because of a cancel.
-async fn fetch_batch(works: Vec<Work>, cdn: &CdnClient, plan: &Plan, opts: &Options, upd: &mut bnet_casc::Update, prog: &mut Prog, rep: Reporter<'_>) -> Result<bool> {
+/// Downloads what the plan misses and hands every blob, checked, to `store`, which returns how many bytes it wrote.
+async fn fetch_all(cdn: &CdnClient, plan: &Plan, opts: &Options, prog: &mut Prog, rep: Reporter<'_>, mut store: impl FnMut(&Key, &[u8]) -> Result<u64>) -> Result<()> {
+    let (jobs, loose) = build_jobs(&plan.locs);
+    let works = jobs.into_iter().map(Work::Range).chain(loose.into_iter().map(Work::Loose));
     let mut s = stream::iter(works).map(|w| fetch_work(w, cdn, &plan.missing, opts)).buffer_unordered(opts.concurrency);
-    while let Some(r) = s.next().await {
-        if opts.cancel.load(Ordering::Relaxed) {
-            return Ok(true);
-        }
-        match r? {
+    // Pieces take a while to finish, so the figures also go out between them.
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        check_cancel(opts)?;
+        let next = tokio::select! {
+            r = s.next() => r,
+            _ = tick.tick() => {
+                prog.report(cdn, rep);
+                continue;
+            }
+        };
+        let Some(fetched) = next.transpose()? else { return Ok(()) };
+        let started = Instant::now();
+        let mut put = |ekey: &Key, blob: &[u8]| -> Result<()> {
+            blte::verify_ekey(blob, ekey).with_context(|| format!("blob {}", hex_key(ekey)))?;
+            prog.flow.written += store(ekey, blob)?;
+            prog.done += 1;
+            prog.bytes_done += blob.len() as u64;
+            Ok(())
+        };
+        match fetched {
             Fetched::Range(job, data) => {
                 for p in &job.parts {
-                    let blob = data.get(p.rel..p.rel + p.len).context("short range response")?;
-                    blte::verify_ekey(blob, &p.ekey).with_context(|| format!("blob {}", hex_key(&p.ekey)))?;
-                    upd.append(&p.ekey, blob)?;
-                    prog.done += 1;
+                    put(&p.ekey, data.get(p.rel..p.rel + p.len).context("short range response")?)?;
                 }
-                prog.bytes_done += job.parts.iter().map(|p| p.len as u64).sum::<u64>();
             }
-            Fetched::Loose(k, blob) => {
-                blte::verify_ekey(&blob, &k).with_context(|| format!("loose blob {}", hex_key(&k)))?;
-                upd.append(&k, &blob)?;
-                prog.done += 1;
-                prog.bytes_done += blob.len() as u64;
-            }
+            Fetched::Loose(k, blob) => put(&k, &blob)?,
         }
-        rep(Event::Progress { done: prog.done, total: prog.total, bytes_done: prog.bytes_done.min(prog.bytes_total), bytes_total: prog.bytes_total });
+        prog.flow.writing += started.elapsed();
+        prog.report(cdn, rep);
     }
-    Ok(false)
 }
 
 pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'_>) -> Result<()> {
@@ -349,6 +385,7 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     let bc = BuildConfig::parse(&bc_text)?;
     let cc = CdnConfig::parse(&cc_text)?;
 
+    let files = install_manifest(&cdn, &bc).await?;
     let storage = Storage::open(&inst.data_dir())?;
     let plan = plan(inst, &cdn, (&bc, &cc), &row, &storage, opts, rep).await?;
     let bytes: u64 = plan.missing.values().sum();
@@ -365,38 +402,38 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
         return Ok(());
     }
 
+    // Known before the download, so that the time left has the files written after it.
+    let todo = stale_files(inst, game, &files, &row);
+    let mut prog = Prog::new(&plan);
+    prog.flow.files_left = todo.iter().map(|(_, e)| e.size).sum();
     if !plan.missing.is_empty() {
-        let (jobs, loose) = build_jobs(&plan.locs);
-        let works: Vec<Work> = jobs.into_iter().map(Work::Range).chain(loose.into_iter().map(Work::Loose)).collect();
-        // Commit as we go: a large install that is interrupted keeps what it already downloaded.
-        let mut batches: Vec<Vec<Work>> = vec![];
-        let (mut cur, mut cur_bytes) = (vec![], 0u64);
-        for w in works {
-            cur_bytes += w.size(&plan.missing);
-            cur.push(w);
-            if cur_bytes >= BATCH_BYTES {
-                batches.push(std::mem::take(&mut cur));
-                cur_bytes = 0;
+        let dir = inst.data_dir();
+        let mut upd = Some(Storage::open(&dir)?.begin_update()?);
+        let mut uncommitted = 0;
+        let fetched = fetch_all(&cdn, &plan, opts, &mut prog, rep, |ekey, blob| {
+            // Commit as we go: a large install that is interrupted keeps what it already downloaded.
+            if uncommitted >= BATCH_BYTES {
+                if let Some(full) = upd.take() {
+                    full.commit()?;
+                }
+                uncommitted = 0;
             }
-        }
-        if !cur.is_empty() {
-            batches.push(cur);
-        }
-        let mut prog = Prog { done: 0, bytes_done: 0, total: plan.missing.len(), bytes_total: bytes };
-        for batch in batches {
-            let storage = Storage::open(&inst.data_dir())?;
-            let mut upd = storage.begin_update()?;
-            let cancelled = fetch_batch(batch, &cdn, &plan, opts, &mut upd, &mut prog, rep).await?;
-            rep(Event::Log("committing index".into()));
-            upd.commit()?;
-            if cancelled {
-                check_cancel(opts)?;
+            if upd.is_none() {
+                upd = Some(Storage::open(&dir)?.begin_update()?);
             }
-        }
+            upd.as_mut().context("the storage is not open")?.append(ekey, blob)?;
+            uncommitted += blob.len() as u64;
+            Ok(blob.len() as u64)
+        })
+        .await;
+        // What was stored before a cancel or an error is whole, so it is kept too.
+        let committed = upd.map_or(Ok(()), |u| u.commit());
+        fetched?;
+        committed?;
     }
 
     save_configs(inst, &remote, &bc_text, &cc_text)?;
-    sync_install_files(inst, game, &cdn, &bc, &row, rep).await?;
+    write_files(inst, &cdn, &bc, todo, opts, &mut prog, rep).await?;
     rewrite_build_info(inst, game, &remote, entry)?;
     rep(Event::Log(format!("updated to {}", remote.versions_name)));
     Ok(())
@@ -448,6 +485,11 @@ fn md5_file(p: &Path) -> std::io::Result<Key> {
     Ok(h.finalize().into())
 }
 
+/// Whether the file at `path` has this content already.
+fn holds(path: &Path, ckey: &Key) -> bool {
+    path.is_file() && md5_file(path).is_ok_and(|h| h == *ckey)
+}
+
 /// Finds `rel` under `base` ignoring case in each component, so Windows-style duplicates map to one file.
 fn resolve_case(base: &Path, rel: &str) -> PathBuf {
     let mut cur = base.to_path_buf();
@@ -460,32 +502,27 @@ fn resolve_case(base: &Path, rel: &str) -> PathBuf {
     cur
 }
 
-/// Writes the loose files of the install manifest (Wow.exe, DLLs, ...) next to the CASC data.
-async fn sync_install_files(inst: &Install, game: &Game, cdn: &CdnClient, bc: &BuildConfig, row: &BuildInfoRow, rep: Reporter<'_>) -> Result<()> {
+/// The loose files of the install manifest (Wow.exe, DLLs, ...) that are missing or differ, and where they go.
+fn stale_files<'a>(inst: &Install, game: &Game, man: &'a InstallManifest, row: &BuildInfoRow) -> Vec<(PathBuf, &'a InstallEntry)> {
     let game_dir = inst.play_dir(&game.product);
-    let storage = Storage::open(&inst.data_dir())?;
-    let install_key = bc.install.1.context("build config has no install ekey")?;
-    let blob = storage.read_blob(&install_key)?;
-    let man = InstallManifest::parse(&blte::decode(&blob)?)?;
     let tags = manifest_tag_list(&man.tags);
     let wanted = Wanted::new(&tags, &requested_tags(row));
-    let mut todo = Vec::new();
-    for e in &man.entries {
-        if !wanted.accepts(|t| man.entry_has_tag(e, t)) {
-            continue;
-        }
-        let path = resolve_case(&game_dir, &e.name);
-        let same = path.is_file() && md5_file(&path).map(|h| h == e.ckey).unwrap_or(false);
-        if !same {
-            todo.push((path, e));
-        }
-    }
+    let entries = man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t)));
+    entries.map(|e| (resolve_case(&game_dir, &e.name), e)).filter(|(path, e)| !holds(path, &e.ckey)).collect()
+}
+
+/// Writes the loose files next to the CASC data.
+async fn write_files(inst: &Install, cdn: &CdnClient, bc: &BuildConfig, todo: Vec<(PathBuf, &InstallEntry)>, opts: &Options, prog: &mut Prog, rep: Reporter<'_>) -> Result<()> {
     if todo.is_empty() {
         return Ok(());
     }
     rep(Event::Log(format!("{} loose files to write, fetching encoding table", todo.len())));
+    prog.report(cdn, rep);
+    let storage = Storage::open(&inst.data_dir())?;
     let enc = EncodingFile::parse(&fetch_manifest(cdn, &bc.encoding.1).await?)?;
     for (path, e) in todo {
+        check_cancel(opts)?;
+        let started = Instant::now();
         let (_, ekeys) = enc.ekeys_for_ckey(&e.ckey).with_context(|| format!("{} not in encoding", e.name))?;
         let ekey = ekeys.first().context("empty ekey list")?;
         let raw = if storage.contains(ekey) {
@@ -502,6 +539,10 @@ async fn sync_install_files(inst: &Install, game: &Game, cdn: &CdnClient, bc: &B
         }
         write_replace(&path, &data)?;
         rep(Event::Log(format!("wrote {}", path.display())));
+        prog.flow.written += data.len() as u64;
+        prog.flow.writing += started.elapsed();
+        prog.flow.files_left = prog.flow.files_left.saturating_sub(e.size);
+        prog.report(cdn, rep);
     }
     Ok(())
 }
@@ -509,8 +550,7 @@ async fn sync_install_files(inst: &Install, game: &Game, cdn: &CdnClient, bc: &B
 /// Installs a containerless product: the install manifest's files are fetched and written as plain files under `root`.
 pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, tags: &[String], opts: &Options, rep: Reporter<'_>) -> Result<()> {
     let cdn = &remote.cdn;
-    let key = remote.bc.install.1.context("build config has no install ekey")?;
-    let man = InstallManifest::parse(&fetch_manifest(cdn, &key).await?)?;
+    let man = install_manifest(cdn, &remote.bc).await?;
     let mtags = manifest_tag_list(&man.tags);
     let wanted = Wanted::new(&mtags, tags);
     let enc = EncodingFile::parse(&fetch_manifest(cdn, &remote.bc.encoding.1).await?)?;
@@ -523,20 +563,16 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
         files.entry(ekey).or_default().push((resolve_case(root, &e.name), e.ckey));
         missing.insert(ekey, e.size);
     }
-    let bytes_total: u64 = missing.values().sum();
-    rep(Event::Log(format!("{} files, {:.1} MiB", missing.len(), bytes_total as f64 / 1048576.0)));
+    rep(Event::Log(format!("{} files, {:.1} MiB", missing.len(), missing.values().sum::<u64>() as f64 / 1048576.0)));
     let cache = root.join(".bnr-cache");
     let locs = locate(&cache, cdn, &remote.cc, &missing, opts, rep).await?;
-    let (jobs, loose) = build_jobs(&locs);
     let plan = Plan { missing, locs, selected: 0 };
-    let works: Vec<Work> = jobs.into_iter().map(Work::Range).chain(loose.into_iter().map(Work::Loose)).collect();
-    let mut s = stream::iter(works).map(|w| fetch_work(w, cdn, &plan.missing, opts)).buffer_unordered(opts.concurrency);
-    let (mut done, mut bytes_done) = (0usize, 0u64);
-    let write = |ekey: &Key, blob: &[u8]| -> Result<()> {
-        blte::verify_ekey(blob, ekey).with_context(|| format!("blob {}", hex_key(ekey)))?;
+    let mut prog = Prog::new(&plan);
+    fetch_all(cdn, &plan, opts, &mut prog, rep, |ekey, blob| {
         let data = blte::decode(blob)?;
         let sum = <[u8; 16]>::from(Md5::digest(&data));
-        for (path, ckey) in files.get(ekey).map(Vec::as_slice).unwrap_or(&[]) {
+        let targets = files.get(ekey).map(Vec::as_slice).unwrap_or(&[]);
+        for (path, ckey) in targets {
             if &sum != ckey {
                 bail!("{}: decoded content does not match its content key", path.display());
             }
@@ -545,47 +581,48 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
             }
             write_replace(path, &data)?;
         }
-        Ok(())
-    };
-    while let Some(r) = s.next().await {
-        check_cancel(opts)?;
-        match r? {
-            Fetched::Range(job, data) => {
-                for p in &job.parts {
-                    write(&p.ekey, data.get(p.rel..p.rel + p.len).context("short range response")?)?;
-                    done += 1;
-                }
-                bytes_done += job.len;
-            }
-            Fetched::Loose(k, blob) => {
-                write(&k, &blob)?;
-                done += 1;
-                bytes_done += blob.len() as u64;
-            }
-        }
-        rep(Event::Progress { done, total: plan.missing.len(), bytes_done: bytes_done.min(bytes_total), bytes_total });
-    }
-    drop(s);
+        Ok((data.len() * targets.len()) as u64)
+    })
+    .await?;
     let _ = std::fs::remove_dir_all(&cache);
     Ok(())
 }
 
+/// A command line that names an `.exe` below a folder called `folder` (lower case). Only an argument that is a path
+/// counts: a script or an editor that merely mentions both is no game.
+fn runs_from(cmdline: &str, folder: &str) -> bool {
+    let below = format!("/{folder}/");
+    cmdline.split('\0').any(|arg| {
+        let arg = arg.trim_start_matches('"').to_lowercase().replace('\\', "/");
+        let is_path = arg.starts_with('/') || arg.as_bytes().get(1) == Some(&b':');
+        is_path && arg.split_once(&below).is_some_and(|(_, rest)| rest.contains(".exe"))
+    })
+}
+
+/// The name of an install root, as `runs_from` wants it.
+fn folder_name(root: &Path) -> Option<String> {
+    root.file_name().map(|n| n.to_string_lossy().to_lowercase())
+}
+
+/// Every process with its command line.
+fn processes() -> impl Iterator<Item = (u32, String)> {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| {
+        let pid: u32 = e.file_name().to_string_lossy().parse().ok()?;
+        let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
+        Some((pid, String::from_utf8_lossy(&cmd).into_owned()))
+    })
+}
+
 /// Pids of Windows processes of this install root (their command line names an .exe under the root's folder name).
 pub fn game_pids(root: &Path) -> Vec<u32> {
-    let Some(name) = root.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
-        return vec![];
-    };
-    let Ok(rd) = std::fs::read_dir("/proc") else {
-        return vec![];
-    };
-    rd.flatten()
-        .filter_map(|e| {
-            let pid: u32 = e.file_name().to_string_lossy().parse().ok()?;
-            let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
-            let s = String::from_utf8_lossy(&cmd).to_lowercase();
-            (s.contains(".exe") && s.contains(&name)).then_some(pid)
-        })
-        .collect()
+    let Some(name) = folder_name(root) else { return vec![] };
+    processes().filter(|(_, cmd)| runs_from(cmd, &name)).map(|(pid, _)| pid).collect()
+}
+
+/// Those of `roots` a game runs in, with one look at the processes.
+pub fn running_in<'a>(roots: impl Iterator<Item = &'a Path>) -> Vec<&'a Path> {
+    let running: Vec<String> = processes().map(|(_, cmd)| cmd).collect();
+    roots.filter(|r| folder_name(r).is_some_and(|name| running.iter().any(|cmd| runs_from(cmd, &name)))).collect()
 }
 
 pub fn game_running(root: &Path) -> bool {
@@ -595,6 +632,45 @@ pub fn game_running(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_download_counts_what_it_receives_and_stores() {
+        use std::io::{Read, Write};
+        let blob = |text: &[u8]| [b"BLTE\0\0\0\0N", text].concat();
+        let (one, two) = (blob(b"first"), blob(b"the second"));
+        let body = [&one[..], &two].concat();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = server.local_addr().unwrap().to_string();
+        let sent = body.clone();
+        std::thread::spawn(move || {
+            let (mut c, _) = server.accept().unwrap();
+            let _ = c.read(&mut [0; 4096]).unwrap();
+            write!(c, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", sent.len()).unwrap();
+            c.write_all(&sent).unwrap();
+        });
+        let key = |b: &[u8]| -> Key { Md5::digest(b).into() };
+        let at = |offset: usize, b: &[u8]| Loc::Archive { archive: [7; 16], offset: offset as u32, size: b.len() as u32 };
+        // The list names no size for the second one, as for the manifests; the archive does.
+        let plan = Plan { missing: [(key(&one), one.len() as u64), (key(&two), 0)].into(), locs: [(key(&one), at(0, &one)), (key(&two), at(one.len(), &two))].into(), selected: 2 };
+        let opts = Options { dry_run: false, force: false, concurrency: 2, cancel: Arc::default(), limiter: RateLimiter::new(0) };
+        let last = std::sync::Mutex::new(None);
+        let rep = |e: Event| {
+            if let Event::Progress { bytes_done, bytes_total, flow, .. } = e {
+                *last.lock().unwrap() = Some((bytes_done, bytes_total, flow.received, flow.written));
+            }
+        };
+        let mut stored = vec![];
+        let cdn = CdnClient::new(vec![host], "tpr/x".into());
+        fetch_all(&cdn, &plan, &opts, &mut Prog::new(&plan), &rep, |k, b| {
+            stored.push(*k);
+            Ok(b.len() as u64)
+        })
+        .await
+        .unwrap();
+        assert_eq!(stored, [key(&one), key(&two)]);
+        let all = body.len() as u64;
+        assert_eq!(*last.lock().unwrap(), Some((all, all, all, all)));
+    }
 
     #[test]
     fn an_update_records_its_build_in_a_row_without_a_product_name() {
@@ -607,12 +683,33 @@ mod tests {
         std::fs::write(root.join(".product.db"), &db.0).unwrap();
         std::fs::create_dir_all(root.join("Data")).unwrap();
         let inst = Install::open(root).unwrap();
-        let game = Game { product: "fenris".into(), root: root.into(), region: "us".into(), prefix: None, runtime: None, launcher: crate::config::Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None };
+        let game = Game { product: "fenris".into(), root: root.into(), region: "us".into(), prefix: None, runtime: None, launcher: crate::config::Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None };
         let v = VersionEntry { region: "us".into(), build_config: "cc".into(), cdn_config: "dd".into(), key_ring: None, build_id: 2, versions_name: "2.0".into(), product_config: None };
         let cdn = CdnEntry { name: "us".into(), path: "tpr/fenris".into(), hosts: vec!["h".into()], servers: vec![], config_path: String::new() };
         rewrite_build_info(&inst, &game, &v, &cdn).unwrap();
         let row = Install::open(root).unwrap().row("fenris").unwrap().clone();
         assert_eq!((row.build_key.as_str(), row.cdn_key.as_str(), row.version.as_str()), ("cc", "dd", "2.0"));
+    }
+
+    #[test]
+    fn only_a_program_in_the_folder_counts_as_the_game() {
+        for game in [
+            "W:\\Games\\Overwatch\\_retail_\\Overwatch.exe\0-uid\0pro",
+            "\"W:\\Games\\Overwatch\\_retail_\\Overwatch.exe\" -uid pro",
+            "python3\0/opt/proton\0waitforexitandrun\0/mnt/Games/Overwatch/_retail_/Overwatch.exe",
+            "c:\\windows\\system32\\steam.exe\0Z:\\mnt\\Games\\Overwatch\\Overwatch Launcher.exe",
+        ] {
+            assert!(runs_from(game, "overwatch"), "{game}");
+        }
+        for other in [
+            "zsh\0-c\0ls /mnt/Games/Overwatch/_retail_/Overwatch.exe",
+            "agent\0--prompt\0overwatch is queued\0tool.exe",
+            "C:\\Battle.net\\Battle.net.exe\0--game=overwatch",
+            "/mnt/Games/Overwatch Dev/tool.exe",
+            "/usr/bin/edit\0/mnt/Games/Overwatch/notes.txt",
+        ] {
+            assert!(!runs_from(other, "overwatch"), "{other}");
+        }
     }
 
     #[test]
