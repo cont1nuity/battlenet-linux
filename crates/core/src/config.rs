@@ -111,6 +111,10 @@ pub enum AfterLaunch {
 /// Launcher-wide options, modelled on the official client's Settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    /// Where the account logs in (friends, chat and the shop go with it) and what a new game starts with. `Config::load`
+    /// fills it in where a config has none yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
     #[serde(default)]
     pub limit_download: bool,
     #[serde(default = "default_limit")]
@@ -226,6 +230,7 @@ fn default_playing_limit() -> u32 {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            region: String::new(),
             limit_download: false,
             download_limit_kbps: default_limit(),
             limit_while_playing: false,
@@ -378,9 +383,14 @@ impl Config {
                 let mut cfg: Self = toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
                 cfg.apply_settings();
                 cfg.fill_update_modes();
+                cfg.fill_region();
                 Ok(cfg)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut cfg = Self::default();
+                cfg.fill_region();
+                Ok(cfg)
+            }
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
@@ -419,6 +429,17 @@ impl Config {
         }
     }
 
+    /// Gives a config without a region the one WoW has, which the login went by before there was a setting, else the
+    /// one of the time zone.
+    pub fn fill_region(&mut self) {
+        if self.settings.region.is_empty() {
+            self.settings.region = match self.game_settings.get("wow") {
+                Some(s) => s.region.clone(),
+                None => crate::catalog::region_of_zone(&iana_time_zone::get_timezone().unwrap_or_default()).into(),
+            };
+        }
+    }
+
     pub fn update_mode(&self, name: &str) -> UpdateMode {
         self.games.get(name).and_then(|g| g.update_mode).unwrap_or(if self.settings.auto_update { UpdateMode::Keep } else { UpdateMode::OnDemand })
     }
@@ -428,7 +449,7 @@ impl Config {
         self.game_settings.get(family).cloned().unwrap_or_else(|| {
             let shared = self.game_settings.values().find(|s| s.prefix.is_some());
             GameSettings {
-                region: shared.map_or_else(default_region, |s| s.region.clone()),
+                region: self.settings.region.clone(),
                 prefix: shared.and_then(|s| s.prefix.clone()),
                 runtime: shared.and_then(|s| s.runtime.clone()),
                 launcher: shared.map(|s| s.launcher).unwrap_or_default(),
@@ -571,8 +592,25 @@ mod tests {
     }
 
     #[test]
+    fn the_account_has_a_region_of_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "[games.d4]\nproduct = \"fenris\"\nroot = \"/g\"\nregion = \"us\"\n[games.wow]\nproduct = \"wow\"\nroot = \"/w\"\nregion = \"kr\"\n").unwrap();
+        let mut c = Config::load(&p).unwrap();
+        assert_eq!(c.settings.region, "kr", "an older config keeps the region WoW has");
+        assert_eq!(c.settings_of("pro").region, "kr", "a game not added yet starts with it");
+        assert_eq!(c.games["d4"].region, "us", "a game keeps its own");
+        let mut s = c.settings_of("wow");
+        s.region = "eu".into();
+        c.set_settings("wow", s);
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap().settings.region, "kr", "it no longer follows a game");
+        assert!(!Config::load(&d.path().join("missing.toml")).unwrap().settings.region.is_empty());
+    }
+
+    #[test]
     fn a_game_added_after_the_settings_keeps_its_prefix() {
-        // Logging in without a game stores a region for the family; the first game added must not lose its prefix to it.
+        // An older launcher stored a region for WoW at a login without a game; the first game added must not lose its prefix to it.
         let mut c = Config::default();
         let mut s = c.settings_of("wow");
         s.region = "us".into();

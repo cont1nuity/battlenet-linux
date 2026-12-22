@@ -80,7 +80,7 @@ pub fn account_login(game: &Game, name: &str) -> Option<Saved> {
     if let Some(s) = saved(name) {
         return Some(s);
     }
-    let token = parse_token(&std::fs::read_to_string(chat_token_path(&game.region)).ok()?).ok()?;
+    let token = parse_token(&std::fs::read_to_string(chat_token_path(&app_login_for(game)?)).ok()?).ok()?;
     let account_id = token.rsplit('-').next()?.to_string();
     let key = launch_key(game).unwrap_or_default();
     let same: Vec<Saved> = all_saved().into_iter().filter(|s| s.account_id == account_id && s.region.eq_ignore_ascii_case(&game.region)).collect();
@@ -272,13 +272,15 @@ pub(crate) fn export_token(game: &Game) -> Result<String> {
 }
 
 /// The one login covers chat and the game: it is a login as the Battle.net app, like the official client's.
-/// Its token lives here; the game's own token is made from it (see `finish_login`).
+/// Its token lives here; the game's own token is made from it (see `finish_login`). There is one, named by the region it
+/// logs in to.
 fn chat_token_path(region: &str) -> PathBuf {
     state_dir().join(format!("chat-{}.token", region.to_lowercase()))
 }
 
-pub fn chat_login_saved(region: &str) -> bool {
-    chat_token_path(region).is_file()
+/// The region of the app login that can make this game's login: an account of China is good for China only.
+fn app_login_for(game: &Game) -> Option<String> {
+    saved_chat_region().filter(|r| (r == "cn") == game.region.eq_ignore_ascii_case("cn"))
 }
 
 /// Replaces the saved app login, e.g. with the fresh token the service made.
@@ -296,7 +298,22 @@ fn write_chat_token(region: &str, token: &str) -> Result<()> {
     f.write_all(token.as_bytes())?;
     drop(f);
     std::fs::rename(tmp, path)?;
+    use_chat_region(region);
     Ok(())
+}
+
+/// Makes the saved app login the one for `region`. Earlier versions kept one for each region a game was set to, of which
+/// only the newest was sure to be renewed: that one stays.
+pub fn use_chat_region(region: &str) {
+    use_chat_region_in(&state_dir(), &region.to_lowercase());
+}
+
+fn use_chat_region_in(dir: &Path, region: &str) {
+    let mut saved = chat_regions_in(dir).into_iter().map(|r| dir.join(format!("chat-{r}.token")));
+    if let Some(newest) = saved.next() {
+        saved.for_each(|old| drop(std::fs::remove_file(old)));
+        let _ = std::fs::rename(newest, dir.join(format!("chat-{region}.token")));
+    }
 }
 
 /// The address of the login page to use for the single login.
@@ -306,41 +323,37 @@ pub fn app_login_url(region: &str) -> String {
 }
 
 /// Shows the login page in the login window and finishes the login with the token it returns.
-pub fn login_all(game: &Game, name: &str) -> Result<Saved> {
-    let token = web_login(&app_login_url(&game.region))?;
-    finish_login(game, name, &token)
+pub fn login_all(game: &Game, name: &str, region: &str) -> Result<Saved> {
+    let token = web_login(&app_login_url(region))?;
+    finish_login(game, name, region, &token)
 }
 
-/// Takes the token (or the address it ends up in), keeps it for chat, and asks the service for the game's token.
-pub fn finish_login(game: &Game, name: &str, input: &str) -> Result<Saved> {
+/// Takes the token (or the address it ends up in), keeps it as the account's login in `region`, and asks the service for
+/// the game's token.
+pub fn finish_login(game: &Game, name: &str, region: &str, input: &str) -> Result<Saved> {
     let token = parse_token(input)?;
-    write_chat_token(&game.region, &token)?;
-    let game_token = mint_game_token(game).inspect_err(|_| chat_logout(&game.region))?;
+    write_chat_token(region, &token)?;
+    let game_token = mint_game_token(game).inspect_err(|_| chat_logout())?;
     if game_token.rsplit('-').next() != token.rsplit('-').next() {
-        chat_logout(&game.region);
+        chat_logout();
         bail!("the service made a login for a different account");
     }
     store_game_token(game, name, &game_token)
 }
 
-/// The region a login token belongs to: its prefix ("EU-...").
-fn region_of(token: &str) -> String {
-    token.split('-').next().unwrap_or("eu").to_lowercase()
-}
-
 /// Takes the token (or the address it ends up in) and keeps it as the app login, with no game involved: chat, the
 /// friends list and the shop need nothing else. A game's own login is made from it when the game starts.
-pub fn finish_app_login(input: &str) -> Result<()> {
-    let token = parse_token(input)?;
-    write_chat_token(&region_of(&token), &token)
+pub fn finish_app_login(region: &str, input: &str) -> Result<()> {
+    write_chat_token(region, &parse_token(input)?)
 }
 
-/// The regions that have an app login saved (`chat-<region>.token`).
+/// The regions that have an app login saved (`chat-<region>.token`), the newest first.
 fn chat_regions_in(dir: &Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
-    let mut regions: Vec<String> = rd.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("chat-")?.strip_suffix(".token").map(String::from))).collect();
-    regions.sort();
-    regions
+    let mut regions: Vec<(Option<SystemTime>, String)> =
+        rd.flatten().filter_map(|e| Some((e.metadata().and_then(|m| m.modified()).ok(), e.file_name().to_str()?.strip_prefix("chat-")?.strip_suffix(".token")?.to_string()))).collect();
+    regions.sort_by(|a, b| b.cmp(a));
+    regions.into_iter().map(|(_, r)| r).collect()
 }
 
 /// The region of the saved app login, if there is one.
@@ -365,8 +378,10 @@ fn clear_app_login_in(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir.join("webview"));
 }
 
-pub fn chat_logout(region: &str) {
-    let _ = std::fs::remove_file(chat_token_path(region));
+fn chat_logout() {
+    for region in chat_regions_in(&state_dir()) {
+        let _ = std::fs::remove_file(chat_token_path(&region));
+    }
 }
 
 /// Makes a fresh game login from the app login and stores it, as the official client does just before it starts a game.
@@ -406,7 +421,7 @@ pub fn keep_license_apart(game: &Game, name: &str) {
 /// Run before starting a game that logs in with the saved login: the service wants a fresh token, so make one.
 /// Returns what went wrong when it cannot; the game can still be started with the token on file.
 pub fn prepare_launch(game: &Game, name: &str) -> Result<()> {
-    if !game.uses_launcher_login() || !chat_login_saved(&game.region) {
+    if !game.uses_launcher_login() || app_login_for(game).is_none() {
         return Ok(());
     }
     refresh_game_login(game, name)
@@ -414,6 +429,7 @@ pub fn prepare_launch(game: &Game, name: &str) -> Result<()> {
 
 /// A login token for the game, made by the service from the app login, as the official client does before it starts one.
 pub fn mint_game_token(game: &Game) -> Result<String> {
+    app_login_for(game).context("not logged in")?;
     let creds = chat_credentials(game)?;
     let title = crate::bgs::program_code(&launch_key(game)?);
     let t = crate::social::fetch_game_token(creds, title)?;
@@ -472,23 +488,23 @@ pub fn note_launcher(line: &str) {
 
 /// What the social connection needs to sign in. Chat is a session of its own, so it runs alongside the game.
 pub fn chat_credentials(game: &Game) -> Result<crate::social::Credentials> {
-    let token = std::fs::read_to_string(chat_token_path(&game.region)).context("not logged in")?;
-    let token = parse_token(&token)?;
+    let region = saved_chat_region().context("not logged in")?;
+    let path = chat_token_path(&region);
+    let token = parse_token(&std::fs::read_to_string(&path).context("not logged in")?)?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let build = rt.block_on(crate::update::remote_version(&game.region, "bna")).map(|v| u64::from(v.build_id)).unwrap_or(0);
-    let path = chat_token_path(&game.region);
+    let build = rt.block_on(crate::update::remote_version(&region, "bna")).map(|v| u64::from(v.build_id)).unwrap_or(0);
     let source: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> = std::sync::Arc::new(move || std::fs::read_to_string(&path).ok().and_then(|t| parse_token(&t).ok()));
     // The service sometimes wants a web security check; the login window answers it.
     // The check ends with a fresh token; keep it, so the next sign-in is not asked again at once.
-    let region = game.region.clone();
+    let own = region.clone();
     let challenge: crate::social::Challenge = std::sync::Arc::new(move |url| {
         let started = std::time::Instant::now();
         let fresh = web_check(url)?;
         note_chat(&format!("security check done in {:.0}s ({})", started.elapsed().as_secs_f32(), if started.elapsed().as_secs() < 11 { "without the user" } else { "user was asked" }));
-        write_chat_token(&region, &fresh)?;
+        write_chat_token(&own, &fresh)?;
         Ok(fresh)
     });
-    Ok(crate::social::Credentials { token, region: game.region.clone(), build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locale_of(game), challenge: Some(challenge), device_id: device_id()?, renew: false, token_source: Some(source) })
+    Ok(crate::social::Credentials { token, region, build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locale_of(game), challenge: Some(challenge), device_id: device_id()?, renew: false, token_source: Some(source) })
 }
 
 /// Asks the game service who the saved login belongs to and which WoW licenses the account has, and remembers the answer.
@@ -502,7 +518,7 @@ pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
     let token = match export_token(game) {
         Ok(t) => t,
         // This game has no game login of its own yet: the app login makes one.
-        Err(_) if chat_login_saved(&game.region) => {
+        Err(_) if app_login_for(game).is_some() => {
             refresh_game_login(game, name)?;
             export_token(game)?
         }
@@ -520,7 +536,7 @@ pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
     };
     let found = match ask(&token) {
         // The saved game login went stale; the app login can make a new one.
-        Err(e) if e.downcast_ref::<crate::bgs::SecurityCheck>().is_some() && chat_login_saved(&game.region) => {
+        Err(e) if e.downcast_ref::<crate::bgs::SecurityCheck>().is_some() && app_login_for(game).is_some() => {
             refresh_game_login(game, name)?;
             ask(&export_token(game)?)?
         }
@@ -551,7 +567,7 @@ pub fn clear_login(game: &Game, _name: &str) -> Result<()> {
         }
     }
     let _ = std::fs::remove_dir_all(state_dir().join("webview"));
-    chat_logout(&game.region);
+    chat_logout();
     Ok(())
 }
 
@@ -791,9 +807,26 @@ mod tests {
     }
 
     #[test]
-    fn a_token_names_its_region_and_saved_logins_are_found_by_file_name() {
-        assert_eq!(region_of(TOKEN), "eu");
-        assert_eq!(region_of("US-0123456789abcdef0123456789abcdef-1"), "us");
+    fn one_app_login_is_kept_the_newest() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |region: &str, age: u64| {
+            let f = std::fs::File::create(d.path().join(format!("chat-{region}.token"))).unwrap();
+            std::io::Write::write_all(&mut &f, region.as_bytes()).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        };
+        use_chat_region_in(d.path(), "eu");
+        assert!(chat_regions_in(d.path()).is_empty(), "nothing saved, nothing made up");
+        write("eu", 100);
+        write("us", 10);
+        use_chat_region_in(d.path(), "eu");
+        assert_eq!(chat_regions_in(d.path()), ["eu"]);
+        assert_eq!(std::fs::read_to_string(d.path().join("chat-eu.token")).unwrap(), "us", "the one renewed last");
+        use_chat_region_in(d.path(), "eu");
+        assert_eq!(chat_regions_in(d.path()), ["eu"], "doing it again changes nothing");
+    }
+
+    #[test]
+    fn saved_logins_are_found_by_file_name() {
         let d = tempfile::tempdir().unwrap();
         for f in ["chat-us.token", "chat-eu.tmp", "login-wow.json", "chat.log"] {
             std::fs::write(d.path().join(f), "x").unwrap();

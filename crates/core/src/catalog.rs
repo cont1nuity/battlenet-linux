@@ -83,6 +83,24 @@ pub fn other_game(program: &str) -> Option<&'static Other> {
 /// Regions a game can be played in: code, name.
 pub const REGIONS: &[(&str, &str)] = &[("us", "Americas (US)"), ("eu", "Europe (EU)"), ("kr", "Korea (KR)"), ("tw", "Taiwan (TW)"), ("cn", "China (CN)")];
 
+/// The region someone in this time zone (`Europe/Berlin`) plays in, out of those the launcher can log in to. China has
+/// accounts of its own and is only ever chosen by hand.
+pub fn region_of_zone(zone: &str) -> &'static str {
+    const AMERICAS: [&str; 9] = ["America", "US", "Canada", "Brazil", "Chile", "Mexico", "Pacific", "Australia", "NZ"];
+    // Southeast Asia plays on the Americas' servers.
+    const SOUTHEAST_ASIA: [&str; 13] =
+        ["Bangkok", "Brunei", "Dili", "Ho_Chi_Minh", "Saigon", "Jakarta", "Kuala_Lumpur", "Kuching", "Makassar", "Manila", "Phnom_Penh", "Singapore", "Vientiane"];
+    const EAST_ASIA: [&str; 11] = ["Asia/Seoul", "ROK", "Asia/Tokyo", "Japan", "Asia/Taipei", "ROC", "Asia/Hong_Kong", "Hongkong", "Asia/Macau", "Asia/Macao", "Asia/Pyongyang"];
+    let (area, city) = zone.split_once('/').unwrap_or((zone, ""));
+    if AMERICAS.contains(&area) || zone == "Singapore" || (area == "Asia" && SOUTHEAST_ASIA.contains(&city)) {
+        "us"
+    } else if EAST_ASIA.contains(&zone) {
+        "kr"
+    } else {
+        "eu"
+    }
+}
+
 /// Where a product sits in a list: WoW versions in the order the official client shows them, then the rest as listed.
 pub fn product_order(product: &str) -> usize {
     const WOW: [&str; 11] = ["wow", "wow_classic", "wow_classic_era", "wow_anniversary", "wowf", "wowt", "wowxptr", "wow_beta", "wow_classic_ptr", "wow_classic_era_ptr", "wow_classic_beta"];
@@ -228,6 +246,24 @@ pub fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_zone_gives_the_region() {
+        for (zone, region) in [
+            ("Europe/Berlin", "eu"),
+            ("Africa/Cairo", "eu"),
+            ("Asia/Dubai", "eu"),
+            ("UTC", "eu"),
+            ("America/Argentina/Buenos_Aires", "us"),
+            ("Australia/Sydney", "us"),
+            ("Pacific/Auckland", "us"),
+            ("Asia/Manila", "us"),
+            ("Asia/Seoul", "kr"),
+            ("Asia/Taipei", "kr"),
+        ] {
+            assert_eq!(region_of_zone(zone), region, "{zone}");
+        }
+    }
 
     #[test]
     fn slugs_and_names() {

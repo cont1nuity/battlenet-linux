@@ -661,6 +661,7 @@ export component MainWindow inherits Window {
     in-out property <int> gs-open: -1;
     in property <[string]> regions;
     in-out property <int> gs-region-index;
+    in-out property <int> own-region-index;
     in property <bool> gs-show-login;
     in property <[HelpItem]> gs-args-help;
     in property <[HelpItem]> gs-env-help;
@@ -1202,6 +1203,9 @@ export component MainWindow inherits Window {
                 padding: 22px; spacing: 14px; alignment: start;
                 if root.settings-tab == 0: VerticalLayout {
                     spacing: 10px;
+                    Text { text: "Your region"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                    ComboBox { width: 280px; model: root.regions; current-index <=> root.own-region-index; selected(v) => { root.settings-changed(); } }
+                    Text { text: "Where you log in, for friends, chat and the shop, and what games you add start with. Each game can have another one in Game Settings."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
                     Text { text: "When I launch a game"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                     ComboBox { width: 280px; model: ["Keep the launcher open", "Minimize the launcher", "Close the launcher"]; current-index <=> root.after-launch; selected(v) => { root.settings-changed(); } }
                     Text { text: "Messages"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }

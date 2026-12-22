@@ -24,8 +24,9 @@ enum Cmd {
         root: PathBuf,
         #[arg(long, default_value = "wow")]
         product: String,
-        #[arg(long, default_value = "eu")]
-        region: String,
+        /// Default: the region in the settings
+        #[arg(long)]
+        region: Option<String>,
         /// Proton prefix (STEAM_COMPAT_DATA_PATH)
         #[arg(long)]
         prefix: Option<PathBuf>,
@@ -68,8 +69,9 @@ enum Cmd {
         dir: Option<PathBuf>,
         #[arg(long, default_value = "enUS")]
         locale: String,
-        #[arg(long, default_value = "eu")]
-        region: String,
+        /// Default: the region in the settings
+        #[arg(long)]
+        region: Option<String>,
         /// Proton prefix (default: the one your other games use)
         #[arg(long)]
         prefix: Option<PathBuf>,
@@ -150,6 +152,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Add { name, root, product, region, prefix, runtime, exe, launcher, env } => {
+            let region = region.unwrap_or_else(|| cfg.settings.region.clone());
             let root = root.canonicalize().unwrap_or(root);
             let inst = Install::open(&root)?;
             inst.row(&product)?;
@@ -193,6 +196,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Install { product, dir, locale, region, prefix, name, skip, dry_run, jobs, limit_kbps } => {
+            let region = region.unwrap_or_else(|| cfg.settings.region.clone());
             if jobs == 0 {
                 bail!("--jobs must be at least 1");
             }
@@ -218,7 +222,7 @@ async fn main() -> Result<()> {
         Cmd::Login { name, paste } => {
             let (n, g) = cfg.pick(name.as_deref())?;
             let (n, mut g) = (n.to_string(), g.clone());
-            let url = login::app_login_url(&g.region);
+            let url = login::app_login_url(&cfg.settings.region);
             let from_window = if paste || login::webview_helper().is_none() {
                 if !paste {
                     eprintln!("login window helper not found, falling back to your browser");
@@ -239,7 +243,7 @@ async fn main() -> Result<()> {
                     line
                 }
             };
-            let s = tokio::task::block_in_place(|| login::finish_login(&g, &n, &input))?;
+            let s = tokio::task::block_in_place(|| login::finish_login(&g, &n, &cfg.settings.region, &input))?;
             g.launcher_login = true;
             cfg.games.insert(n.clone(), g.clone());
             cfg.save(&path)?;
