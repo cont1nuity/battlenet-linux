@@ -55,7 +55,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
     select_backend()?;
     let win = MainWindow::new()?;
     let app = std::rc::Rc::new(std::cell::RefCell::new(controller::App::new(win.as_weak(), true)));
-    bnet_core::login::use_chat_region(&app.borrow().cfg.settings.region);
     app.borrow_mut().start_social();
     if let Some(l) = listener {
         let send = app.borrow().sender();

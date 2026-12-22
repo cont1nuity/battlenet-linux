@@ -88,8 +88,10 @@ pub const REGIONS: &[(&str, &str)] = &[("us", "Americas (US)"), ("eu", "Europe (
 pub fn region_of_zone(zone: &str) -> &'static str {
     const AMERICAS: [&str; 9] = ["America", "US", "Canada", "Brazil", "Chile", "Mexico", "Pacific", "Australia", "NZ"];
     // Southeast Asia plays on the Americas' servers.
-    const SOUTHEAST_ASIA: [&str; 13] =
-        ["Bangkok", "Brunei", "Dili", "Ho_Chi_Minh", "Saigon", "Jakarta", "Kuala_Lumpur", "Kuching", "Makassar", "Manila", "Phnom_Penh", "Singapore", "Vientiane"];
+    const SOUTHEAST_ASIA: [&str; 17] = [
+        "Bangkok", "Brunei", "Dili", "Ho_Chi_Minh", "Saigon", "Jakarta", "Jayapura", "Kuala_Lumpur", "Kuching", "Makassar", "Manila", "Phnom_Penh", "Pontianak", "Rangoon",
+        "Singapore", "Vientiane", "Yangon",
+    ];
     const EAST_ASIA: [&str; 11] = ["Asia/Seoul", "ROK", "Asia/Tokyo", "Japan", "Asia/Taipei", "ROC", "Asia/Hong_Kong", "Hongkong", "Asia/Macau", "Asia/Macao", "Asia/Pyongyang"];
     let (area, city) = zone.split_once('/').unwrap_or((zone, ""));
     if AMERICAS.contains(&area) || zone == "Singapore" || (area == "Asia" && SOUTHEAST_ASIA.contains(&city)) {
@@ -258,6 +260,7 @@ mod tests {
             ("Australia/Sydney", "us"),
             ("Pacific/Auckland", "us"),
             ("Asia/Manila", "us"),
+            ("Asia/Yangon", "us"),
             ("Asia/Seoul", "kr"),
             ("Asia/Taipei", "kr"),
         ] {

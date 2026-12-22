@@ -222,7 +222,7 @@ async fn main() -> Result<()> {
         Cmd::Login { name, paste } => {
             let (n, g) = cfg.pick(name.as_deref())?;
             let (n, mut g) = (n.to_string(), g.clone());
-            let url = login::app_login_url(&cfg.settings.region);
+            let url = login::app_login_url(&g.region);
             let from_window = if paste || login::webview_helper().is_none() {
                 if !paste {
                     eprintln!("login window helper not found, falling back to your browser");
@@ -243,7 +243,7 @@ async fn main() -> Result<()> {
                     line
                 }
             };
-            let s = tokio::task::block_in_place(|| login::finish_login(&g, &n, &cfg.settings.region, &input))?;
+            let s = tokio::task::block_in_place(|| login::finish_login(&g, &n, &input))?;
             g.launcher_login = true;
             cfg.games.insert(n.clone(), g.clone());
             cfg.save(&path)?;

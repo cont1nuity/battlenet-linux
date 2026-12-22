@@ -1460,7 +1460,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         dl_rows: Rc::new(VecModel::default()),
     });
     w.set_regions(ModelRc::new(VecModel::from(bnet_core::catalog::REGIONS.iter().map(|r| ss(r.1)).collect::<Vec<_>>())));
-    apply_interface(&app.borrow(), w);
+    // Before anything can store them: the "What's new" window has a setting too.
+    load_settings(&app.borrow(), w, &m);
     w.set_gs_families(ModelRc::from(m.families.clone()));
     w.set_avatar_choices(ModelRc::from(m.choices.clone()));
     w.set_changes(ModelRc::from(m.changes.clone()));
@@ -2481,5 +2482,43 @@ mod tests {
         assert_eq!(gametime_text(&AccountStatus { unlimited_time: true, ..Default::default() }, now), "Game time: unlimited");
         assert_eq!(gametime_text(&AccountStatus { play_time_expires: Some(in_ten_days), subscription: true, recurring: true, ..Default::default() }, now), "Subscription renews in 10 days");
         assert_eq!(gametime_text(&AccountStatus::default(), now), "");
+    }
+
+    struct NoScreen(Rc<slint::platform::software_renderer::MinimalSoftwareWindow>);
+
+    impl slint::platform::Platform for NoScreen {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_setting_stored_before_the_settings_were_opened_keeps_the_others() {
+        let dir = std::env::temp_dir().join(format!("bnet-settings-{}", std::process::id()));
+        // No other test here reads these, and the real config and logins stay out of it.
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &dir);
+            std::env::set_var("XDG_STATE_HOME", &dir);
+        }
+        std::fs::create_dir_all(dir.join("bnet-client")).unwrap();
+        std::fs::write(bnet_core::config::config_path(), "[settings]\nregion = \"kr\"\nlimit_download = true\ndownload_limit_kbps = 5000\n").unwrap();
+        slint::platform::set_platform(Box::new(NoScreen(slint::platform::software_renderer::MinimalSoftwareWindow::new(Default::default())))).unwrap();
+        let w = MainWindow::new().unwrap();
+        let app = Rc::new(RefCell::new(App::new(w.as_weak(), false)));
+        let _timer = wire(&w, &app);
+
+        // The checkbox of the "What's new" window.
+        w.set_show_whats_new(false);
+        w.invoke_settings_changed();
+        let s = app.borrow().cfg.settings.clone();
+        assert_eq!((s.region.as_str(), s.limit_download, s.download_limit_kbps, s.show_whats_new), ("kr", true, 5000, false));
+
+        // Another region does not reopen the shop where the old one left it.
+        app.borrow_mut().shop_go("https://kr.shop.battle.net/ko-kr/family/diablo-iv");
+        w.set_own_region_index(1);
+        w.invoke_settings_changed();
+        assert_eq!(app.borrow().cfg.settings.region, "eu");
+        assert_eq!(app.borrow().shop_url, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

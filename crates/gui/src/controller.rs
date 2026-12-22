@@ -39,8 +39,9 @@ pub(crate) enum Msg {
     Lookup(String, Result<(), String>),
     NotInstalled(String),
     InstallInfo(String, Result<bnet_core::fresh::ProductInfo, String>),
-    SocialCreds(Result<social::Credentials, String>),
-    Social(social::Event),
+    /// With the number of the connection they belong to (`social_run`).
+    SocialCreds(u32, Result<social::Credentials, String>),
+    Social(u32, social::Event),
     /// The web page has a new picture to draw (X11).
     WebFrame,
     /// What the product database says about the upgrade of a version (none when it has none).
@@ -176,6 +177,8 @@ pub(crate) struct App {
     pub(crate) social: Option<Social>,
     /// Credentials for the chat connection are being prepared.
     pub(crate) social_busy: bool,
+    /// Counts up when a connection is dropped: what it still sends is not about the next one.
+    social_run: u32,
     pub(crate) chat_filter: String,
     pub(crate) pop_filter: String,
     /// Games waiting for the chat connection to make their login token: name, the game's program code, since when, why.
@@ -207,7 +210,7 @@ pub(crate) struct App {
     web_has_ticket: bool,
     /// What the web view shows now.
     web_ctx: Option<WebCtx>,
-    shop_url: Option<String>,
+    pub(crate) shop_url: Option<String>,
     news_url: Option<String>,
     /// The news page of the selected game: its name on the site, the articles found, and when they were asked for.
     pub(crate) news_slug: Option<String>,
@@ -378,10 +381,10 @@ fn account_game(region: String) -> Game {
 }
 
 /// Finishes a login with the token: the game's login when there is a game, else the account's alone.
-fn finish_login(game: Option<&Game>, name: &str, region: &str, token: &str) -> Result<(), String> {
+fn finish_login(game: Option<&Game>, name: &str, token: &str) -> Result<(), String> {
     match game {
-        Some(g) => login::finish_login(g, name, region, token).map(|_| ()),
-        None => login::finish_app_login(region, token),
+        Some(g) => login::finish_login(g, name, token).map(|_| ()),
+        None => login::finish_app_login(token),
     }
     .map_err(|e| format!("{e:#}"))
 }
@@ -468,6 +471,7 @@ impl App {
             chat: Chats::default(),
             social: None,
             social_busy: false,
+            social_run: 0,
             chat_filter: String::new(),
             pop_filter: String::new(),
             token_wait: Vec::new(),
@@ -605,7 +609,7 @@ impl App {
         self.pump();
         // The service wants a fresh login token for each start. The chat connection can make it, which avoids a
         // second sign-in (that is what the service asks security checks of).
-        let online = game.uses_launcher_login() && matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some();
+        let online = game.uses_launcher_login() && self.chat_makes_login(&game);
         if let (true, Ok(key)) = (online, login::launch_key(&game)) {
             let title = bnet_core::bgs::program_code(&key);
             self.token_wait.push((name.to_string(), title, Instant::now(), Wanted::Play));
@@ -1270,7 +1274,7 @@ impl App {
         st.lookup_busy = true;
         st.lookup_tried = true;
         // A second app sign-in would push the chat connection off; ask it for the game login instead.
-        let online = matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some();
+        let online = self.chat_makes_login(&game);
         if let (true, Ok(key)) = (online, login::launch_key(&game)) {
             let title = bnet_core::bgs::program_code(&key);
             self.token_wait.push((name.to_string(), title, Instant::now(), Wanted::Lookup));
@@ -1493,8 +1497,7 @@ impl App {
                             self.start_social();
                         } else {
                             // Logged out: one login covers chat too.
-                            self.social = None;
-                            self.chat = Chats::default();
+                            self.drop_social();
                         }
                         self.chat.dirty = true;
                     }
@@ -1677,23 +1680,20 @@ impl App {
                         f.info_busy = false;
                     }
                 }
-                Msg::SocialCreds(r) => {
+                Msg::SocialCreds(run, r) => {
                     self.social_busy = false;
                     match r {
-                        // The region was changed meanwhile, and a renewed login may have been saved for the old one.
-                        Ok(c) if !c.region.eq_ignore_ascii_case(&self.cfg.settings.region) => {
-                            login::use_chat_region(&self.cfg.settings.region);
-                            self.start_social();
-                        }
+                        _ if run != self.social_run => self.start_social(),
                         Ok(c) => {
                             let send = self.sender();
-                            self.social = Some(Social::start(c, move |e| send(Msg::Social(e))));
+                            self.social = Some(Social::start(c, move |e| send(Msg::Social(run, e))));
                         }
                         Err(e) => self.chat.link = crate::chat::Link::Offline { reason: e, retrying: false },
                     }
                     self.chat.dirty = true;
                 }
-                Msg::Social(e) => {
+                Msg::Social(run, _) if run != self.social_run => {}
+                Msg::Social(_, e) => {
                     // A refused login ends the connection for good; drop it so the button can start a new one.
                     if matches!(e, social::Event::Offline { retrying: false, .. }) {
                         self.social = None;
@@ -1770,7 +1770,7 @@ impl App {
     pub(crate) fn open_login(&mut self, name: &str) {
         let game = self.cfg.games.get(name).cloned();
         let name = if game.is_some() { name } else { "" };
-        let region = self.cfg.settings.region.clone();
+        let region = game.as_ref().map_or_else(|| self.cfg.settings.region.clone(), |g| g.region.clone());
         let url = login::app_login_url(&region);
         let helper = login::webview_helper();
         login::note_launcher(&format!("login for {}: {}", if game.is_some() { name } else { "the account" }, helper.as_ref().map_or("window helper not found, using the browser".into(), |h| format!("window helper {}", h.display()))));
@@ -1780,7 +1780,7 @@ impl App {
             let send = self.sender();
             let name = name.to_string();
             std::thread::spawn(move || match login::web_login(&url) {
-                Ok(token) => send(Msg::LoginDone(name.clone(), finish_login(game.as_ref(), &name, &region, &token))),
+                Ok(token) => send(Msg::LoginDone(name.clone(), finish_login(game.as_ref(), &name, &token))),
                 Err(e) => send(Msg::WindowFailed(format!("{e:#}"))),
             });
         } else {
@@ -1792,9 +1792,7 @@ impl App {
         let Some(game) = self.cfg.games.get(name).cloned() else {
             // No game: forget the app login itself.
             login::clear_app_login();
-            self.social = None;
-            self.chat = Chats::default();
-            self.chat.dirty = true;
+            self.drop_social();
             return;
         };
         let send = self.sender();
@@ -1813,8 +1811,8 @@ impl App {
         form.error = None;
         let name = form.name.clone();
         let game = self.cfg.games.get(&name).cloned();
-        let (send, region) = (self.sender(), self.cfg.settings.region.clone());
-        std::thread::spawn(move || send(Msg::LoginDone(name.clone(), finish_login(game.as_ref(), &name, &region, &paste))));
+        let send = self.sender();
+        std::thread::spawn(move || send(Msg::LoginDone(name.clone(), finish_login(game.as_ref(), &name, &paste))));
     }
 
     pub(crate) fn login_use_browser(&mut self) {
@@ -2430,23 +2428,41 @@ impl App {
 
     // ---------- chat ----------
 
-    /// The game whose language chat uses: the selected one, else any, else none in particular.
-    fn chat_game(&self) -> Option<Game> {
-        self.selected.as_ref().and_then(|n| self.cfg.games.get(n)).or_else(|| self.cfg.games.values().next()).cloned().or_else(|| login::saved_chat_region().map(account_game))
+    /// What chat signs in with: the language of the selected game, else of any, and the region of the account.
+    fn chat_game(&self) -> Game {
+        let region = self.cfg.settings.region.clone();
+        match self.selected.as_ref().and_then(|n| self.cfg.games.get(n)).or_else(|| self.cfg.games.values().next()) {
+            Some(g) => Game { region, ..g.clone() },
+            None => account_game(region),
+        }
     }
 
     pub(crate) fn chat_logged_in(&self) -> bool {
-        login::saved_chat_region().is_some()
+        login::chat_login_saved(&self.cfg.settings.region)
     }
 
-    /// The account's region was changed in the settings: the login, chat and the shop move there.
-    pub(crate) fn region_changed(&mut self) {
-        login::use_chat_region(&self.cfg.settings.region);
+    fn drop_social(&mut self) {
         self.social = None;
+        self.social_run += 1;
+        self.ticket_wants.clear();
+        self.gifts_busy = false;
         self.chat = Chats::default();
         self.chat.dirty = true;
+    }
+
+    /// Whether the chat connection can make this game's login. It works in the game's region too, so no second sign-in
+    /// is needed there.
+    fn chat_makes_login(&self, game: &Game) -> bool {
+        matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some() && login::same_accounts(&game.region, &self.cfg.settings.region)
+    }
+
+    /// The account's region was changed in the settings: chat and the shop move there.
+    pub(crate) fn region_changed(&mut self) {
+        self.drop_social();
         self.forget_web();
         self.web_started = false;
+        // The pages, gifts and news remembered so far are the old region's.
+        (self.shop_url, self.news_url, self.gifts, self.news_slug) = (None, None, None, None);
         self.start_social();
     }
 
@@ -2455,7 +2471,7 @@ impl App {
         if self.social.is_some() || self.social_busy {
             return;
         }
-        let Some(game) = self.chat_game() else { return };
+        let game = self.chat_game();
         if !self.chat_logged_in() {
             return;
         }
@@ -2463,7 +2479,8 @@ impl App {
         self.chat.link = crate::chat::Link::Connecting;
         self.chat.dirty = true;
         let send = self.sender();
-        std::thread::spawn(move || send(Msg::SocialCreds(login::chat_credentials(&game).map(|c| social::Credentials { renew: true, ..c }).map_err(|e| format!("{e:#}")))));
+        let run = self.social_run;
+        std::thread::spawn(move || send(Msg::SocialCreds(run, login::chat_credentials(&game).map(|c| social::Credentials { renew: true, ..c }).map_err(|e| format!("{e:#}")))));
     }
 
     /// Every version of a game family the version list shows: its title, the game it is set up as (if it is), its product.

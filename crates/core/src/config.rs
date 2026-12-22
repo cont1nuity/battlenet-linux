@@ -429,12 +429,14 @@ impl Config {
         }
     }
 
-    /// Gives a config without a region the one WoW has, which the login went by before there was a setting, else the
-    /// one of the time zone.
+    /// Gives a config without a region the one WoW has, which the shop went by before there was a setting, else the one
+    /// most of the other games have, else the one of the time zone.
     pub fn fill_region(&mut self) {
         if self.settings.region.is_empty() {
-            self.settings.region = match self.game_settings.get("wow") {
-                Some(s) => s.region.clone(),
+            let all: Vec<&String> = self.game_settings.values().map(|s| &s.region).collect();
+            let most = all.iter().max_by_key(|r| all.iter().filter(|o| o == r).count()).copied();
+            self.settings.region = match self.game_settings.get("wow").map(|s| &s.region).or(most) {
+                Some(r) => r.clone(),
                 None => crate::catalog::region_of_zone(&iana_time_zone::get_timezone().unwrap_or_default()).into(),
             };
         }
@@ -605,6 +607,8 @@ mod tests {
         c.set_settings("wow", s);
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap().settings.region, "kr", "it no longer follows a game");
+        std::fs::write(&p, "[games.d4]\nproduct = \"fenris\"\nroot = \"/g\"\nregion = \"tw\"\n").unwrap();
+        assert_eq!(Config::load(&p).unwrap().settings.region, "tw", "without WoW, the one of the other games");
         assert!(!Config::load(&d.path().join("missing.toml")).unwrap().settings.region.is_empty());
     }
 
