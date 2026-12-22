@@ -23,11 +23,11 @@ pub const CATALOG: &[Entry] = &[
     Entry { product: "d3", name: "Diablo III", program: "D3" },
     Entry { product: "osi", name: "Diablo II: Resurrected", program: "OSI" },
     Entry { product: "anbs", name: "Diablo Immortal", program: "ANBS" },
-    Entry { product: "drtl", name: "Diablo", program: "D1" },
-    Entry { product: "drtl2", name: "Diablo: Hellfire", program: "D1" },
+    Entry { product: "drtl", name: "Diablo", program: "DRTL" },
+    Entry { product: "drtl2", name: "Diablo: Hellfire", program: "DRTL" },
     Entry { product: "w3", name: "Warcraft III: Reforged", program: "W3" },
     Entry { product: "w3-legacy-tft", name: "Warcraft III (Legacy)", program: "W3" },
-    Entry { product: "w1r", name: "Warcraft: Orcs & Humans Remastered", program: "W1" },
+    Entry { product: "w1r", name: "Warcraft: Orcs & Humans Remastered", program: "W1R" },
     Entry { product: "war1", name: "Warcraft: Orcs & Humans", program: "W1" },
     Entry { product: "w2r", name: "Warcraft II Remastered", program: "W2R" },
     Entry { product: "w2bn", name: "Warcraft II: Battle.net Edition", program: "W2" },
@@ -54,12 +54,43 @@ pub const CATALOG: &[Entry] = &[
     Entry { product: "aris", name: "DOOM: The Dark Ages", program: "ARIS" },
     Entry { product: "ark", name: "The Outer Worlds 2", program: "ARK" },
     Entry { product: "scor", name: "Sea of Thieves", program: "SCOR" },
-    Entry { product: "malb", name: "Cyberpunk 2077", program: "MALB" },
-    Entry { product: "lyra", name: "The Witcher 3: Wild Hunt", program: "LYRA" },
+    Entry { product: "malb", name: "Cyberpunk 2077", program: "PERS" },
+    Entry { product: "lyra", name: "The Witcher 3: Wild Hunt", program: "URSA" },
 ];
 
 pub fn find(product: &str) -> Option<&'static Entry> {
     CATALOG.iter().find(|e| e.product == product)
+}
+
+/// The id the official client starts a product with (`-uid`), where its catalog has another one than the product's name.
+pub fn launch_uid(product: &str) -> &str {
+    match product {
+        "wow_anniversary" => "wow_classic_anniversary",
+        "wowt" => "wow_ptr",
+        "wowxptr" => "wow_ptr_x",
+        "d3" => "diablo3",
+        "drtl" => "d1",
+        "drtl2" => "d1h",
+        "w3-legacy-tft" => "w3_legacy",
+        "war1" => "w1",
+        "w2bn" => "w2",
+        "pro" => "prometheus",
+        "hero" => "heroes",
+        "hsb" => "hs_beta",
+        "lazr" => "lazarus",
+        p => p,
+    }
+}
+
+/// The argument that makes a game log in with the saved login. The others look for it on their own, or have it among
+/// the arguments of their product configuration (Diablo IV).
+pub fn login_argument(product: &str) -> Option<&'static str> {
+    match product {
+        "anbs" | "malb" | "lyra" => Some("-launcherlogin"),
+        "s2" | "hero" => Some("-sso=1"),
+        "d3" => Some("OnlineService.SSO=true"),
+        p => p.starts_with("wow").then_some("-launcherlogin"),
+    }
 }
 
 /// A game a friend can be playing that this launcher cannot install. Known by name so the badge reads right.

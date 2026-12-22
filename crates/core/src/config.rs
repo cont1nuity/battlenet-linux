@@ -300,7 +300,7 @@ pub struct Game {
     pub runtime: Option<String>,
     #[serde(default)]
     pub launcher: Launcher,
-    /// Launch with `-launcherlogin -uid <product>` so the game logs in with the token saved by `bnet-client login`.
+    /// WoW only: launch with `-launcherlogin` so the game logs in with the token saved by `bnet-client login`.
     #[serde(default)]
     pub launcher_login: bool,
     /// Registry key under `Launch Options` that holds the login (default derived from the product, e.g. WoW).
@@ -322,9 +322,9 @@ pub struct Game {
 }
 
 impl Game {
-    /// Whether the game starts with the saved Battle.net login: WoW only, and unless turned off.
+    /// Whether the game starts with the saved Battle.net login: always, only WoW can turn it off.
     pub fn uses_launcher_login(&self) -> bool {
-        self.launcher_login && self.product.starts_with("wow")
+        self.launcher_login || !self.product.starts_with("wow")
     }
 }
 

@@ -245,7 +245,6 @@ fn storage_key_path(root: &Path, storage: &str) -> String {
 
 /// The config entry for a game installed by `install`: its executable and arguments come from the product's own configuration.
 pub fn new_game(product: &str, root: &Path, region: &str, prefix: Option<std::path::PathBuf>, info: &ProductInfo, choice: crate::config::InstallChoice) -> Game {
-    let program = crate::catalog::find(product).map(|e| e.program.to_string());
     let wow = product.starts_with("wow");
     Game {
         product: product.to_string(),
@@ -256,7 +255,7 @@ pub fn new_game(product: &str, root: &Path, region: &str, prefix: Option<std::pa
         launcher: crate::config::Launcher::Proton,
         // WoW's flavor folders and arguments are handled by the launcher itself.
         launcher_login: wow,
-        launch_key: if wow { None } else { program },
+        launch_key: None,
         exe: if wow { None } else { info.exe.clone() },
         args: if wow { vec![] } else { info.args.clone() },
         env: Default::default(),

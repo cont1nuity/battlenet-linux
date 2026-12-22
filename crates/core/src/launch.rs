@@ -131,7 +131,18 @@ pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: V
     Ok(cmd)
 }
 
-/// Command line for the game; with `launcher_login` it carries the arguments the official client passes.
+/// The arguments the game starts with, in the order the official client passes them.
+fn start_args(game: &Game) -> Vec<String> {
+    if !game.uses_launcher_login() {
+        return game.args.clone();
+    }
+    let mut args: Vec<String> = crate::catalog::login_argument(&game.product).map(String::from).into_iter().collect();
+    args.extend(game.args.iter().cloned());
+    args.extend(["-uid".to_string(), crate::catalog::launch_uid(&game.product).to_string()]);
+    args
+}
+
+/// Command line for the game.
 pub fn command(game: &Game, extra_args: &[String]) -> Result<std::process::Command> {
     let inst = Install::open(&game.root)?;
     let game_dir = inst.play_dir(&game.product);
@@ -143,11 +154,7 @@ pub fn command(game: &Game, extra_args: &[String]) -> Result<std::process::Comma
         Some(w) => PathBuf::from(w),
         None => exe.clone(),
     };
-    let mut args = Vec::new();
-    if game.uses_launcher_login() {
-        args.extend(["-launcherlogin".to_string(), "-uid".to_string(), game.product.clone()]);
-    }
-    args.extend(game.args.iter().cloned());
+    let mut args = start_args(game);
     args.extend(extra_args.iter().cloned());
     build(game, exe_arg, Some(game_dir), args)
 }
@@ -219,6 +226,30 @@ mod tests {
         assert_eq!(without_dir(&near, dir).unwrap(), near);
         let only = std::env::join_paths(["/tmp/.mount_abc/usr/lib"]).unwrap();
         assert_eq!(without_dir(&only, dir), None);
+    }
+
+    #[test]
+    fn games_start_with_the_arguments_the_official_client_passes() {
+        let game = |product: &str, launcher_login: bool, args: &[&str]| {
+            let args = args.iter().map(|a| a.to_string()).collect();
+            Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login, launch_key: None, exe: None, args, env: Default::default(), install: None, update_mode: None }
+        };
+        let line = |product: &str, launcher_login: bool, args: &[&str]| start_args(&game(product, launcher_login, args)).join(" ");
+        // As logged by the official client or by the games it started.
+        assert_eq!(line("wow", true, &[]), "-launcherlogin -uid wow");
+        assert_eq!(line("wow", false, &["-console"]), "-console");
+        assert_eq!(line("fenris", false, &["-nostreamline", "-sso", "-launch"]), "-nostreamline -sso -launch -uid fenris");
+        assert_eq!(line("s2", false, &["-launch"]), "-sso=1 -launch -uid s2");
+        assert_eq!(line("d3", false, &["-launch"]), "OnlineService.SSO=true -launch -uid diablo3");
+        assert_eq!(line("hsb", false, &["-launch"]), "-launch -uid hs_beta");
+        assert_eq!(line("pro", false, &[]), "-uid prometheus");
+        // From its catalog.
+        assert_eq!(line("wowt", true, &[]), "-launcherlogin -uid wow_ptr");
+        assert_eq!(line("hero", false, &["-launch"]), "-sso=1 -launch -uid heroes");
+        assert_eq!(line("w3", false, &["-launch"]), "-launch -uid w3");
+        // They need a fresh login each time; the setting is WoW's, and off in the config of every other game.
+        assert!(!game("wow", false, &[]).uses_launcher_login() && game("fenris", false, &[]).uses_launcher_login());
+        assert_eq!(crate::login::launch_key(&game("s2", false, &[])).unwrap(), "S2");
     }
 
     #[test]
