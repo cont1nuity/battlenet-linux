@@ -588,15 +588,22 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
     Ok(())
 }
 
+/// An argument that is a path to an `.exe` below a folder called `folder` (lower case).
+fn is_exe_in(arg: &str, folder: &str) -> bool {
+    let arg = arg.trim_start_matches('"').to_lowercase().replace('\\', "/");
+    let is_path = arg.starts_with('/') || arg.as_bytes().get(1) == Some(&b':');
+    is_path && arg.split_once(&format!("/{folder}/")).is_some_and(|(_, rest)| rest.contains(".exe"))
+}
+
 /// A command line that names an `.exe` below a folder called `folder` (lower case). Only an argument that is a path
 /// counts: a script or an editor that merely mentions both is no game.
 fn runs_from(cmdline: &str, folder: &str) -> bool {
-    let below = format!("/{folder}/");
-    cmdline.split('\0').any(|arg| {
-        let arg = arg.trim_start_matches('"').to_lowercase().replace('\\', "/");
-        let is_path = arg.starts_with('/') || arg.as_bytes().get(1) == Some(&b':');
-        is_path && arg.split_once(&below).is_some_and(|(_, rest)| rest.contains(".exe"))
-    })
+    cmdline.split('\0').any(|arg| is_exe_in(arg, folder))
+}
+
+/// The same for a program of the game itself, not Proton starting one.
+fn is_program_of(cmdline: &str, folder: &str) -> bool {
+    cmdline.split('\0').next().is_some_and(|arg| is_exe_in(arg, folder))
 }
 
 /// The name of an install root, as `runs_from` wants it.
@@ -615,14 +622,23 @@ fn processes() -> impl Iterator<Item = (u32, String)> {
 
 /// Pids of Windows processes of this install root (their command line names an .exe under the root's folder name).
 pub fn game_pids(root: &Path) -> Vec<u32> {
-    let Some(name) = folder_name(root) else { return vec![] };
-    processes().filter(|(_, cmd)| runs_from(cmd, &name)).map(|(pid, _)| pid).collect()
+    pids(root, runs_from)
 }
 
 /// Those of `roots` a game runs in, with one look at the processes.
 pub fn running_in<'a>(roots: impl Iterator<Item = &'a Path>) -> Vec<&'a Path> {
     let running: Vec<String> = processes().map(|(_, cmd)| cmd).collect();
     roots.filter(|r| folder_name(r).is_some_and(|name| running.iter().any(|cmd| runs_from(cmd, &name)))).collect()
+}
+
+/// Whether a program of the game itself runs, whatever Proton does.
+pub(crate) fn program_running(root: &Path) -> bool {
+    !pids(root, is_program_of).is_empty()
+}
+
+fn pids(root: &Path, matches: fn(&str, &str) -> bool) -> Vec<u32> {
+    let Some(name) = folder_name(root) else { return vec![] };
+    processes().filter(|(_, cmd)| matches(cmd, &name)).map(|(pid, _)| pid).collect()
 }
 
 pub fn game_running(root: &Path) -> bool {
@@ -701,6 +717,8 @@ mod tests {
         ] {
             assert!(runs_from(game, "overwatch"), "{game}");
         }
+        assert!(is_program_of("W:\\Games\\Overwatch\\_retail_\\Overwatch.exe\0-uid\0pro", "overwatch"));
+        assert!(!is_program_of("c:\\windows\\system32\\steam.exe\0Z:\\mnt\\Games\\Overwatch\\Overwatch.exe", "overwatch"), "Proton");
         for other in [
             "zsh\0-c\0ls /mnt/Games/Overwatch/_retail_/Overwatch.exe",
             "agent\0--prompt\0overwatch is queued\0tool.exe",

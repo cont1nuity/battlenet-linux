@@ -173,6 +173,24 @@ pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<s
     cmd.spawn().context("starting the game")
 }
 
+/// Waits for the end of the game that `child` started. Proton stays until every other program in the Wine prefix has
+/// ended, the Battle.net app included, so it is stopped once the game's own programs are gone for `quiet`: one of them
+/// may only start the next.
+pub fn wait(game: &Game, child: &mut std::process::Child, quiet: std::time::Duration) -> std::io::Result<std::process::ExitStatus> {
+    let mut last_seen = None;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if crate::update::program_running(&game.root) {
+            last_seen = Some(std::time::Instant::now());
+        } else if last_seen.is_some_and(|t| t.elapsed() >= quiet) {
+            let _ = stop_game(game, std::time::Duration::from_secs(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +240,23 @@ mod tests {
         stop_game(&game, std::time::Duration::from_secs(5)).unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "should stop on SIGTERM without waiting for the grace period");
         assert!(child.wait().is_ok());
+        assert!(!crate::update::game_running(&game.root));
+    }
+
+    #[test]
+    fn a_game_has_ended_when_only_proton_is_left() {
+        use crate::config::{Game, Launcher};
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("FakeGameRoot_9c1e");
+        std::fs::create_dir(&root).unwrap();
+        // Proton, which has the game's path as an argument, runs the game for a second and then stays.
+        let script = r"(exec -a 'Z:\FakeGameRoot_9c1e\Fake.exe' sleep 1); sleep 20; true";
+        let mut child = std::process::Command::new("bash").args(["-c", script, "proton", "/games/FakeGameRoot_9c1e/Fake.exe"]).spawn().unwrap();
+        let game = Game { product: "wow".into(), root, region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None };
+        let t = std::time::Instant::now();
+        wait(&game, &mut child, std::time::Duration::from_secs(1)).unwrap();
+        let took = t.elapsed().as_secs_f32();
+        assert!((1.5..10.0).contains(&took), "{took}");
         assert!(!crate::update::game_running(&game.root));
     }
 

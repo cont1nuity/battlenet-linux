@@ -633,7 +633,7 @@ impl App {
             let r = match child {
                 Ok(mut c) => {
                     send(Msg::Started);
-                    c.wait().map(|s| format!("{s}, log: {}", log_path.display())).map_err(|e| e.to_string())
+                    launch::wait(&game, &mut c, Duration::from_secs(10)).map(|s| format!("{s}, log: {}", log_path.display())).map_err(|e| e.to_string())
                 }
                 Err(e) => Err(format!("{e:#}")),
             };
