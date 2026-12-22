@@ -217,6 +217,7 @@ mod tests {
             crate::update::game_running(&game.root)
         });
         assert!(seen, "fake game not detected");
+        assert_eq!(crate::update::running_in([d.path(), &game.root].into_iter()), [&game.root]);
         let t = std::time::Instant::now();
         stop_game(&game, std::time::Duration::from_secs(5)).unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "should stop on SIGTERM without waiting for the grace period");

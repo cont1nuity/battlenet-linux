@@ -146,6 +146,14 @@ pub(crate) fn hold(q: &mut Vec<String>, d: &mut BTreeMap<String, Partial>, name:
     }
 }
 
+/// Queue the downloads again that stopped with an error; those the user paused stay paused.
+pub(crate) fn retry_failed(q: &mut Vec<String>, d: &mut BTreeMap<String, Partial>) {
+    let failed: Vec<(String, DownloadKind)> = d.iter().filter(|(_, p)| p.held && p.error.is_some()).map(|(n, p)| (n.clone(), p.kind)).collect();
+    for (name, kind) in failed {
+        enqueue(q, d, &name, kind, false);
+    }
+}
+
 pub(crate) fn finished(q: &mut Vec<String>, d: &mut BTreeMap<String, Partial>, name: &str) {
     q.retain(|n| n != name);
     d.remove(name);
@@ -459,6 +467,19 @@ mod tests {
         assert_eq!(q, v(&["wow"]));
         hold(&mut q, &mut d, "none", None);
         assert!(!d.contains_key("none"));
+    }
+
+    #[test]
+    fn a_failed_download_is_tried_again_and_a_paused_one_is_not() {
+        let (mut q, mut d) = (v(&[]), BTreeMap::new());
+        for (name, kind, error) in [("wow", DownloadKind::Update, None), ("s2", DownloadKind::Repair, Some("no network".into()))] {
+            enqueue(&mut q, &mut d, name, kind, false);
+            hold(&mut q, &mut d, name, error);
+        }
+        retry_failed(&mut q, &mut d);
+        assert_eq!(q, v(&["s2"]));
+        assert_eq!((d["s2"].kind, d["s2"].held, &d["s2"].error), (DownloadKind::Repair, false, &None));
+        assert!(d["wow"].held);
     }
 
     #[test]

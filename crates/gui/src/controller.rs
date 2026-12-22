@@ -7,7 +7,7 @@ use bnet_core::social::{self, Social};
 use bnet_core::{launch, login};
 use crate::chat::Chats;
 use crate::downloads::{self as dl, World};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -531,6 +531,7 @@ impl App {
         app.queue_saved = app.cfg.queue.clone();
         let games = &app.cfg.games;
         dl::prune(&mut app.cfg.queue, &mut app.cfg.downloads, |n| games.contains_key(n));
+        dl::retry_failed(&mut app.cfg.queue, &mut app.cfg.downloads);
         if version_changed || filled {
             app.save();
         }
@@ -2238,9 +2239,9 @@ impl App {
 
     /// Looks which games run, whoever started them; true if that changed. It reads all of /proc, so not on every pump.
     fn scan_playing(&mut self) -> bool {
-        // Versions sharing a folder are one look.
-        let games: BTreeMap<&PathBuf, &Game> = self.cfg.games.values().map(|g| (&g.root, g)).collect();
-        let found: Vec<PathBuf> = games.into_iter().filter(|(_, g)| launch::game_running_for(g)).map(|(root, _)| dl::folder_key(root)).collect();
+        // Versions sharing a folder count once.
+        let roots: BTreeSet<&Path> = self.cfg.games.values().map(|g| g.root.as_path()).collect();
+        let found: Vec<PathBuf> = bnet_core::update::running_in(roots.into_iter()).into_iter().map(dl::folder_key).collect();
         self.playing_scanned = Some(Instant::now());
         let changed = found != self.playing_found;
         self.playing_found = found;

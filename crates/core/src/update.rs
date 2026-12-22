@@ -599,21 +599,30 @@ fn runs_from(cmdline: &str, folder: &str) -> bool {
     })
 }
 
+/// The name of an install root, as `runs_from` wants it.
+fn folder_name(root: &Path) -> Option<String> {
+    root.file_name().map(|n| n.to_string_lossy().to_lowercase())
+}
+
+/// Every process with its command line.
+fn processes() -> impl Iterator<Item = (u32, String)> {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| {
+        let pid: u32 = e.file_name().to_string_lossy().parse().ok()?;
+        let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
+        Some((pid, String::from_utf8_lossy(&cmd).into_owned()))
+    })
+}
+
 /// Pids of Windows processes of this install root (their command line names an .exe under the root's folder name).
 pub fn game_pids(root: &Path) -> Vec<u32> {
-    let Some(name) = root.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
-        return vec![];
-    };
-    let Ok(rd) = std::fs::read_dir("/proc") else {
-        return vec![];
-    };
-    rd.flatten()
-        .filter_map(|e| {
-            let pid: u32 = e.file_name().to_string_lossy().parse().ok()?;
-            let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
-            runs_from(&String::from_utf8_lossy(&cmd), &name).then_some(pid)
-        })
-        .collect()
+    let Some(name) = folder_name(root) else { return vec![] };
+    processes().filter(|(_, cmd)| runs_from(cmd, &name)).map(|(pid, _)| pid).collect()
+}
+
+/// Those of `roots` a game runs in, with one look at the processes.
+pub fn running_in<'a>(roots: impl Iterator<Item = &'a Path>) -> Vec<&'a Path> {
+    let running: Vec<String> = processes().map(|(_, cmd)| cmd).collect();
+    roots.filter(|r| folder_name(r).is_some_and(|name| running.iter().any(|cmd| runs_from(cmd, &name)))).collect()
 }
 
 pub fn game_running(root: &Path) -> bool {
