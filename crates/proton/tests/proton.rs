@@ -210,7 +210,7 @@ fn defaults_client_path_from_home() {
         tmp.path().join("prefix"),
         exe,
     );
-    assert_eq!(spec.game_id, "0");
+    assert_eq!(spec.game_id, "default");
     assert!(spec.args.is_empty());
     assert!(spec.cwd.is_none());
     assert!(spec.env.is_empty());

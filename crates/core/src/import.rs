@@ -51,7 +51,7 @@ struct Entry {
 }
 
 /// What the other launcher sets itself, or what means nothing to this one.
-const SKIPPED_ENV: &[&str] = &["WINEPREFIX", "PROTONPATH", "GAMEID", "STORE", "STEAM_COMPAT_DATA_PATH"];
+const SKIPPED_ENV: &[&str] = &["WINEPREFIX", "PROTONPATH", "STORE", "STEAM_COMPAT_DATA_PATH"];
 
 fn valid_name(k: &str) -> bool {
     !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -429,8 +429,8 @@ mod tests {
     #[test]
     fn words_and_variables_are_read_like_a_shell_does() {
         assert_eq!(words(r#"-a "b c" 'd e' "" f"#), ["-a", "b c", "d e", "", "f"]);
-        let env = env_of("WINEPREFIX=/x\nPROTON_ENABLE_WAYLAND=1 __GL_SHADER_DISK_CACHE_SIZE=1073741824\nFOO=\"a b\" gamemoderun %command% 9bad=1");
-        assert_eq!(env.keys().map(String::as_str).collect::<Vec<_>>(), ["FOO", "PROTON_ENABLE_WAYLAND", "__GL_SHADER_DISK_CACHE_SIZE"]);
+        let env = env_of("WINEPREFIX=/x\nGAMEID=umu-wow PROTON_ENABLE_WAYLAND=1 __GL_SHADER_DISK_CACHE_SIZE=1073741824\nFOO=\"a b\" gamemoderun %command% 9bad=1");
+        assert_eq!(env.keys().map(String::as_str).collect::<Vec<_>>(), ["FOO", "GAMEID", "PROTON_ENABLE_WAYLAND", "__GL_SHADER_DISK_CACHE_SIZE"]);
         assert_eq!(env["FOO"], "a b");
     }
 

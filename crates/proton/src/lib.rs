@@ -148,7 +148,8 @@ impl LaunchSpec {
             cwd: None,
             env: BTreeMap::new(),
             steam_client_path: None,
-            game_id: "0".to_string(),
+            // Names the window class `steam_app_default`, as umu and Lutris do, so window rules made there still match.
+            game_id: "default".to_string(),
         }
     }
 

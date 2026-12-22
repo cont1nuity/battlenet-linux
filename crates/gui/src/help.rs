@@ -26,6 +26,7 @@ pub(crate) const ENV: &[Entry] = &[
     Entry { text: "PROTON_USE_XALIA=0", desc: "Turn off Xalia, the gamepad interface for menus" },
     Entry { text: "WINE_FULLSCREEN_INTEGER_SCALING=1", desc: "Sharp pixels when a lower resolution is scaled up" },
     Entry { text: "WINE_DISABLE_VULKAN_OPWR=1", desc: "Work around frame lag and flicker on Wayland" },
+    Entry { text: "GAMEID=umu-default", desc: "Window class of the game, for window rules: umu-default gives steam_app_default" },
     Entry { text: "HOST_LC_ALL=en_US.UTF-8", desc: "Force a locale for the game, instead of LC_ALL" },
     // Proton: graphics layers
     Entry { text: "PROTON_USE_WINED3D=1", desc: "Use WineD3D (OpenGL) instead of DXVK" },
