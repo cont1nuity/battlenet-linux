@@ -112,3 +112,16 @@ gh run watch                 # then: gh run download <run id>
 It builds on the same Ubuntu 22.04 as the releases. Do not send an AppImage built on a development machine: it bundles
 that machine's libraries, and distributions such as CachyOS compile theirs for newer processors (AVX-512), which crash with
 "illegal hardware instruction" on others. The download from a workflow run is a zip; unpack it and `chmod +x` the file.
+
+## Looking like the official app
+
+The launcher's sign-in and gift requests copy the official Battle.net app's user agent and login headers
+(`crates/webproto/src/lib.rs`). The `Official client` workflow runs every day, compares the app version in it with the
+one Blizzard's version service reports, and opens an issue when they differ. To also compare the browser (Chrome)
+version, point the script at the logs of an official install:
+
+```sh
+OFFICIAL_LOGS=~/Faugus/battlenet/drive_c/users/steamuser/AppData/Local/Battle.net/Logs packaging/check-official-client.sh
+```
+
+Other headers can only be seen by capturing the app's traffic; they are not checked.

@@ -7,6 +7,20 @@ use rustix::net::{AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, Recv
 use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
+/// The version of the official Battle.net app whose requests the launcher's pages and sign-ins copy.
+/// `packaging/check-official-client.sh` (run daily by the `Official client` workflow) compares it with the app's current version.
+pub const OFFICIAL_CLIENT_VERSION: &str = "2.54.2.18141";
+
+/// The Chrome the official app's browser is built on, as its own pages report it.
+pub const OFFICIAL_CHROME_VERSION: &str = "108.0.5359.125";
+
+/// What the official app's browser calls itself. Spelled out in full so that it is easy to find and compare; a test keeps
+/// it in step with the two versions above.
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Battle.net/2.54.2.18141 (retail) Chrome/108.0.5359.125 Safari/537.36";
+
+/// The headers with which the official app asks the login service to sign a page in with the session ticket.
+pub const SSO_HEADERS: [(&str, &str); 2] = [("x-bnet-sso", "true"), ("x-bnet-sso-redirect", "true")];
+
 /// Where a buffer's `modifier` says it is not a dmabuf but plain memory: one plane, 32 bits per pixel (`AR24`/`XR24`
 /// blue first, `AB24`/`XB24` red first), in a memory file the launcher maps. Used where the launcher cannot show dmabufs (an X11 session).
 pub const SHM_MODIFIER: u64 = u64::MAX;
@@ -257,6 +271,11 @@ pub fn recv(sock: impl AsFd) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_user_agent_carries_the_official_versions() {
+        assert_eq!(super::USER_AGENT, format!("Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Battle.net/{} (retail) Chrome/{} Safari/537.36", super::OFFICIAL_CLIENT_VERSION, super::OFFICIAL_CHROME_VERSION));
+    }
+
     use super::*;
     use std::io::{Read, Seek, Write};
 

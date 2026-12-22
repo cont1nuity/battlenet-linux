@@ -1,0 +1,39 @@
+name: Official client
+
+# Every day: does the launcher still look like the official Battle.net app? When Blizzard ships a new app version, the
+# user agent the launcher copies is out of date; this opens an issue (once per version) so it gets updated.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare with the current app version
+        id: check
+        run: |
+          set +e
+          packaging/check-official-client.sh | tee check.txt
+          code=${PIPESTATUS[0]}
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          # 1 is a change (reported below); 2 is a failed lookup, which fails the run without an issue
+          [ "$code" -ne 2 ] || exit 1
+
+      - name: Open an issue for the change
+        if: steps.check.outputs.code == '1'
+        run: |
+          title="Official Battle.net app is now ${{ steps.check.outputs.current }}"
+          if [ -n "$(gh issue list --state all --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
+            echo "already reported"; exit 0
+          fi
+          gh issue create --title "$title" --body-file check.txt

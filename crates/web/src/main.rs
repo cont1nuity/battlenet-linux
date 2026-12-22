@@ -26,8 +26,8 @@ use wpe_webkit::{
     CookiePersistentStorage, LoadEvent, NavigationPolicyDecision, NetworkSession, PolicyDecisionExt, PolicyDecisionType, Settings, URIRequest, UserContentInjectedFrames, UserContentManager, UserStyleLevel, UserStyleSheet, WebView, WebViewExt,
 };
 
-/// What the official launcher's browser calls itself; with it the shop starts the sign-in the launcher answers.
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Battle.net/2.54.2.18141 (retail) Chrome/108.0.5359.125 Safari/537.36";
+// With the official launcher's user agent the shop starts the sign-in the launcher answers.
+use bnet_client_webproto::{SSO_HEADERS, USER_AGENT};
 
 /// A page of Blizzard's login service, the only place the launcher's ticket is shown.
 fn login_page(uri: &str) -> bool {
@@ -44,9 +44,6 @@ fn sign_in_url(uri: &str) -> bool {
     let on = |d: &str| host == d || host.ends_with(&format!(".{d}"));
     on("account.battle.net") || on("oauth.battle.net") || u.path().starts_with("/api/auth/")
 }
-
-/// The headers with which the launcher asks the login service to sign its pages in with the session ticket.
-const SSO_HEADERS: [(&str, &str); 2] = [("x-bnet-sso", "true"), ("x-bnet-sso-redirect", "true")];
 
 /// WebKit drops session cookies on exit, and the sign-in lives in them: give them an expiry so the next start is still signed in.
 /// Done whenever the cookies change, for all of them: the ones that matter are on paths a page's own address does not reach.

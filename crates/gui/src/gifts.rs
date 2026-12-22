@@ -3,8 +3,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::redirect::Policy;
 use reqwest::{StatusCode, Url};
 
-/// What the official launcher's browser calls itself.
-pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Battle.net/2.54.2.18141 (retail) Chrome/108.0.5359.125 Safari/537.36";
+use bnet_client_webproto::{SSO_HEADERS, USER_AGENT};
 
 /// The gift site of a region, or none where it does not exist.
 pub(crate) fn host(region: &str) -> Option<String> {
@@ -26,8 +25,8 @@ pub(crate) async fn count(region: &str, ticket: &str) -> Result<usize> {
     for _ in 0..20 {
         let resp = if login_page(&url) {
             // The page is asked for twice, as the official launcher does: once to say it signs in this way, then with the ticket.
-            client.get(url.clone()).header("x-bnet-sso", "true").send().await?;
-            client.get(url.clone()).header("x-bnet-sso", "true").header("x-bnet-sso-redirect", "true").header("x-token", ticket).send().await?
+            client.get(url.clone()).header(SSO_HEADERS[0].0, SSO_HEADERS[0].1).send().await?;
+            client.get(url.clone()).header(SSO_HEADERS[0].0, SSO_HEADERS[0].1).header(SSO_HEADERS[1].0, SSO_HEADERS[1].1).header("x-token", ticket).send().await?
         } else {
             client.get(url.clone()).send().await?
         };
