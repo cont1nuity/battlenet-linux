@@ -22,30 +22,9 @@ pub(crate) fn read_build_info(root: &Path) -> Result<BuildInfo> {
     Ok(info)
 }
 
-/// The folder of the game's storage and what belongs to it (`data`, `indices`, `config`), found by its `shmem`: `Data`
-/// for most games, `SC2Data` for StarCraft II, `data/casc` for Overwatch. A game with a folder of its own naming can
-/// also have a `Data` this launcher once made by mistake, so that one comes last. `Data` when there is no storage yet.
-pub(crate) fn storage_root(root: &Path) -> PathBuf {
-    let below = |p: &Path| -> Vec<PathBuf> {
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        // `.battle.net` has a storage of the client's own; `_retail_` and the like hold a version's files.
-        dirs.retain(|d| d.file_name().is_some_and(|n| !n.to_string_lossy().starts_with(['.', '_'])));
-        dirs.sort();
-        dirs
-    };
-    let usual = root.join("Data");
-    let holds = |d: &PathBuf| *d != usual && d.join("data/shmem").is_file();
-    let top = below(root);
-    top.iter().find(|d| holds(d)).cloned().or_else(|| top.iter().flat_map(|d| below(d)).find(holds)).unwrap_or(usual)
-}
-
 impl Install {
     pub fn open(root: &Path) -> Result<Self> {
         Ok(Self { root: root.to_path_buf(), info: read_build_info(root)? })
-    }
-
-    pub fn data_dir(&self) -> PathBuf {
-        storage_root(&self.root).join("data")
     }
 
     pub fn row(&self, product: &str) -> Result<&BuildInfoRow> {
@@ -319,26 +298,6 @@ mod tests {
         std::fs::write(root.join(".product.db"), &db.0).unwrap();
         assert_eq!(products_of(root), ["fenris"]);
         assert!(Install::open(root).unwrap().row("fenris").is_ok());
-    }
-
-    #[test]
-    fn the_storage_is_found_where_the_game_keeps_it() {
-        let d = tempfile::tempdir().unwrap();
-        let inst = Install { root: d.path().to_path_buf(), info: BuildInfo { rows: vec![] } };
-        assert_eq!(inst.data_dir(), d.path().join("Data/data"), "none yet");
-        let make = |dir: &str| {
-            std::fs::create_dir_all(d.path().join(dir)).unwrap();
-            std::fs::write(d.path().join(dir).join("shmem"), "").unwrap();
-        };
-        for other in [".battle.net/data", "_retail_/data", "Data/data", "Data/ecache", "Data/wow"] {
-            make(other);
-        }
-        assert_eq!(inst.data_dir(), d.path().join("Data/data"));
-        for own in ["SC2Data/data", "data/casc/data"] {
-            make(own);
-            assert_eq!(inst.data_dir(), d.path().join(own));
-            std::fs::remove_file(d.path().join(own).join("shmem")).unwrap();
-        }
     }
 
     #[test]

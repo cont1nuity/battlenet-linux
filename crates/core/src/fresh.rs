@@ -116,8 +116,12 @@ pub async fn check_installable(r: &Remote) -> Result<()> {
 }
 
 pub async fn product_info(r: &Remote) -> Result<ProductInfo> {
-    let hash = r.version.product_config.as_deref().context("the patch server lists no product configuration")?;
-    ProductInfo::parse(&r.cdn.fetch_product_config(&r.cdn_entry.config_path, hash).await?)
+    fetch_info(&r.cdn, &r.cdn_entry, &r.version).await
+}
+
+pub(crate) async fn fetch_info(cdn: &CdnClient, entry: &CdnEntry, version: &VersionEntry) -> Result<ProductInfo> {
+    let hash = version.product_config.as_deref().context("the patch server lists no product configuration")?;
+    ProductInfo::parse(&cdn.fetch_product_config(&entry.config_path, hash).await?)
 }
 
 /// One plain folder name: it is joined to the install folder and must not lead out of it.
@@ -263,14 +267,14 @@ pub fn new_game(product: &str, root: &Path, region: &str, prefix: Option<std::pa
 
 /// Puts `row` into the `.build.info` of `root`. The other versions installed there keep theirs, and a file that cannot
 /// be read is an error, not something to replace.
-fn put_row(root: &Path, row: BuildInfoRow) -> Result<()> {
+fn put_row(root: &Path, storage: &str, row: BuildInfoRow) -> Result<()> {
     let path = root.join(".build.info");
     let mut info = if path.try_exists()? { crate::install::read_build_info(root)? } else { BuildInfo::default() };
     match info.rows.iter_mut().find(|r| r.product == row.product) {
         Some(r) => *r = row,
         None => info.rows.push(row),
     }
-    let _ = std::fs::copy(&path, crate::install::storage_root(root).join(".build.info.bnr-bak"));
+    let _ = std::fs::copy(&path, root.join(storage).join(".build.info.bnr-bak"));
     update::write_replace(&path, info.render().as_bytes())?;
     Ok(())
 }
@@ -309,7 +313,7 @@ pub async fn install(game: &Game, locale: &str, skip_packages: &[String], opts: 
         return Ok(());
     }
     std::fs::create_dir_all(&game.root)?;
-    put_row(&game.root, render_row(game, &remote, &offer.tags, false))?;
+    put_row(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, false))?;
 
     if offer.info.containerless {
         update::install_files(&game.root, &remote, &offer.tags, opts, rep).await?;
@@ -327,7 +331,7 @@ pub async fn install(game: &Game, locale: &str, skip_packages: &[String], opts: 
         return Ok(());
     }
     // Containerless: no storage to commit; record the finished build.
-    put_row(&game.root, render_row(game, &remote, &offer.tags, true))?;
+    put_row(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, true))?;
     rep(Event::Log(format!("installed {}", offer.version)));
     Ok(())
 }
@@ -373,18 +377,25 @@ mod tests {
     #[test]
     fn installing_a_version_keeps_the_others_in_the_folder() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("Data")).unwrap();
+        // A copy of the storage beside the real one stays as it is.
+        for folder in ["Data", "Data_old/data", "Backup/Data/data"] {
+            std::fs::create_dir_all(d.path().join(folder)).unwrap();
+        }
+        std::fs::write(d.path().join("Data_old/data/shmem"), "").unwrap();
+        std::fs::write(d.path().join("Backup/Data/data/shmem"), "").unwrap();
         let builds = || Install::open(d.path()).unwrap().info.rows.into_iter().map(|r| (r.product, r.build_key)).collect::<Vec<_>>();
         let pair = |p: &str, b: &str| (p.to_string(), b.to_string());
         for r in [row("wow", "aa"), row("wowt", "bb")] {
-            put_row(d.path(), r).unwrap();
+            put_row(d.path(), "Data", r).unwrap();
         }
         // Started, interrupted and started again: still one row of its own.
-        put_row(d.path(), row("wowf", "")).unwrap();
-        put_row(d.path(), row("wowf", "")).unwrap();
+        put_row(d.path(), "Data", row("wowf", "")).unwrap();
+        put_row(d.path(), "Data", row("wowf", "")).unwrap();
         assert_eq!(builds(), [pair("wow", "aa"), pair("wowt", "bb"), pair("wowf", "")]);
-        put_row(d.path(), row("wowf", "cc")).unwrap();
+        put_row(d.path(), "Data", row("wowf", "cc")).unwrap();
         assert_eq!(builds(), [pair("wow", "aa"), pair("wowt", "bb"), pair("wowf", "cc")]);
+        let backup = |folder: &str| d.path().join(folder).join(".build.info.bnr-bak").exists();
+        assert_eq!([backup("Data"), backup("Data_old"), backup("Backup/Data")], [true, false, false]);
     }
 
     #[test]
@@ -392,7 +403,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join(".build.info");
         std::fs::write(&path, "damaged").unwrap();
-        assert!(put_row(d.path(), row("wow", "aa")).is_err());
+        assert!(put_row(d.path(), "Data", row("wow", "aa")).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "damaged");
     }
 
@@ -489,7 +500,7 @@ mod tests {
         std::fs::write(&exe, "old").unwrap();
         let mut old = crate::install::read_build_info(d.path()).unwrap().rows[0].clone();
         old.build_key = "0".repeat(32);
-        put_row(d.path(), old).unwrap();
+        put_row(d.path(), "Data", old).unwrap();
         update::update(&Install::open(d.path()).unwrap(), &game, &opts, &rep).await.unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), good);
         assert_eq!(total.into_inner(), 1, "files fetched by the update");

@@ -191,7 +191,8 @@ fn decode_chunk(chunk: &[u8], index: usize, keys: &KeyRing, out: &mut Vec<u8>) -
 fn decrypt(payload: &[u8], index: usize, keys: &KeyRing) -> Result<Vec<u8>, Error> {
     let (&name_len, rest) = payload.split_first().ok_or(Error::Truncated)?;
     let (name, rest) = rest.split_at_checked(name_len as usize).ok_or(Error::Truncated)?;
-    let name = u64::from_le_bytes(name.try_into().map_err(|_| Error::Unsupported { mode: b'E' })?);
+    // The ring spells the name in the order of these bytes.
+    let name = u64::from_be_bytes(name.try_into().map_err(|_| Error::Unsupported { mode: b'E' })?);
     let (&iv_len, rest) = rest.split_first().ok_or(Error::Truncated)?;
     let (iv, rest) = rest.split_at_checked(iv_len as usize).ok_or(Error::Truncated)?;
     let (&cipher, data) = rest.split_first().ok_or(Error::Truncated)?;
@@ -256,15 +257,15 @@ mod tests {
 
     #[test]
     fn encrypted_chunks_open_with_the_key_of_the_ring() {
-        let keys = parse_key_ring("# a comment\nkey-0123456789ABCDEF = 000102030405060708090a0b0c0d0e0f\nkey-bad = 1\n");
+        let keys = parse_key_ring("# a comment\nkey-671AC7881E084970 = 000102030405060708090a0b0c0d0e0f\nkey-bad = 1\n");
         assert_eq!(keys.len(), 1);
-        let key = keys[&0x0123456789ABCDEF];
+        let key = keys[&0x671AC7881E084970];
         let mut table = vec![];
         let mut body = vec![];
         for (i, text) in ["first ", "second"].iter().enumerate() {
             let mut inner = format!("N{text}").into_bytes();
             salsa20(&key, &[1 ^ i as u8, 2, 3, 4, 0, 0, 0, 0], &mut inner);
-            let mut chunk = b"E\x08\xEF\xCD\xAB\x89\x67\x45\x23\x01\x04\x01\x02\x03\x04S".to_vec();
+            let mut chunk = b"E\x08\x67\x1A\xC7\x88\x1E\x08\x49\x70\x04\x01\x02\x03\x04S".to_vec();
             chunk.extend(inner);
             table.extend((chunk.len() as u32).to_be_bytes());
             table.extend((text.len() as u32).to_be_bytes());
@@ -275,7 +276,7 @@ mod tests {
         blob.extend(table);
         blob.extend(body);
         assert_eq!(decode_with(&blob, &keys).unwrap(), b"first second");
-        assert!(matches!(decode(&blob), Err(Error::Encrypted(0x0123456789ABCDEF))));
+        assert!(matches!(decode(&blob), Err(Error::Encrypted(0x671AC7881E084970))));
         for len in 0..blob.len() {
             assert!(decode_with(&blob[..len], &keys).is_err());
         }
