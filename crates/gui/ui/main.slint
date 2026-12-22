@@ -397,7 +397,7 @@ component Dialog inherits Rectangle {
     leave := Timer { interval: Motion.on ? 230ms : 1ms; running: false; triggered => { self.running = false; root.faded-out(); } }
     opacity: !Motion.on || root.shown ? 1 : 0;
     animate opacity { duration: Motion.medium; easing: ease-out; }
-    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { if root.close-outside { root.closed(); } } }
+    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { if root.close-outside { root.closed(); } } scroll-event(e) => { return accept; } }
     Rectangle {
         width: root.dialog-width; height: root.dialog-height;
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2 + (!Motion.on || root.shown ? 0px : 14px);
@@ -1248,6 +1248,9 @@ export component MainWindow inherits Window {
                     Text { text: "Settings apply to every version of a game."; color: P.weak; font-size: 12px * Fonts.scale; }
                     ScrollView {
                         height: 460px;
+                        // Opens at the open game: the rows above it are closed, 38px and 4px of spacing each.
+                        // Not in `init`: the height of the rows is not known yet there.
+                        scroll := Timer { interval: 1ms; running: true; triggered => { scroll.running = false; parent.content-y = -clamp(root.gs-open * 42px, 0px, max(0px, parent.content-height - parent.visible-height)); } }
                         VerticalLayout {
                             spacing: 4px; alignment: start;
                             for f[i] in root.gs-families: VerticalLayout {

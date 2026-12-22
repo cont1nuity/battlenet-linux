@@ -122,6 +122,7 @@ export component MenuLayer inherits Rectangle {
         if root.want {
             root.live = true;
             root.shown = false;
+            scroll.content-y = 0px;
             leave.running = false;
             appear.running = true;
         } else {
@@ -133,9 +134,12 @@ export component MenuLayer inherits Rectangle {
     appear := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.shown = true; } }
     leave := Timer { interval: Motion.on ? 140ms : 1ms; running: false; triggered => { self.running = false; root.live = false; } }
     visible: root.live;
-    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down && Menu.open { Menu.open = false; } } }
+    // The wheel stays with the menu: the page behind it does not scroll.
+    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down && Menu.open { Menu.open = false; } } scroll-event(e) => { return accept; } }
     panel := Rectangle {
-        width: Menu.width; height: col.preferred-height;
+        // A long menu scrolls, with room for the scroll bar beside it.
+        property <bool> long: col.preferred-height > root.height * 0.8;
+        width: Menu.width + (self.long ? 10px : 0px); height: min(col.preferred-height, root.height * 0.8);
         x: min(max(Menu.x, 4px), root.width - self.width - 4px);
         y: max(4px, min(Menu.y, root.height - self.height - 4px));
         body := Rectangle {
@@ -144,66 +148,71 @@ export component MenuLayer inherits Rectangle {
             y: !Motion.on || (root.shown && Menu.open) ? 0px : -6px;
             animate opacity, y { duration: Motion.quick; easing: ease-out; }
             TouchArea { }
-            col := VerticalLayout {
-                padding: 6px; spacing: 2px;
-                // the options of a friend
-                if Menu.kind == "friend": MenuItem { text: Menu.flag-a ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.pick(Menu.flag-a ? "unfavorite" : "favorite"); } }
-                if Menu.kind == "friend": MenuItem { text: Menu.note == "" ? "Add a Note" : "Edit Note"; clicked => { Menu.show(Menu.x, Menu.y, 300px, "note", Menu.arg, Menu.label, Menu.flag-a, Menu.flag-b, -1); } }
-                if Menu.kind == "friend" && !Menu.flag-b: MenuItem { text: "Convert to Real ID"; clicked => { Menu.pick("realid"); } }
-                if Menu.kind == "friend": MenuItem { text: "Remove Friend"; text-color: P.bad; clicked => { Menu.show(Menu.x, Menu.y, 290px, "confirm", Menu.arg, Menu.label, Menu.flag-a, Menu.flag-b, -1); } }
-                if Menu.kind == "note": VerticalLayout {
-                    padding: 6px; spacing: 10px;
-                    Text { text: "Note for " + Menu.label + " (only you see it)"; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
-                    note-edit := Input {
-                        text <=> Menu.note; placeholder-text: "Write a note"; height: 34px;
-                        accepted(t) => { Menu.pick("note:" + t); }
-                        init => { self.focus(); }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px; alignment: end;
-                        Btn { text: "Cancel"; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.open = false; } }
-                        Btn { text: "Save"; primary: true; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.pick("note:" + note-edit.text); } }
-                    }
-                }
-                if Menu.kind == "confirm": VerticalLayout {
-                    padding: 6px; spacing: 10px;
-                    Text { text: "Remove " + Menu.label + " from your friends?"; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
-                    HorizontalLayout {
-                        spacing: 8px; alignment: end;
-                        Btn { text: "Cancel"; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.open = false; } }
-                        Btn { text: "Remove"; primary: true; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.pick("remove"); } }
-                    }
-                }
-                // a message in a chat
-                if Menu.kind == "message": MenuItem { text: "Copy"; enabled: Menu.flag-a; clicked => { Menu.pick("copy"); } }
-                if Menu.kind == "message": MenuItem { text: "Copy message"; clicked => { Menu.pick("message"); } }
-                if Menu.kind == "message": MenuItem { text: "Copy the whole chat"; clicked => { Menu.pick("chat"); } }
-                // the account
-                if Menu.kind == "user": Rectangle {
-                    height: 52px;
-                    VerticalLayout {
-                        padding-left: 10px; alignment: center; spacing: 2px;
-                        HorizontalLayout {
-                            spacing: 6px; alignment: start;
-                            Text { text: Social.own-name; color: #86bdf5; font-size: 15px * Fonts.scale; font-weight: 700; overflow: elide; }
-                            Text { text: Social.own-tag; color: P.weak; font-size: 15px * Fonts.scale; }
+            scroll := ScrollView {
+                width: panel.width; height: panel.height;
+                content-width: Menu.width; content-height: col.preferred-height;
+                col := VerticalLayout {
+                    width: Menu.width;
+                    padding: 6px; spacing: 2px;
+                    // the options of a friend
+                    if Menu.kind == "friend": MenuItem { text: Menu.flag-a ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.pick(Menu.flag-a ? "unfavorite" : "favorite"); } }
+                    if Menu.kind == "friend": MenuItem { text: Menu.note == "" ? "Add a Note" : "Edit Note"; clicked => { Menu.show(Menu.x, Menu.y, 300px, "note", Menu.arg, Menu.label, Menu.flag-a, Menu.flag-b, -1); } }
+                    if Menu.kind == "friend" && !Menu.flag-b: MenuItem { text: "Convert to Real ID"; clicked => { Menu.pick("realid"); } }
+                    if Menu.kind == "friend": MenuItem { text: "Remove Friend"; text-color: P.bad; clicked => { Menu.show(Menu.x, Menu.y, 290px, "confirm", Menu.arg, Menu.label, Menu.flag-a, Menu.flag-b, -1); } }
+                    if Menu.kind == "note": VerticalLayout {
+                        padding: 6px; spacing: 10px;
+                        Text { text: "Note for " + Menu.label + " (only you see it)"; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+                        note-edit := Input {
+                            text <=> Menu.note; placeholder-text: "Write a note"; height: 34px;
+                            accepted(t) => { Menu.pick("note:" + t); }
+                            init => { self.focus(); }
                         }
-                        Text { text: "Connected to: " + Social.own-region; color: P.weak; font-size: 12px * Fonts.scale; }
+                        HorizontalLayout {
+                            spacing: 8px; alignment: end;
+                            Btn { text: "Cancel"; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.open = false; } }
+                            Btn { text: "Save"; primary: true; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.pick("note:" + note-edit.text); } }
+                        }
                     }
-                    Btn { x: parent.width - 46px; y: 6px; width: 38px * Fonts.scale; height: 38px; text: "⧉"; flat: true; font-size: 22px * Fonts.scale; clicked => { Menu.open = false; Social.copy-tag(); } }
+                    if Menu.kind == "confirm": VerticalLayout {
+                        padding: 6px; spacing: 10px;
+                        Text { text: "Remove " + Menu.label + " from your friends?"; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px; alignment: end;
+                            Btn { text: "Cancel"; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.open = false; } }
+                            Btn { text: "Remove"; primary: true; font-size: 12px * Fonts.scale; width: 80px * Fonts.scale; height: 28px; clicked => { Menu.pick("remove"); } }
+                        }
+                    }
+                    // a message in a chat
+                    if Menu.kind == "message": MenuItem { text: "Copy"; enabled: Menu.flag-a; clicked => { Menu.pick("copy"); } }
+                    if Menu.kind == "message": MenuItem { text: "Copy message"; clicked => { Menu.pick("message"); } }
+                    if Menu.kind == "message": MenuItem { text: "Copy the whole chat"; clicked => { Menu.pick("chat"); } }
+                    // the account
+                    if Menu.kind == "user": Rectangle {
+                        height: 52px;
+                        VerticalLayout {
+                            padding-left: 10px; alignment: center; spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 6px; alignment: start;
+                                Text { text: Social.own-name; color: #86bdf5; font-size: 15px * Fonts.scale; font-weight: 700; overflow: elide; }
+                                Text { text: Social.own-tag; color: P.weak; font-size: 15px * Fonts.scale; }
+                            }
+                            Text { text: "Connected to: " + Social.own-region; color: P.weak; font-size: 12px * Fonts.scale; }
+                        }
+                        Btn { x: parent.width - 46px; y: 6px; width: 38px * Fonts.scale; height: 38px; text: "⧉"; flat: true; font-size: 22px * Fonts.scale; clicked => { Menu.open = false; Social.copy-tag(); } }
+                    }
+                    if Menu.kind == "user": Rectangle { height: 1px; background: P.line; }
+                    if Menu.kind == "user": StatusItem { label: "Online"; status: 1; clicked => { Menu.open = false; Social.own-status = 1; Social.set-status(1); } }
+                    if Menu.kind == "user": StatusItem { label: "Away"; status: 2; clicked => { Menu.open = false; Social.own-status = 2; Social.set-status(2); } }
+                    if Menu.kind == "user": StatusItem { label: "Busy"; status: 3; clicked => { Menu.open = false; Social.own-status = 3; Social.set-status(3); } }
+                    if Menu.kind == "user": StatusItem { label: "Appear Offline"; status: 0; clicked => { Menu.open = false; Social.own-status = 0; Social.set-status(0); } }
+                    if Menu.kind == "user": Rectangle { height: 1px; background: P.line; }
+                    if Menu.kind == "user": MenuItem { text: "Account Settings  ↗"; clicked => { Menu.open = false; Social.account-action("settings"); } }
+                    if Menu.kind == "user": MenuItem { text: "Wish List"; clicked => { Menu.open = false; Social.account-action("wishlist"); } }
+                    if Menu.kind == "user": MenuItem { text: "Redeem Code"; clicked => { Menu.open = false; Social.account-action("redeem"); } }
+                    if Menu.kind == "user": Rectangle { height: 1px; background: P.line; }
+                    if Menu.kind == "user": MenuItem { text: "Log Out"; clicked => { Menu.open = false; Social.account-action("logout"); } }
+                    @children
                 }
-                if Menu.kind == "user": Rectangle { height: 1px; background: P.line; }
-                if Menu.kind == "user": StatusItem { label: "Online"; status: 1; clicked => { Menu.open = false; Social.own-status = 1; Social.set-status(1); } }
-                if Menu.kind == "user": StatusItem { label: "Away"; status: 2; clicked => { Menu.open = false; Social.own-status = 2; Social.set-status(2); } }
-                if Menu.kind == "user": StatusItem { label: "Busy"; status: 3; clicked => { Menu.open = false; Social.own-status = 3; Social.set-status(3); } }
-                if Menu.kind == "user": StatusItem { label: "Appear Offline"; status: 0; clicked => { Menu.open = false; Social.own-status = 0; Social.set-status(0); } }
-                if Menu.kind == "user": Rectangle { height: 1px; background: P.line; }
-                if Menu.kind == "user": MenuItem { text: "Account Settings  ↗"; clicked => { Menu.open = false; Social.account-action("settings"); } }
-                if Menu.kind == "user": MenuItem { text: "Wish List"; clicked => { Menu.open = false; Social.account-action("wishlist"); } }
-                if Menu.kind == "user": MenuItem { text: "Redeem Code"; clicked => { Menu.open = false; Social.account-action("redeem"); } }
-                if Menu.kind == "user": Rectangle { height: 1px; background: P.line; }
-                if Menu.kind == "user": MenuItem { text: "Log Out"; clicked => { Menu.open = false; Social.account-action("logout"); } }
-                @children
             }
         }
     }
