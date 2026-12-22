@@ -387,11 +387,6 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         let product = virt.clone().unwrap_or_else(|| game.product.clone());
         w.set_page_virtual(virt.is_some());
         w.set_page_title(ss(if virt.is_some() { bnet_core::catalog::game_title(&product, None) } else { game_title(app, name, &game.product) }));
-        let panel = app.icons.get(&format!("panel:{product}"));
-        w.set_has_page_panel(panel.is_some());
-        w.set_page_panel(panel.cloned().unwrap_or_default());
-        let logo = app.icons.get(&format!("logo:{product}"));
-        w.set_page_logo(logo.cloned().unwrap_or_default());
         w.set_page_name(ss(name));
         {
             let rows: Vec<NewsRow> = app
@@ -444,13 +439,12 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             let built: Vec<(PanelRow, Vec<PanelLicense>)> = shown
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| app.cfg.settings.page_grid || **p != product)
                 .filter_map(|(slot, p)| entries.iter().find(|(_, _, q)| q == p).map(|(t, g, p)| (slot, t, g, p)))
                 .map(|(slot, t, g, p)| {
                     let (mut row, lic) = panel_row(app, name, t, g.as_deref(), p);
                     row.slot = slot as i32;
                     row.selected = *p == product;
-                                    (row, lic)
+                    (row, lic)
                 })
                 .collect();
             set_vec(&m.panel_licenses, built.iter().flat_map(|(_, l)| l.iter().cloned()).collect());

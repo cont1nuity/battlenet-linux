@@ -180,6 +180,8 @@ component GamePanel inherits FadeIn {
     in property <bool> show-account: true;
     // outline the one on the page (when the tiles are in a grid)
     in property <bool> highlight;
+    // the one on the page: what is put into it takes the place of its own controls
+    in property <bool> main;
     callback act();
     callback pick();
     callback cog(length, length);
@@ -188,13 +190,13 @@ component GamePanel inherits FadeIn {
     border-radius: root.highlight ? 4px : 0px;
     clip: true;
     FadeImage { width: parent.width; height: parent.height; source: root.p.art; opacity: root.p.has-art && root.show-art ? 1 : 0; animate opacity { duration: Motion.medium; easing: ease-out; } }
-    Rectangle { y: parent.height - 300px; height: 300px; background: @linear-gradient(180deg, #14171d00 0%, #14171dd8 70%); }
+    Rectangle { y: parent.height - self.height; height: root.main ? 340px : 300px; background: @linear-gradient(180deg, #14171d00 0%, #14171dd8 70%); }
     // the logo gives way when the tile is short
     property <length> logo-h: max(48px, min((root.width - 80px) * 0.955, root.height - 250px));
     FadeImage { x: (parent.width - self.width) / 2; y: 14px; width: root.logo-h / 0.955; height: root.logo-h; source: root.p.logo; fit: contain; }
     // a click on the artwork makes this the version on the page
-    TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.pick(); } }
-    VerticalLayout {
+    TouchArea { enabled: !root.main; mouse-cursor: MouseCursor.pointer; clicked => { root.pick(); } }
+    if !root.main: VerticalLayout {
         padding-left: 24px; padding-right: 24px; padding-bottom: 24px; spacing: 8px;
         alignment: end;
         if root.p.progress-visible: Progress { value: root.p.progress-value; text: root.p.progress-text; }
@@ -226,6 +228,7 @@ component GamePanel inherits FadeIn {
         Text { text: root.p.version-text; color: root.p.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
     }
     Rectangle { border-width: root.highlight && root.p.selected ? 2px : 0px; border-color: P.accent; border-radius: root.highlight ? 4px : 0px; animate border-width { duration: Motion.quick; } }
+    @children
 }
 
 /// An article below the carousel.
@@ -593,9 +596,6 @@ export component MainWindow inherits Window {
 
     // ---- selected game's page
     in property <string> page-title;
-    in property <image> page-panel;
-    in property <bool> has-page-panel;
-    in property <image> page-logo;
     in property <string> page-name;
     in property <bool> page-favorite;
     in property <string> page-subtitle;
@@ -939,7 +939,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             property <length> tile: root.tile-w-val * 1px;
                             property <length> th: root.tile-fit ? self.height : min(root.tile-h-val * 1px, self.height);
-                            property <length> total: self.tile + 40px + root.panels.length * self.tile;
+                            property <length> total: 40px + root.panels.length * self.tile;
                             property <length> strip-w: root.view-grid ? max(self.tile + 16px, self.width - (root.view-news ? 460px : 0px)) : min(self.total, max(self.tile + 40px, self.width - (root.view-news ? 460px : 0px)));
                             property <length> max-off: max(0px, self.total - self.strip-w);
                             property <length> off;
@@ -948,68 +948,60 @@ export component MainWindow inherits Window {
                                 x: 0px; width: pg.strip-w; height: pg.th;
                                 animate width, height { duration: Motion.medium; easing: ease-out; }
                                 clip: true;
+                                // a notch moves by one tile, like the arrows; the small steps of a touchpad move as far as they say
+                                TouchArea {
+                                    scroll-event(e) => {
+                                        let d = e.delta-x + e.delta-y;
+                                        pg.off = clamp(pg.shown-off - (abs(d) < 60px ? d : d > 0px ? pg.tile : -pg.tile), 0px, pg.max-off);
+                                        return accept;
+                                    }
+                                }
                                 row := Rectangle {
                                     x: -pg.shown-off; width: pg.total; height: parent.height;
                                     animate x { duration: Motion.medium; easing: ease-out; }
-                                        FadeIn {
-                                            x: root.main-slot * pg.tile; width: pg.tile + 40px; height: parent.height;
-                                            animate x { duration: Motion.medium; easing: ease-out; }
-                                            background: #14171d;
-                                            clip: true;
-                                            FadeImage {
-                                                width: parent.width; height: parent.height;
-                                                source: root.page-panel;
-                                                opacity: root.has-page-panel && root.view-art ? 1 : 0;
-                                                animate opacity { duration: Motion.medium; easing: ease-out; }
-                                            }
-                                            Rectangle { y: parent.height - 340px; height: 340px; background: @linear-gradient(180deg, #14171d00 0%, #14171dd8 70%); }
-                                            FadeImage {
-                                                x: 40px; y: 18px; width: parent.width - 80px; height: self.width * 0.955;
-                                                source: root.page-logo; fit: contain;
-                                            }
-                                            VerticalLayout {
-                                                padding-left: 24px; padding-right: 24px; padding-bottom: 24px; spacing: 8px;
-                                                alignment: end;
-                                                if root.progress-visible: Progress { value: root.progress-value; text: root.progress-text; }
-                                                if root.page-upgrade != "": UpgradeButton { clicked => { root.open-upgrade(root.page-upgrade); } }
-                                                if root.account-notice != "": HorizontalLayout {
-                                                    spacing: 8px; height: 22px; alignment: start;
-                                                    Rectangle {
-                                                        width: 18px;
-                                                        // a triangle with a bar for a lock or a suspension, a crossed circle for a ban
-                                                        if root.account-notice-kind == 1: Rectangle { x: 1px; y: 2px; width: 14px; height: 14px; border-radius: 7px; border-width: 1.6px; border-color: P.warn; }
-                                                        if root.account-notice-kind == 1: Path { x: 1px; y: 2px; width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14; commands: "M 3 3 L 11 11"; stroke: P.warn; stroke-width: 1.6px; }
-                                                        if root.account-notice-kind != 1: Path { x: 0px; y: 1px; width: 18px; height: 16px; viewbox-width: 18; viewbox-height: 16; commands: "M 9 1.5 L 16.5 14.5 L 1.5 14.5 Z M 9 6 L 9 10 M 9 12 L 9 12.1"; stroke: P.warn; stroke-width: 1.5px; stroke-line-join: round; stroke-line-cap: round; }
-                                                    }
-                                                    Text { text: root.account-notice; color: P.warn; font-size: 13px * Fonts.scale; vertical-alignment: center; }
-                                                }
-                                                if root.gametime-text != "": Text { text: root.gametime-text; color: P.weak; font-size: 12px * Fonts.scale; }
-                                                if root.view-version-box || (root.view-account-box && root.license-visible): Text { text: root.view-version-box && root.view-account-box ? "GAME VERSION & ACCOUNT" : root.view-version-box ? "GAME VERSION" : "ACCOUNT"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; }
-                                                if root.view-version-box: UpCombo { kind: "versions"; menu-height: root.version-menu-height; current-value: root.version-current; enabled: root.versions.length + root.versions-dev.length > 1; }
-                                                if root.license-visible && root.view-account-box: UpCombo { kind: "licenses"; menu-height: root.licenses.length * 32px + 10px; current-value: root.license-current; enabled: root.license-enabled; }
-                                                // While the game runs, Play turns into the way to close it.
-                                                HorizontalLayout {
-                                                    spacing: 2px; height: 50px;
-                                                    Btn {
-                                                        horizontal-stretch: 1; height: 50px; text: root.primary-label; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: 20px * Fonts.scale;
-                                                        enabled: root.primary-enabled;
-                                                        clicked => { if root.page-virtual { root.install-version(); } else if root.show-close-game { root.close-game(); } else { root.primary-clicked(); } }
-                                                    }
-                                                    if root.show-cancel: Btn { width: 80px * Fonts.scale; height: 50px; text: "Cancel"; font-size: 14px * Fonts.scale; clicked => { root.cancel-update(); } }
-                                                    if !root.page-virtual: CogButton {
-                                                        clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, "options", "", "", false, false, -1); }
-                                                    }
-                                                }
-                                                Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
-                                            }
-                                        }
+                                    // Every version keeps its tile: the one on the page is wider and carries the page's controls.
                                     for p in root.panels: GamePanel {
-                                        x: p.slot * pg.tile + (p.slot > root.main-slot ? 40px : 0px); width: pg.tile; height: parent.height; p: p; show-art: root.view-art; show-account: root.view-account-box;
-                                        animate x { duration: Motion.medium; easing: ease-out; }
+                                        x: p.slot * pg.tile + (p.slot > root.main-slot ? 40px : 0px); width: pg.tile + (p.selected ? 40px : 0px); height: parent.height; p: p; main: p.selected; show-art: root.view-art; show-account: root.view-account-box;
+                                        animate x, width { duration: Motion.medium; easing: ease-out; }
                                         pick => { root.panel-select(p.product, p.name); }
                                         act => { if p.name == "" { root.panel-install(p.product); } else { root.panel-action(p.product, p.name); } }
                                         upgrade => { root.open-upgrade(p.product); }
                                         cog(x, y) => { root.panel-select(p.product, p.name); Menu.show(x, y, 240px, "options", "", "", false, false, -1); }
+                                        if p.selected: VerticalLayout {
+                                            padding-left: 24px; padding-right: 24px; padding-bottom: 24px; spacing: 8px;
+                                            alignment: end;
+                                            if root.progress-visible: Progress { value: root.progress-value; text: root.progress-text; }
+                                            if root.page-upgrade != "": UpgradeButton { clicked => { root.open-upgrade(root.page-upgrade); } }
+                                            if root.account-notice != "": HorizontalLayout {
+                                                spacing: 8px; height: 22px; alignment: start;
+                                                Rectangle {
+                                                    width: 18px;
+                                                    // a triangle with a bar for a lock or a suspension, a crossed circle for a ban
+                                                    if root.account-notice-kind == 1: Rectangle { x: 1px; y: 2px; width: 14px; height: 14px; border-radius: 7px; border-width: 1.6px; border-color: P.warn; }
+                                                    if root.account-notice-kind == 1: Path { x: 1px; y: 2px; width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14; commands: "M 3 3 L 11 11"; stroke: P.warn; stroke-width: 1.6px; }
+                                                    if root.account-notice-kind != 1: Path { x: 0px; y: 1px; width: 18px; height: 16px; viewbox-width: 18; viewbox-height: 16; commands: "M 9 1.5 L 16.5 14.5 L 1.5 14.5 Z M 9 6 L 9 10 M 9 12 L 9 12.1"; stroke: P.warn; stroke-width: 1.5px; stroke-line-join: round; stroke-line-cap: round; }
+                                                }
+                                                Text { text: root.account-notice; color: P.warn; font-size: 13px * Fonts.scale; vertical-alignment: center; }
+                                            }
+                                            if root.gametime-text != "": Text { text: root.gametime-text; color: P.weak; font-size: 12px * Fonts.scale; }
+                                            if root.view-version-box || (root.view-account-box && root.license-visible): Text { text: root.view-version-box && root.view-account-box ? "GAME VERSION & ACCOUNT" : root.view-version-box ? "GAME VERSION" : "ACCOUNT"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; }
+                                            if root.view-version-box: UpCombo { kind: "versions"; menu-height: root.version-menu-height; current-value: root.version-current; enabled: root.versions.length + root.versions-dev.length > 1; }
+                                            if root.license-visible && root.view-account-box: UpCombo { kind: "licenses"; menu-height: root.licenses.length * 32px + 10px; current-value: root.license-current; enabled: root.license-enabled; }
+                                            // While the game runs, Play turns into the way to close it.
+                                            HorizontalLayout {
+                                                spacing: 2px; height: 50px;
+                                                Btn {
+                                                    horizontal-stretch: 1; height: 50px; text: root.primary-label; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: 20px * Fonts.scale;
+                                                    enabled: root.primary-enabled;
+                                                    clicked => { if root.page-virtual { root.install-version(); } else if root.show-close-game { root.close-game(); } else { root.primary-clicked(); } }
+                                                }
+                                                if root.show-cancel: Btn { width: 80px * Fonts.scale; height: 50px; text: "Cancel"; font-size: 14px * Fonts.scale; clicked => { root.cancel-update(); } }
+                                                if !root.page-virtual: CogButton {
+                                                    clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, "options", "", "", false, false, -1); }
+                                                }
+                                            }
+                                            Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                                        }
                                     }
                                 }
                                 Rectangle {
