@@ -2,6 +2,7 @@ use crate::config::{Game, Launcher};
 use crate::install::Install;
 use anyhow::{Context, Result, bail};
 use bnet_proton::{LaunchSpec, Runtime, discover_runtimes, find_runtime};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 // Fallback order when a product has no known exe name.
@@ -90,6 +91,11 @@ pub fn open_with_desktop(target: impl AsRef<std::ffi::OsStr>) {
     let _ = cmd.spawn();
 }
 
+/// The `GAMEID` for umu: the game's own (Lutris also calls it `UMU_ID`), else the one Lutris and umu use for most games.
+fn umu_id(env: &BTreeMap<String, String>) -> &str {
+    ["GAMEID", "UMU_ID"].iter().find_map(|k| env.get(*k).filter(|v| !v.is_empty())).map_or("umu-default", String::as_str)
+}
+
 /// The id in umu's `GAMEID` (`umu-<id>`), read as umu does: Proton names the window class `steam_app_<id>` by it.
 fn game_id(gameid: &str) -> &str {
     gameid.strip_prefix("umu-").filter(|id| !id.is_empty() && id.chars().all(|c| c.is_alphanumeric() || c == '_')).unwrap_or("0")
@@ -103,9 +109,7 @@ pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: V
     s.cwd = cwd;
     s.args = args.into_iter().map(Into::into).collect();
     s.env = game.env.iter().map(|(k, v)| (k.into(), v.into())).collect();
-    if let Some(v) = game.env.get("GAMEID").filter(|v| !v.is_empty()) {
-        s.game_id = game_id(v).into();
-    }
+    s.game_id = game_id(umu_id(&game.env)).into();
     let mut cmd = match game.launcher {
         Launcher::Proton => s.command(),
         Launcher::Umu => {
@@ -113,7 +117,7 @@ pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: V
             c.arg(&s.exe).args(&s.args);
             c.env("WINEPREFIX", &s.prefix);
             c.env("PROTONPATH", &s.runtime.dir);
-            c.env("GAMEID", "umu-default");
+            c.env("GAMEID", umu_id(&game.env));
             for (k, v) in &s.env {
                 c.env(k, v);
             }
@@ -224,6 +228,14 @@ mod tests {
         for none in ["umu-", "1234", "umu-a b"] {
             assert_eq!(game_id(none), "0", "{none}");
         }
+    }
+
+    #[test]
+    fn gameid_comes_from_the_games_environment() {
+        let id = |env: &[(&str, &str)]| umu_id(&env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()).to_string();
+        assert_eq!(id(&[("GAMEID", "umu-1"), ("UMU_ID", "umu-2")]), "umu-1");
+        assert_eq!(id(&[("GAMEID", ""), ("UMU_ID", "umu-2")]), "umu-2");
+        assert_eq!(id(&[]), "umu-default");
     }
 
     #[test]
