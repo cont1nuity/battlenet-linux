@@ -588,11 +588,17 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
     Ok(())
 }
 
+/// An argument as a lower case path with `/`, and whether it is a full one.
+fn as_path(arg: &str) -> (String, bool) {
+    let arg = arg.trim_start_matches('"').to_lowercase().replace('\\', "/");
+    let full = arg.starts_with('/') || arg.as_bytes().get(1) == Some(&b':');
+    (arg, full)
+}
+
 /// An argument that is a path to an `.exe` below a folder called `folder` (lower case).
 fn is_exe_in(arg: &str, folder: &str) -> bool {
-    let arg = arg.trim_start_matches('"').to_lowercase().replace('\\', "/");
-    let is_path = arg.starts_with('/') || arg.as_bytes().get(1) == Some(&b':');
-    is_path && arg.split_once(&format!("/{folder}/")).is_some_and(|(_, rest)| rest.contains(".exe"))
+    let (arg, full) = as_path(arg);
+    full && arg.split_once(&format!("/{folder}/")).is_some_and(|(_, rest)| rest.contains(".exe"))
 }
 
 /// A command line that names an `.exe` below a folder called `folder` (lower case). Only an argument that is a path
@@ -611,38 +617,56 @@ fn folder_name(root: &Path) -> Option<String> {
     root.file_name().map(|n| n.to_string_lossy().to_lowercase())
 }
 
-/// Every process with its command line.
+/// The file of the program called `name`, out of its `/proc/<pid>/maps`.
+fn mapped_exe<'a>(name: &str, maps: &'a str) -> Option<&'a str> {
+    let mut paths = maps.lines().filter_map(|l| l.find('/').map(|i| &l[i..]));
+    // The `.exe` may be left out of the name.
+    let short = name.rsplit('/').next();
+    paths.find(|p| p.rsplit('/').next().map(str::to_lowercase).is_some_and(|file| file.strip_suffix(".exe").is_some_and(|f| short == Some(f) || name.contains(&file))))
+}
+
+/// Every process with its command line. Wine shows a program the way its parent called it: one called by its bare name
+/// gets the file it runs from put first.
 fn processes() -> impl Iterator<Item = (u32, String)> {
     std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| {
         let pid: u32 = e.file_name().to_string_lossy().parse().ok()?;
         let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
-        Some((pid, String::from_utf8_lossy(&cmd).into_owned()))
+        let mut cmd = String::from_utf8_lossy(&cmd).into_owned();
+        let (name, full) = as_path(cmd.split('\0').next().unwrap_or_default());
+        let in_wine = || std::fs::read_link(e.path().join("exe")).is_ok_and(|p| p.file_name().is_some_and(|f| f.to_string_lossy().contains("wine")));
+        if !full && (name.contains(".exe") || in_wine()) {
+            let maps = std::fs::read(e.path().join("maps")).unwrap_or_default();
+            if let Some(exe) = mapped_exe(&name, &String::from_utf8_lossy(&maps)) {
+                cmd.insert_str(0, &format!("{exe}\0"));
+            }
+        }
+        Some((pid, cmd))
     })
 }
 
-/// Pids of Windows processes of this install root (their command line names an .exe under the root's folder name).
+/// Pids of everything that runs a program of this install root, Proton included.
 pub fn game_pids(root: &Path) -> Vec<u32> {
-    pids(root, runs_from)
+    let Some(name) = folder_name(root) else { return vec![] };
+    processes().filter(|(_, cmd)| runs_from(cmd, &name)).map(|(pid, _)| pid).collect()
 }
 
 /// Those of `roots` a game runs in, with one look at the processes.
 pub fn running_in<'a>(roots: impl Iterator<Item = &'a Path>) -> Vec<&'a Path> {
     let running: Vec<String> = processes().map(|(_, cmd)| cmd).collect();
-    roots.filter(|r| folder_name(r).is_some_and(|name| running.iter().any(|cmd| runs_from(cmd, &name)))).collect()
+    roots.filter(|r| folder_name(r).is_some_and(|name| running.iter().any(|cmd| is_program_of(cmd, &name)))).collect()
 }
 
-/// Whether a program of the game itself runs, whatever Proton does.
-pub(crate) fn program_running(root: &Path) -> bool {
-    !pids(root, is_program_of).is_empty()
-}
-
-fn pids(root: &Path, matches: fn(&str, &str) -> bool) -> Vec<u32> {
-    let Some(name) = folder_name(root) else { return vec![] };
-    processes().filter(|(_, cmd)| matches(cmd, &name)).map(|(pid, _)| pid).collect()
+/// Whether a program from `dir`, which is `root` or a folder in it, runs. Proton alone does not count: it stays until
+/// everything in the Wine prefix has ended.
+pub(crate) fn program_running(root: &Path, dir: &Path) -> bool {
+    let Some(folder) = root.parent().and_then(|p| dir.strip_prefix(p).ok()).map(|f| f.to_string_lossy().to_lowercase()) else {
+        return false;
+    };
+    processes().any(|(_, cmd)| is_program_of(&cmd, &folder))
 }
 
 pub fn game_running(root: &Path) -> bool {
-    !game_pids(root).is_empty()
+    program_running(root, root)
 }
 
 #[cfg(test)]
@@ -705,6 +729,16 @@ mod tests {
         rewrite_build_info(&inst, &game, &v, &cdn).unwrap();
         let row = Install::open(root).unwrap().row("fenris").unwrap().clone();
         assert_eq!((row.build_key.as_str(), row.cdn_key.as_str(), row.version.as_str()), ("cc", "dd", "2.0"));
+    }
+
+    #[test]
+    fn a_program_called_by_name_is_found_by_its_file() {
+        // As Wine maps them: other files come before the program's own.
+        let maps = "140000000-140001000 r--p 00000000 00:22 1 /proton/ntoskrnl.exe\n150000000-150001000 r--p 00000000 00:22 2 /Games/My Game/_retail_/Game.exe\n";
+        let file = Some("/Games/My Game/_retail_/Game.exe");
+        assert_eq!(mapped_exe("game.exe", maps), file);
+        assert_eq!(mapped_exe("game", maps), file, "without its ending");
+        assert_eq!(mapped_exe("other", maps), None);
     }
 
     #[test]
