@@ -98,7 +98,7 @@ fn chunk_size_mismatch_is_rejected() {
 
 #[test]
 fn unsupported_modes() {
-    for &mode in b"E4F" {
+    for &mode in b"4F" {
         let blob = chunkless(mode, b"whatever");
         match decode(&blob) {
             Err(Error::Unsupported { mode: m }) => assert_eq!(m, mode),

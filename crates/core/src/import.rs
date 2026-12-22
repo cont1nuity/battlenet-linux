@@ -292,7 +292,7 @@ fn agent_installs(prefix: &Path, log: &mut dyn FnMut(String)) -> Vec<(PathBuf, V
     out
 }
 
-/// Writes the rows of `i.missing` into its `.build.info`, once; the old file is kept in `Data/.build.info.bnr-bak`.
+/// Writes the rows of `i.missing` into its `.build.info`, once; the old file is kept as `.build.info.bnr-bak` in `Data`, when there is one.
 pub fn restore_rows(i: &Imported) -> anyhow::Result<()> {
     let path = i.root.join(".build.info");
     let mut info = BuildInfo::read(&path)?;

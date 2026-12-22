@@ -19,7 +19,9 @@ fn product_exe(product: &str) -> Option<&'static str> {
 
 pub fn find_exe(game_dir: &Path, product: &str, over: Option<&str>) -> Result<PathBuf> {
     if let Some(name) = over {
-        return Ok(game_dir.join(name));
+        let exe = game_dir.join(name);
+        // Blizzard's configuration and its file list do not always agree on upper and lower case.
+        return Ok(if exe.exists() { exe } else { crate::update::resolve_case(game_dir, &name.replace('/', "\\")) });
     }
     let preferred = product_exe(product).into_iter().chain(EXE_NAMES.iter().copied());
     for name in preferred {
@@ -231,5 +233,10 @@ mod tests {
         std::fs::write(d.path().join("WowClassic.exe"), "").unwrap();
         assert_eq!(find_exe(d.path(), "wow", None).unwrap(), d.path().join("WowClassic.exe"));
         assert!(find_exe(&d.path().join("empty"), "wow", None).is_err());
+        std::fs::create_dir(d.path().join("x86_64")).unwrap();
+        std::fs::write(d.path().join("x86_64/WowT.exe"), "").unwrap();
+        let exe = d.path().join("x86_64/WowT.exe");
+        assert_eq!(find_exe(d.path(), "wowt", Some("x86_64/WoWT.exe")).unwrap(), exe, "another spelling");
+        assert_eq!(find_exe(&d.path().join("empty"), "wowt", exe.to_str()).unwrap(), exe, "a full path");
     }
 }

@@ -1,4 +1,4 @@
-//! INSTALL manifest ("IN" magic), version 1. Input is BLTE-decoded.
+//! INSTALL manifest ("IN" magic), versions 1 and 2. Input is BLTE-decoded.
 
 use crate::bytes::{be16, be32};
 use crate::download::{bit_is_set, read_cstring, Tag};
@@ -31,7 +31,7 @@ impl InstallManifest {
         if &data[..2] != b"IN" {
             return Err(Error::InvalidMagic { expected: "IN" });
         }
-        if data[2] != 1 {
+        if !matches!(data[2], 1 | 2) {
             return Err(Error::UnsupportedVersion {
                 what: "install",
                 version: data[2],
@@ -40,7 +40,8 @@ impl InstallManifest {
         let hash_size = data[3] as usize;
         let tag_count = be16(data, 4) as usize;
         let entry_count = be32(data, 6) as usize;
-        let mut off = 10;
+        // Version 2 has a content key size, a second entry count and an unknown byte here.
+        let mut off = if data[2] == 2 { 16 } else { 10 };
 
         let mask_len = entry_count.div_ceil(8);
         let mut tags = Vec::with_capacity(tag_count);
@@ -75,6 +76,8 @@ impl InstallManifest {
             }
             let size = be32(data, off) as u64;
             off += 4;
+            // Version 2 adds a byte for the kind of file, which nothing here needs.
+            off += usize::from(data[2] == 2);
             entries.push(InstallEntry {
                 name,
                 ckey,
@@ -83,6 +86,9 @@ impl InstallManifest {
             });
         }
 
+        if data[2] == 2 && off != data.len() {
+            return Err(Error::Truncated);
+        }
         Ok(InstallManifest {
             entries,
             tags,
@@ -96,5 +102,27 @@ impl InstallManifest {
             return false;
         };
         bit_is_set(&self.tag_masks[i], e.index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_2_has_one_more_byte_per_file() {
+        let mut v2 = b"IN\x02\x10\0\x01\0\0\0\x02\x14\0\0\0\0\0Windows\0\0\x01\x40".to_vec();
+        for (name, size) in [("a.exe", 7u32), ("b.dll", 9)] {
+            v2.extend(name.as_bytes());
+            v2.push(0);
+            v2.extend([size as u8; 16]);
+            v2.extend(size.to_be_bytes());
+            v2.push(1);
+        }
+        let m = InstallManifest::parse(&v2).unwrap();
+        assert_eq!(m.entries.iter().map(|e| (e.name.as_str(), e.ckey[0], e.size, m.entry_has_tag(e, "Windows"))).collect::<Vec<_>>(), [("a.exe", 7, 7, false), ("b.dll", 9, 9, true)]);
+        assert!(InstallManifest::parse(&v2[..v2.len() - 1]).is_err());
+        v2.push(0);
+        assert!(InstallManifest::parse(&v2).is_err(), "another layout than expected");
     }
 }

@@ -27,10 +27,6 @@ impl Install {
         Ok(Self { root: root.to_path_buf(), info: read_build_info(root)? })
     }
 
-    pub fn data_dir(&self) -> PathBuf {
-        self.root.join("Data").join("data")
-    }
-
     pub fn row(&self, product: &str) -> Result<&BuildInfoRow> {
         match self.info.product(product) {
             Some(r) => Ok(r),

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use bnet_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
 use bnet_ngdp::cdn::CdnClient;
 use bnet_ngdp::patch::{CdnEntry, PatchClient, VersionEntry};
+use bnet_tact::blte::KeyRing;
 use bnet_tact::config::{BuildConfig, CdnConfig};
 use bnet_tact::download::DownloadManifest;
 use std::path::Path;
@@ -20,6 +21,7 @@ pub struct Remote {
     pub cc_text: String,
     pub bc: BuildConfig,
     pub cc: CdnConfig,
+    pub keys: KeyRing,
 }
 
 pub async fn fetch_remote(region: &str, product: &str) -> Result<Remote> {
@@ -31,12 +33,13 @@ pub async fn fetch_remote(region: &str, product: &str) -> Result<Remote> {
     let cc_text = cdn.fetch_config(&version.cdn_config).await?;
     let bc = BuildConfig::parse(&bc_text)?;
     let cc = CdnConfig::parse(&cc_text)?;
-    Ok(Remote { version, cdn_entry, cdn, bc_text, cc_text, bc, cc })
+    let keys = update::fetch_keys(&cdn, &version).await;
+    Ok(Remote { version, cdn_entry, cdn, bc_text, cc_text, bc, cc, keys })
 }
 
 pub async fn download_manifest(r: &Remote) -> Result<DownloadManifest> {
     let key = r.bc.download.1.context("build config has no download ekey")?;
-    Ok(DownloadManifest::parse(&fetch_manifest(&r.cdn, &key).await?)?)
+    Ok(DownloadManifest::parse(&fetch_manifest(&r.cdn, &key, &r.keys).await?)?)
 }
 
 /// What the product's own configuration says about installing it on Windows.
@@ -44,6 +47,10 @@ pub async fn download_manifest(r: &Remote) -> Result<DownloadManifest> {
 pub struct ProductInfo {
     /// Folder name the app would create, e.g. "Diablo IV".
     pub dirname: String,
+    /// Folder of the game's storage inside the install folder: "Data", "SC2Data", "data/casc", ...
+    pub storage: String,
+    /// Folder inside the install folder that holds this version's own files (`_retail_`), for games that share one install.
+    pub subfolder: Option<String>,
     pub locales: Vec<String>,
     /// Tags that always apply on Windows.
     pub tags: Vec<String>,
@@ -78,6 +85,8 @@ impl ProductInfo {
         }
         Ok(ProductInfo {
             dirname: all["form"]["game_dir"]["dirname"].as_str().unwrap_or_default().to_string(),
+            storage: all["data_dir"].as_str().map(|d| d.trim_end_matches('/')).filter(|d| d.split('/').all(is_folder_name)).unwrap_or("Data").to_string(),
+            subfolder: all["shared_container_default_subfolder"].as_str().filter(|s| is_folder_name(s)).map(String::from),
             locales,
             tags: strings(&win["tags"]),
             exe,
@@ -101,9 +110,23 @@ impl ProductInfo {
     }
 }
 
+/// Fails for a game whose files this launcher cannot install.
+pub async fn check_installable(r: &Remote) -> Result<()> {
+    update::install_manifest(&r.cdn, &r.bc, &r.keys).await.map(drop)
+}
+
 pub async fn product_info(r: &Remote) -> Result<ProductInfo> {
-    let hash = r.version.product_config.as_deref().context("the patch server lists no product configuration")?;
-    ProductInfo::parse(&r.cdn.fetch_product_config(&r.cdn_entry.config_path, hash).await?)
+    fetch_info(&r.cdn, &r.cdn_entry, &r.version).await
+}
+
+pub(crate) async fn fetch_info(cdn: &CdnClient, entry: &CdnEntry, version: &VersionEntry) -> Result<ProductInfo> {
+    let hash = version.product_config.as_deref().context("the patch server lists no product configuration")?;
+    ProductInfo::parse(&cdn.fetch_product_config(&entry.config_path, hash).await?)
+}
+
+/// One plain folder name: it is joined to the install folder and must not lead out of it.
+fn is_folder_name(s: &str) -> bool {
+    !s.contains('\\') && matches!(Path::new(s).components().collect::<Vec<_>>()[..], [std::path::Component::Normal(c)] if c == s)
 }
 
 fn is_locale(t: &str) -> bool {
@@ -161,10 +184,9 @@ pub struct Offer {
 /// `skip_packages` are ids of optional packages left out.
 pub async fn offer(remote: &Remote, region: &str, locale: &str, skip_packages: &[String]) -> Result<Offer> {
     let info = product_info(remote).await?;
+    let man = update::install_manifest(&remote.cdn, &remote.bc, &remote.keys).await?;
     let skip: Vec<String> = info.packages.iter().filter(|p| skip_packages.contains(&p.id)).flat_map(|p| p.tags.clone()).collect();
     if info.containerless {
-        let key = remote.bc.install.1.context("build config has no install ekey")?;
-        let man = bnet_tact::install::InstallManifest::parse(&fetch_manifest(&remote.cdn, &key).await?)?;
         let mtags: Vec<(String, u16)> = man.tags.iter().map(|t| (t.name.clone(), t.kind)).collect();
         let tags = choose_tags(&mtags, &info.tags, &skip, region, locale)?;
         let wanted = crate::select::Wanted::new(&mtags, &tags);
@@ -215,8 +237,10 @@ fn render_row(game: &Game, remote: &Remote, tags: &[String], complete: bool) -> 
 }
 
 /// Where the game's CASC storage says it lives: the Wine path of the data directory.
-fn storage_key_path(root: &Path) -> String {
-    format!("z:{}/Data/data", root.display())
+fn storage_key_path(root: &Path, storage: &str) -> String {
+    // A folder typed as `/games/x/` must not end up as `/games/x//Data`.
+    let root: std::path::PathBuf = root.components().collect();
+    format!("z:{}/{storage}/data", root.display())
 }
 
 /// The config entry for a game installed by `install`: its executable and arguments come from the product's own configuration.
@@ -241,6 +265,35 @@ pub fn new_game(product: &str, root: &Path, region: &str, prefix: Option<std::pa
     }
 }
 
+/// Puts `row` into the `.build.info` of `root`. The other versions installed there keep theirs, and a file that cannot
+/// be read is an error, not something to replace.
+fn put_row(root: &Path, storage: &str, row: BuildInfoRow) -> Result<()> {
+    let path = root.join(".build.info");
+    let mut info = if path.try_exists()? { crate::install::read_build_info(root)? } else { BuildInfo::default() };
+    match info.rows.iter_mut().find(|r| r.product == row.product) {
+        Some(r) => *r = row,
+        None => info.rows.push(row),
+    }
+    let _ = std::fs::copy(&path, root.join(storage).join(".build.info.bnr-bak"));
+    update::write_replace(&path, info.render().as_bytes())?;
+    Ok(())
+}
+
+/// Makes the folder of this version and marks it as the product's, which is how its files find their place.
+fn make_version_folder(inst: &Install, product: &str, subfolder: &str) -> Result<()> {
+    if inst.game_dir(product).is_some() {
+        return Ok(());
+    }
+    let dir = inst.root.join(subfolder);
+    let mark = dir.join(".flavor.info");
+    if mark.try_exists()? {
+        bail!("{} belongs to another version of the game", dir.display());
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(mark, format!("Product Flavor!STRING:0\n{product}\n"))?;
+    Ok(())
+}
+
 /// Installs `game.product` into `game.root`, or finishes an install that was interrupted.
 pub async fn install(game: &Game, locale: &str, skip_packages: &[String], opts: &Options, rep: Reporter<'_>) -> Result<()> {
     let existing = Install::open(&game.root).ok().and_then(|i| i.info.product(&game.product).cloned());
@@ -260,25 +313,25 @@ pub async fn install(game: &Game, locale: &str, skip_packages: &[String], opts: 
         return Ok(());
     }
     std::fs::create_dir_all(&game.root)?;
-    let info_path = game.root.join(".build.info");
-    let row = render_row(game, &remote, &offer.tags, false);
-    std::fs::write(&info_path, BuildInfo { rows: vec![row] }.render())?;
+    put_row(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, false))?;
 
     if offer.info.containerless {
         update::install_files(&game.root, &remote, &offer.tags, opts, rep).await?;
     } else {
-        let data = game.root.join("Data").join("data");
-        if !data.join("shmem").exists() {
-            bnet_casc::Storage::create(&data, &storage_key_path(&game.root))?;
-        }
         let inst = Install::open(&game.root)?;
+        let data = game.root.join(&offer.info.storage).join("data");
+        if !data.join("shmem").exists() {
+            bnet_casc::Storage::create(&data, &storage_key_path(&game.root, &offer.info.storage))?;
+        }
+        if let Some(sub) = &offer.info.subfolder {
+            make_version_folder(&inst, &game.product, sub)?;
+        }
         let forced = Options { force: true, ..opts.clone_shallow() };
         update::update(&inst, game, &forced, rep).await?;
         return Ok(());
     }
     // Containerless: no storage to commit; record the finished build.
-    let row = render_row(game, &remote, &offer.tags, true);
-    update::write_replace(&info_path, BuildInfo { rows: vec![row] }.render().as_bytes())?;
+    put_row(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, true))?;
     rep(Event::Log(format!("installed {}", offer.version)));
     Ok(())
 }
@@ -315,6 +368,153 @@ mod tests {
         assert_eq!(t, ["TPWin", "SPWin", "DevReg", "enUS"]);
         let e = choose_tags(&m, &[], &[], "eu", "frFR").unwrap_err().to_string();
         assert!(e.contains("frFR") && e.contains("enUS, deDE"), "{e}");
+    }
+
+    fn row(product: &str, build: &str) -> BuildInfoRow {
+        BuildInfoRow { branch: "eu".into(), active: true, build_key: build.into(), cdn_key: "cdn".into(), install_key: None, cdn_path: "tpr/wow".into(), cdn_hosts: vec!["h".into()], cdn_servers: vec![], tags: "Windows enUS".into(), version: "1.0".into(), key_ring: None, product: product.into() }
+    }
+
+    #[test]
+    fn installing_a_version_keeps_the_others_in_the_folder() {
+        let d = tempfile::tempdir().unwrap();
+        // A copy of the storage beside the real one stays as it is.
+        for folder in ["Data", "Data_old/data", "Backup/Data/data"] {
+            std::fs::create_dir_all(d.path().join(folder)).unwrap();
+        }
+        std::fs::write(d.path().join("Data_old/data/shmem"), "").unwrap();
+        std::fs::write(d.path().join("Backup/Data/data/shmem"), "").unwrap();
+        let builds = || Install::open(d.path()).unwrap().info.rows.into_iter().map(|r| (r.product, r.build_key)).collect::<Vec<_>>();
+        let pair = |p: &str, b: &str| (p.to_string(), b.to_string());
+        for r in [row("wow", "aa"), row("wowt", "bb")] {
+            put_row(d.path(), "Data", r).unwrap();
+        }
+        // Started, interrupted and started again: still one row of its own.
+        put_row(d.path(), "Data", row("wowf", "")).unwrap();
+        put_row(d.path(), "Data", row("wowf", "")).unwrap();
+        assert_eq!(builds(), [pair("wow", "aa"), pair("wowt", "bb"), pair("wowf", "")]);
+        put_row(d.path(), "Data", row("wowf", "cc")).unwrap();
+        assert_eq!(builds(), [pair("wow", "aa"), pair("wowt", "bb"), pair("wowf", "cc")]);
+        let backup = |folder: &str| d.path().join(folder).join(".build.info.bnr-bak").exists();
+        assert_eq!([backup("Data"), backup("Data_old"), backup("Backup/Data")], [true, false, false]);
+    }
+
+    #[test]
+    fn an_unreadable_build_info_is_not_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(".build.info");
+        std::fs::write(&path, "damaged").unwrap();
+        assert!(put_row(d.path(), "Data", row("wow", "aa")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "damaged");
+    }
+
+    #[test]
+    fn each_version_gets_its_own_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let inst = Install { root: d.path().into(), info: BuildInfo::default() };
+        make_version_folder(&inst, "wow", "_retail_").unwrap();
+        make_version_folder(&inst, "wowf", "_forever_").unwrap();
+        make_version_folder(&inst, "wow", "_retail_").unwrap();
+        assert_eq!((inst.play_dir("wow"), inst.play_dir("wowf")), (d.path().join("_retail_"), d.path().join("_forever_")));
+        assert!(make_version_folder(&inst, "wowt", "_retail_").is_err(), "that folder is another version's");
+        assert_eq!(inst.play_dir("wow"), d.path().join("_retail_"));
+    }
+
+    #[test]
+    fn the_storage_folder_follows_the_configuration() {
+        for root in ["/games/x", "/games/x/", "/games//x"] {
+            assert_eq!(storage_key_path(Path::new(root), "SC2Data"), "z:/games/x/SC2Data/data");
+        }
+        let storage = |d: &str| ProductInfo::parse(serde_json::json!({"all": {"config": {"data_dir": d}}}).to_string().as_bytes()).unwrap().storage;
+        assert_eq!([storage("data/casc/"), storage("SC2Data/"), storage("Data/")], ["data/casc", "SC2Data", "Data"]);
+        assert_eq!([storage(""), storage("/"), storage("../x"), storage("/etc"), storage("a//b")], ["Data"; 5], "never outside the install");
+    }
+
+    /// Asks Blizzard how every game of the catalog is laid out and lists what this launcher would get wrong:
+    /// `cargo test -p bnet-client every_catalog_game -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "asks Blizzard's servers"]
+    async fn every_catalog_game_has_a_layout_this_launcher_knows() {
+        let (mut wrong, mut unknown) = (vec![], vec![]);
+        println!("{:<20} {:<10} {:<20} {:<14} executable", "product", "storage", "version folder", "containerless");
+        for e in crate::catalog::CATALOG {
+            let checked = async {
+                let mut remote = fetch_remote("us", e.product).await;
+                if remote.is_err() {
+                    remote = fetch_remote("eu", e.product).await;
+                }
+                let remote = remote?;
+                let hash = remote.version.product_config.as_deref().context("no product configuration")?;
+                let raw = remote.cdn.fetch_product_config(&remote.cdn_entry.config_path, hash).await?;
+                let named = serde_json::from_slice::<serde_json::Value>(&raw)?["all"]["config"]["data_dir"].as_str().unwrap_or("Data").trim_end_matches('/').to_string();
+                let info = ProductInfo::parse(&raw)?;
+                let files = update::install_manifest(&remote.cdn, &remote.bc, &remote.keys).await?;
+                offer(&remote, "us", "enUS", &[]).await?;
+                anyhow::Ok((info, named, files.entries.into_iter().map(|f| f.name.replace('\\', "/")).collect::<Vec<_>>()))
+            };
+            let (info, named, files) = match checked.await {
+                Ok(c) => c,
+                Err(err) => {
+                    unknown.push(format!("{}: {err:#}", e.product));
+                    continue;
+                }
+            };
+            println!("{:<20} {:<10} {:<20} {:<14} {}", e.product, info.storage, info.subfolder.as_deref().unwrap_or("-"), info.containerless, info.exe.as_deref().unwrap_or("-"));
+            if !info.containerless && info.storage != named {
+                wrong.push(format!("{}: storage is {named:?}, not {:?}", e.product, info.storage));
+            }
+            if info.containerless && info.subfolder.is_some() {
+                wrong.push(format!("{}: plain files that belong in {:?} go to the install folder", e.product, info.subfolder));
+            }
+            // WoW's executable is found by its known names.
+            if let Some(exe) = info.exe.as_deref().filter(|_| !e.product.starts_with("wow"))
+                && !files.iter().any(|f| f.eq_ignore_ascii_case(&exe.replace('\\', "/")))
+            {
+                wrong.push(format!("{}: {exe} is not among its {} files", e.product, files.len()));
+            }
+        }
+        println!("\nnot answered:\n  {}\nmismatches:\n  {}", unknown.join("\n  "), wrong.join("\n  "));
+        assert!(unknown.len() < crate::catalog::CATALOG.len(), "nothing was checked");
+        assert!(wrong.is_empty());
+    }
+
+    /// Downloads a small game that is plain files, breaks it and updates it:
+    /// `cargo test -p bnet-client plain_files -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "downloads a game from Blizzard's servers"]
+    async fn a_game_of_plain_files_updates_only_what_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let remote = fetch_remote("us", "drtl").await.unwrap();
+        let info = product_info(&remote).await.unwrap();
+        assert!(info.containerless);
+        let game = new_game("drtl", d.path(), "us", None, &info, crate::config::InstallChoice { locale: "enUS".into(), skip: vec![], own_folder: false, own_prefix: false });
+        let total = std::sync::atomic::AtomicUsize::new(0);
+        let rep = |e: Event| match e {
+            Event::Log(l) => println!("{l}"),
+            Event::Progress { total: t, bytes_total: 1.., .. } => total.store(t, std::sync::atomic::Ordering::Relaxed),
+            _ => {}
+        };
+        let opts = Options { dry_run: false, force: false, concurrency: 8, cancel: Default::default(), limiter: crate::throttle::RateLimiter::new(0) };
+        install(&game, "enUS", &[], &opts, &rep).await.unwrap();
+        let exe = d.path().join(info.exe.unwrap());
+        let good = std::fs::read(&exe).unwrap();
+        std::fs::write(&exe, "old").unwrap();
+        let mut old = crate::install::read_build_info(d.path()).unwrap().rows[0].clone();
+        old.build_key = "0".repeat(32);
+        put_row(d.path(), "Data", old).unwrap();
+        update::update(&Install::open(d.path()).unwrap(), &game, &opts, &rep).await.unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), good);
+        assert_eq!(total.into_inner(), 1, "files fetched by the update");
+        let row = crate::install::read_build_info(d.path()).unwrap().rows[0].clone();
+        assert_eq!(row.build_key, remote.version.build_config);
+    }
+
+    #[test]
+    fn a_version_folder_stays_inside_the_install() {
+        let sub = |s: &str| ProductInfo::parse(serde_json::json!({"all": {"config": {"shared_container_default_subfolder": s}}}).to_string().as_bytes()).unwrap().subfolder;
+        assert_eq!(sub("_retail_").as_deref(), Some("_retail_"));
+        for bad in ["", ".", "..", "../x", "/etc", "a/b", "a\\b", "a/"] {
+            assert_eq!(sub(bad), None, "{bad}");
+        }
     }
 
     #[test]
