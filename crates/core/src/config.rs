@@ -52,6 +52,9 @@ pub struct Partial {
     pub full: u64,
     #[serde(default)]
     pub done: u64,
+    /// When it last started, in seconds since 1970.
+    #[serde(default)]
+    pub started: u64,
 }
 
 /// Run settings shared by every version of a game.
@@ -331,6 +334,12 @@ pub struct InstallChoice {
     /// Optional packages left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skip: Vec<String>,
+    /// The folder was empty when the install started, so all in it came from the install.
+    #[serde(default)]
+    pub own_folder: bool,
+    /// The launcher made the Wine prefix for this install.
+    #[serde(default)]
+    pub own_prefix: bool,
 }
 
 fn default_region() -> String {
@@ -509,7 +518,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("config.toml");
         let mut c = Config { queue: vec!["wow".into(), "classic".into()], ..Default::default() };
-        c.downloads.insert("wow".into(), Partial { kind: DownloadKind::Repair, held: true, error: Some("disk full".into()), build: "11.0.7".into(), full: 100, done: 98 });
+        c.downloads.insert("wow".into(), Partial { kind: DownloadKind::Repair, held: true, error: Some("disk full".into()), build: "11.0.7".into(), full: 100, done: 98, started: 7 });
         c.save(&p).unwrap();
         let back = Config::load(&p).unwrap();
         assert_eq!(back.queue, c.queue);

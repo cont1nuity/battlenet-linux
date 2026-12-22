@@ -17,6 +17,8 @@ export struct DlRow {
     eta: string,
     bytes: string,
     speed: string,
+    disk: string,
+    written: string,
     error: string,
 }
 
@@ -155,13 +157,27 @@ component DlCard inherits Rectangle {
                 IconBtn { icon: @image-url("pause.svg"); label: "Pause"; clicked => { root.pause(); } }
             }
             Text { text: root.game.eta; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
-            Rectangle {
-                border-radius: 3px; background: #2a303c;
-                VerticalLayout {
-                    padding: 10px; spacing: 4px;
-                    Text { text: "Download"; color: P.text; font-size: 12px * Fonts.scale; font-weight: 700; }
-                    Text { text: root.game.bytes; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
-                    Text { text: root.game.speed; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    horizontal-stretch: 1; preferred-width: 0;
+                    border-radius: 3px; background: #2a303c;
+                    VerticalLayout {
+                        padding: 10px; spacing: 4px;
+                        Text { text: "Download"; color: P.text; font-size: 12px * Fonts.scale; font-weight: 700; }
+                        Text { text: root.game.bytes; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+                        Text { text: root.game.speed; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1; preferred-width: 0;
+                    border-radius: 3px; background: #2a303c;
+                    VerticalLayout {
+                        padding: 10px; spacing: 4px;
+                        Text { text: "Disk usage"; color: P.text; font-size: 12px * Fonts.scale; font-weight: 700; }
+                        Text { text: root.game.written; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+                        Text { text: root.game.disk; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+                    }
                 }
             }
         }

@@ -1,5 +1,6 @@
 //! The download queue's rules, kept free of threads and the UI so they can be tested.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,34 @@ use bnet_core::config::{DownloadKind, Partial};
 /// The folder as a comparable key, so two games in one folder are noticed.
 pub(crate) fn folder_key(root: &Path) -> PathBuf {
     std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// Nothing is at `root`, or an empty folder.
+pub(crate) fn is_empty(root: &Path) -> bool {
+    match std::fs::read_dir(root) {
+        Ok(mut d) => d.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// `root` holds the unfinished install of `product` and no other version.
+pub(crate) fn only_unfinished(root: &Path, product: &str) -> bool {
+    bnet_core::install::Install::open(root).is_ok_and(|i| matches!(&i.info.rows[..], [r] if r.product == product && r.build_key.is_empty()))
+}
+
+/// Whether one of `folders` is `dir` or lies in it.
+pub(crate) fn any_in<'a>(dir: &Path, mut folders: impl Iterator<Item = &'a PathBuf>) -> bool {
+    let dir = folder_key(dir);
+    folders.any(|f| folder_key(f).starts_with(&dir))
+}
+
+/// Deletes everything in `root`, but not what links in it lead to; the folder itself stays.
+pub(crate) fn empty(root: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(root)? {
+        let e = e?;
+        if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path())? } else { std::fs::remove_file(e.path())? }
+    }
+    Ok(())
 }
 
 /// What the scheduler looks at.
@@ -96,7 +125,7 @@ pub(crate) fn step_back(name: &str, displaced: &[String], w: &World) -> Vec<Stri
 
 /// Queue `name` (once) at the front or back, and make its record live again.
 pub(crate) fn enqueue(q: &mut Vec<String>, d: &mut BTreeMap<String, Partial>, name: &str, kind: DownloadKind, front: bool) {
-    let p = d.entry(name.to_string()).or_insert_with(|| Partial { kind, held: false, error: None, build: String::new(), full: 0, done: 0 });
+    let p = d.entry(name.to_string()).or_insert_with(|| Partial { kind, held: false, error: None, build: String::new(), full: 0, done: 0, started: 0 });
     p.kind = kind;
     p.held = false;
     p.error = None;
@@ -154,6 +183,11 @@ pub(crate) fn overall(full: u64, remaining: u64, done_now: u64) -> (u64, u64) {
     (full, (full - remaining + done_now).min(full))
 }
 
+/// The place in the Available list, before the title: paused ones on top, the last started first, then the updates.
+pub(crate) fn rank(paused: bool, p: Option<&Partial>) -> (bool, Reverse<u64>) {
+    (!paused, Reverse(p.filter(|_| paused).map_or(0, |p| p.started)))
+}
+
 pub(crate) fn prune(q: &mut Vec<String>, d: &mut BTreeMap<String, Partial>, exists: impl Fn(&str) -> bool) {
     q.retain(|n| exists(n));
     d.retain(|n, _| exists(n));
@@ -178,6 +212,49 @@ mod tests {
         let playing: Vec<PathBuf> = playing.iter().map(PathBuf::from).collect();
         let w = World { queue: &queue, running: &running, stopping: &stopping, folder: &folder_of, playing: &playing, hold_all, forced: &forced, cap };
         (schedule(&w), displaced_by("wow", &w))
+    }
+
+    #[test]
+    fn only_a_folder_with_nothing_but_the_unfinished_install_is_emptied() {
+        let d = std::env::temp_dir().join(format!("bnet-empty-{}", std::process::id()));
+        let (root, outside) = (d.join("game"), d.join("outside"));
+        assert!(is_empty(&root), "a folder that is not there yet");
+        std::fs::create_dir_all(root.join("Data/data")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("mine"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        assert!(!is_empty(&root));
+        let head = "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0";
+        let info = |rows: &[(&str, &str)]| {
+            let rows: String = rows.iter().map(|(key, product)| format!("eu|1|{key}|bb||0|tpr/x|h|s|tags||t|1.0||{product}\n")).collect();
+            std::fs::write(root.join(".build.info"), format!("{head}\n{rows}")).unwrap();
+        };
+
+        assert!(!only_unfinished(&root, "s2"), "no install at all");
+        info(&[("", "s2")]);
+        assert!(only_unfinished(&root, "s2"));
+        info(&[("", "s2"), ("ab", "s1")]);
+        assert!(!only_unfinished(&root, "s2"), "another version");
+        info(&[("ab", "s2")]);
+        assert!(!only_unfinished(&root, "s2"), "finished");
+
+        assert!(!any_in(&root, [d.join("game two"), d.clone()].iter()), "neighbours and the folder around it do not count");
+        assert!(any_in(&root, [root.join("prefix")].iter()));
+        assert!(any_in(&root, [d.join("outside/../game")].iter()), "the same folder, written another way");
+
+        empty(&root).unwrap();
+        assert!(root.is_dir() && is_empty(&root));
+        assert!(outside.join("mine").exists(), "what a link leads to stays");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn paused_downloads_are_listed_first_and_the_last_started_on_top() {
+        let at = |started| Partial { kind: DownloadKind::Install, held: true, error: None, build: String::new(), full: 0, done: 0, started };
+        let (old, new) = (at(1), at(2));
+        let mut list = [("a", false, None), ("b", false, Some(&new)), ("c", true, None), ("d", true, Some(&old)), ("e", true, Some(&new))];
+        list.sort_by_key(|(title, paused, p)| (rank(*paused, *p), *title));
+        assert_eq!(list.map(|l| l.0), ["e", "d", "c", "a", "b"]);
     }
 
     #[test]
@@ -394,7 +471,7 @@ mod tests {
     #[test]
     fn a_new_build_releases_a_held_download() {
         let mut d = BTreeMap::new();
-        d.insert("wow".to_string(), Partial { kind: DownloadKind::Update, held: true, error: None, build: "1".into(), full: 10, done: 5 });
+        d.insert("wow".to_string(), Partial { kind: DownloadKind::Update, held: true, error: None, build: "1".into(), full: 10, done: 5, started: 0 });
         assert!(new_build(&mut d, "wow", "2"));
         assert!(!d["wow"].held);
         assert_eq!(d["wow"].full, 0);

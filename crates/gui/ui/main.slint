@@ -699,6 +699,18 @@ export component MainWindow inherits Window {
     callback close-settings();
     callback settings-changed();
     callback remove-game();
+    // what to do with the files of an unfinished install that is cancelled, or removed from the launcher
+    in property <bool> cancel-open;
+    in property <string> cancel-title;
+    in property <string> cancel-folder;
+    in property <bool> cancel-removes;
+    // the Wine prefix made for that install; empty when there is none that may go
+    in property <string> cancel-prefix;
+    property <bool> cancel-prefix-too;
+    property <bool> cancel-live;
+    changed cancel-open => { if root.cancel-open { root.cancel-prefix-too = false; root.cancel-live = true; } }
+    callback cancel-answer(delete: bool, prefix: bool);
+    callback cancel-dismiss();
     callback start-login();
     callback logout();
     in property <string> about-version;
@@ -806,7 +818,7 @@ export component MainWindow inherits Window {
     changed login-open => { if root.login-open { root.login-live = true; } }
     changed update-popup-open => { if root.update-popup-open { root.update-popup-live = true; } }
     changed changes-open => { if root.changes-open { root.changes-live = true; } }
-    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live || root.changes-live || root.update-popup-live || dl-panel.live;
+    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live || root.cancel-live || root.changes-live || root.update-popup-live || dl-panel.live;
     in property <bool> login-window-mode;
     in property <string> login-url;
     in-out property <string> login-paste;
@@ -1510,6 +1522,28 @@ export component MainWindow inherits Window {
                     Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }
                     Btn { text: "Import all"; primary: true; width: 130px * Fonts.scale; enabled: root.import-rows.length > 0; clicked => { root.import-all(); } }
                 }
+            }
+        }
+    }
+
+    // ===== cancelling an install =====
+    if root.cancel-live: Dialog {
+        open: root.cancel-open; faded-out => { root.cancel-live = false; }
+        heading: "Cancel install"; dialog-width: 540px; dialog-height: 150px + (root.cancel-prefix != "" ? 200px : 130px) * Fonts.scale; close-outside: true;
+        closed => { root.cancel-dismiss(); }
+        VerticalLayout {
+            padding: 22px; spacing: 12px;
+            Text { text: "Delete what " + root.cancel-title + " has downloaded so far?"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; wrap: word-wrap; }
+            Text { text: "Deleting empties " + root.cancel-folder + " and removes the game from the launcher."; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            Text { text: root.cancel-removes ? "Keeping the files only removes the game from the launcher." : "Keeping the files pauses the install, and it can go on later."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            if root.cancel-prefix != "": CheckBox { text: "When deleting, delete its Wine prefix too"; checked <=> root.cancel-prefix-too; }
+            if root.cancel-prefix != "": Text { text: root.cancel-prefix; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 10px; alignment: end;
+                Btn { text: "Back"; width: 90px * Fonts.scale; clicked => { root.cancel-dismiss(); } }
+                Btn { text: "Delete files"; text-color: P.bad; width: 120px * Fonts.scale; clicked => { root.cancel-answer(true, root.cancel-prefix-too); } }
+                Btn { text: "Keep files"; primary: true; width: 120px * Fonts.scale; clicked => { root.cancel-answer(false, false); } }
             }
         }
     }

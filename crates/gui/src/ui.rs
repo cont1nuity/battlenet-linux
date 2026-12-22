@@ -1,5 +1,5 @@
 //! Maps the controller's state onto the Slint window and routes the window's callbacks back to it.
-use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, human_bytes, human_eta, progress_line, PRODUCTS};
+use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, human_bytes, human_eta, progress_line, speeds, time_left, PRODUCTS};
 use crate::chat::{Link, RowKind};
 use crate::{ChangeLine, DlRow, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, LibRow, NewsRow, PanelLicense, PanelRow, ViewVersion, GsVersion, ImportRow, MainWindow, News, AvatarChoice, PackageRow, Social};
 use bnet_core::config::{AfterLaunch, DownloadKind, Launcher, UpdateMode};
@@ -535,6 +535,17 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_gametime_text(ss(gametime));
     }
 
+    // Asking about the files of a cancelled install; the text stays while the dialog fades out.
+    if let Some((name, remove)) = &app.cancel_ask
+        && let Some(g) = app.cfg.games.get(name)
+    {
+        w.set_cancel_title(ss(game_title(app, name, &g.product)));
+        w.set_cancel_folder(ss(g.root.display().to_string()));
+        w.set_cancel_removes(*remove);
+        w.set_cancel_prefix(ss(app.clearable_prefix(name).map(|p| p.display().to_string()).unwrap_or_default()));
+    }
+    w.set_cancel_open(app.cancel_ask.is_some());
+
     // Login dialog
     match &app.login {
         Some(f) => {
@@ -567,21 +578,18 @@ fn upgrade_available(app: &App, lead: &str, product: &str) -> bool {
 /// A running download's bar and line. Once its full size is known the figure is the overall one, across pauses and
 /// restarts; the saved figure stays while the engine reports no bytes (it reports none while it checks files).
 fn download_progress(app: &App, name: &str, st: Option<&GameState>) -> (f32, String) {
-    let speed = download_speed(st);
-    let overall = app.cfg.downloads.get(name).filter(|p| p.full > 0).map(|p| progress_line(p.done, p.full, speed));
+    let speed = st.and_then(|s| speeds(&s.samples)).map(|s| s.0);
+    let flow = st.map(|s| s.flow).unwrap_or_default();
+    let overall = app.cfg.downloads.get(name).filter(|p| p.full > 0).map(|p| progress_line(p.done, p.full, speed, &flow));
     match st.and_then(|s| s.progress) {
-        Some((_, _, bd, bt)) if bt > 0 => overall.unwrap_or_else(|| progress_line(bd, bt, speed)),
+        Some((_, _, bd, bt)) if bd >= bt && flow.files_left > 0 => {
+            let left = time_left(0, None, &flow).map(|s| format!("  {} left", human_eta(s))).unwrap_or_default();
+            (1.0, format!("Writing files...{left}"))
+        }
+        Some((_, _, bd, bt)) if bt > 0 => overall.unwrap_or_else(|| progress_line(bd, bt, speed, &flow)),
         Some((d, t, _, _)) => (overall.map_or(d as f32 / t.max(1) as f32, |o| o.0), format!("Checking files...  {d} / {t}")),
         None => overall.unwrap_or((0.0, "Preparing...".to_string())),
     }
-}
-
-/// Bytes per second over the last few seconds of a download.
-fn download_speed(st: Option<&GameState>) -> Option<f64> {
-    st.and_then(|s| match (s.samples.front(), s.samples.back()) {
-        (Some((t0, b0)), Some((t1, b1))) if t1 > t0 => Some(b1.saturating_sub(*b0) as f64 / t1.duration_since(*t0).as_secs_f64()),
-        _ => None,
-    })
 }
 
 /// The Download Manager: one row per set-up game, by name, so a card stays the same row of the model while it moves
@@ -611,20 +619,27 @@ fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
                 0 => {
                     let value = download_progress(app, n, st).0;
                     row.value = value;
+                    let flow = st.map(|s| s.flow).unwrap_or_default();
+                    let writing = flow.files_left > 0 && st.and_then(|s| s.progress).is_some_and(|(_, _, bd, bt)| bd >= bt);
                     row.status = ss(match st.and_then(|s| s.progress) {
+                        Some(_) if writing => "Writing files…".into(),
                         Some((.., bt)) if bt > 0 => format!("Downloading – {:.0}%", value * 100.0),
                         Some(_) => "Checking files…".into(),
                         None => "Initializing… please wait".into(),
                     });
                     // The overall figure once the full size is known, else what the engine reports.
                     let bytes = saved.filter(|p| p.full > 0).map(|p| (p.done.min(p.full), p.full)).or_else(|| st.and_then(|s| s.progress).filter(|p| p.3 > 0).map(|p| (p.2.min(p.3), p.3)));
-                    let speed = download_speed(st);
+                    let speeds = st.and_then(|s| speeds(&s.samples));
+                    let rate = |s: Option<f64>| ss(s.map_or_else(|| "-".into(), |s| format!("{}/s", human_bytes(s))));
                     row.bytes = ss(bytes.map_or_else(|| "-".into(), |(d, t)| format!("{} / {}", human_bytes(d as f64), human_bytes(t as f64))));
-                    row.speed = ss(speed.map_or_else(|| "-".into(), |s| format!("{}/s", human_bytes(s))));
-                    row.eta = ss(match (bytes, speed) {
-                        (Some((d, t)), Some(s)) if s > 1.0 => format!("{} left", human_eta((t - d) as f64 / s)),
-                        _ => "Calculating".into(),
-                    });
+                    row.speed = rate(speeds.map(|s| s.0).filter(|_| !writing));
+                    row.disk = rate(speeds.map(|s| s.1));
+                    // The engine counts from its last start; what was done before that is on the disk too.
+                    let now = st.and_then(|s| s.progress).map_or(0, |p| p.2);
+                    row.written = ss(bytes.map_or_else(|| "-".into(), |(d, _)| format!("{} written", human_bytes((d.saturating_sub(now) + flow.written) as f64))));
+                    let rest = if writing { Some(0) } else { bytes.map(|(d, t)| t - d) };
+                    let left = rest.and_then(|b| time_left(b, speeds.map(|s| s.0), &flow));
+                    row.eta = ss(left.map_or_else(|| "Calculating".into(), |s| format!("{} left", human_eta(s))));
                 }
                 1 if app.waits_for_game(n) => row.status = "Waiting – close the game first".into(),
                 1 => row.status = ss(format!("Queued – {pct}%")),
@@ -1712,7 +1727,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         }
     });
     on!(on_cancel_update, |a, win| {
-        if let Some(n) = a.selected.clone() {
+        if let Some(n) = a.selected.clone().filter(|n| !a.ask_cancel(n, false)) {
             a.pause(&n);
         }
     });
@@ -1836,21 +1851,16 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         });
     }
     on!(on_remove_game, |a, win| {
-        if let Some(n) = a.selected.clone() {
-            a.pause(&n);
-            let c = &mut a.cfg;
-            c.games.remove(&n);
-            crate::downloads::finished(&mut c.queue, &mut c.downloads, &n);
-            a.cfg.settings.favorites.retain(|f| f != &n);
-            // A download still stopping keeps its state, so its folder stays shut until it has.
-            if a.states.get(&n).is_some_and(|s| s.updating.is_none()) {
-                a.states.remove(&n);
-            }
-            a.selected = None;
-            a.settings = None;
-            a.save();
+        if let Some(n) = a.selected.clone().filter(|n| !a.ask_cancel(n, true)) {
+            a.remove_game(&n);
             win.set_settings_open(false);
         }
+    });
+    on!(on_cancel_answer, |a, win, delete, prefix| {
+        a.cancel_install(delete, prefix);
+    });
+    on!(on_cancel_dismiss, |a, win| {
+        a.cancel_ask = None;
     });
     on!(on_start_login, |a, win| {
         // No game is needed: without one it is the account's login.
