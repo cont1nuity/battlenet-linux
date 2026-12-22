@@ -254,7 +254,8 @@ export component DownloadPanel inherits Rectangle {
     appear := Timer { interval: 16ms; running: false; triggered => { self.running = false; root.shown = true; } }
     leave := Timer { interval: Motion.on ? 240ms : 1ms; running: false; triggered => { self.running = false; root.live = false; } }
     visible: root.live;
-    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down && root.expanded { root.expanded = false; } } }
+    // The page behind it does not scroll.
+    TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down && root.expanded { root.expanded = false; } } scroll-event(e) => { return accept; } }
 
     Rectangle {
         width: 380px;
