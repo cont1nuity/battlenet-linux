@@ -2051,6 +2051,7 @@ impl App {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
                 rt.block_on(async {
                     let remote = bnet_core::fresh::fetch_remote(&region, &product).await?;
+                    bnet_core::fresh::check_installable(&remote).await?;
                     bnet_core::fresh::product_info(&remote).await
                 })
             })();

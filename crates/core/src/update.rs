@@ -9,7 +9,7 @@ use bnet_ngdp::buildinfo::BuildInfoRow;
 use bnet_ngdp::cdn::{CdnClient, Kind};
 use bnet_ngdp::patch::{CdnEntry, PatchClient, VersionEntry};
 use bnet_tact::archive_index::ArchiveIndex;
-use bnet_tact::blte;
+use bnet_tact::blte::{self, KeyRing};
 use bnet_tact::config::{BuildConfig, CdnConfig};
 use bnet_tact::download::DownloadManifest;
 use bnet_tact::encoding::EncodingFile;
@@ -104,10 +104,16 @@ pub async fn status(inst: &Install, game: &Game) -> Result<Status> {
     })
 }
 
-/// The list of the files the game has outside its storage.
-async fn install_manifest(cdn: &CdnClient, bc: &BuildConfig) -> Result<InstallManifest> {
+/// The files the game has outside its storage. Every install and update ends with writing them, so a list that cannot be
+/// used has to stop it before the download.
+pub(crate) async fn install_manifest(cdn: &CdnClient, bc: &BuildConfig, keys: &KeyRing) -> Result<InstallManifest> {
     let key = bc.install.1.context("build config has no install ekey")?;
-    Ok(InstallManifest::parse(&fetch_manifest(cdn, &key).await?)?)
+    let man = InstallManifest::parse(&fetch_manifest(cdn, &key, keys).await?)?;
+    if man.entries.is_empty() {
+        // Avowed and Sea of Thieves name their files in a `build-file-db` instead.
+        bail!("this launcher cannot read this game's list of files yet");
+    }
+    Ok(man)
 }
 
 /// Tags the install was made with, as the manifests name them.
@@ -119,10 +125,17 @@ fn manifest_tag_list(tags: &[bnet_tact::download::Tag]) -> Vec<(String, u16)> {
     tags.iter().map(|t| (t.name.clone(), t.kind)).collect()
 }
 
-pub(crate) async fn fetch_manifest(cdn: &CdnClient, ekey: &Key) -> Result<Vec<u8>> {
+/// The keys for the encrypted parts of a build. Only few games need them, so a ring that cannot be had is an empty one:
+/// what is encrypted then says which key it lacks.
+pub(crate) async fn fetch_keys(cdn: &CdnClient, v: &VersionEntry) -> KeyRing {
+    let Some(hash) = &v.key_ring else { return KeyRing::new() };
+    cdn.fetch_config(hash).await.map(|t| blte::parse_key_ring(&t)).unwrap_or_default()
+}
+
+pub(crate) async fn fetch_manifest(cdn: &CdnClient, ekey: &Key, keys: &KeyRing) -> Result<Vec<u8>> {
     let raw = cdn.fetch(Kind::Data, &hex_key(ekey), false).await?;
     blte::verify_ekey(&raw, ekey)?;
-    Ok(blte::decode(&raw)?)
+    Ok(blte::decode_with(&raw, keys)?)
 }
 
 enum Loc {
@@ -242,10 +255,10 @@ fn build_jobs(locs: &HashMap<Key, Loc>) -> (Vec<Job>, Vec<Key>) {
     (jobs, loose)
 }
 
-async fn plan(inst: &Install, cdn: &CdnClient, (bc, cc): (&BuildConfig, &CdnConfig), row: &BuildInfoRow, storage: &Storage, opts: &Options, rep: Reporter<'_>) -> Result<Plan> {
+async fn plan(inst: &Install, cdn: &CdnClient, (bc, cc, keys): (&BuildConfig, &CdnConfig, &KeyRing), row: &BuildInfoRow, storage: &Storage, opts: &Options, rep: Reporter<'_>) -> Result<Plan> {
     let dl_key = bc.download.1.context("build config has no download ekey")?;
     rep(Event::Log("fetching download manifest".into()));
-    let dl = DownloadManifest::parse(&fetch_manifest(cdn, &dl_key).await?)?;
+    let dl = DownloadManifest::parse(&fetch_manifest(cdn, &dl_key, keys).await?)?;
     let tags = manifest_tag_list(&dl.tags);
     let wanted = Wanted::new(&tags, &requested_tags(row));
     let mut missing: HashMap<Key, u64> = HashMap::new();
@@ -265,7 +278,7 @@ async fn plan(inst: &Install, cdn: &CdnClient, (bc, cc): (&BuildConfig, &CdnConf
         }
     }
     rep(Event::Log(format!("{selected} blobs in build, {} missing locally", missing.len())));
-    let mut locs = if missing.is_empty() { HashMap::new() } else { locate(&inst.root.join("Data").join("indices"), cdn, cc, &missing, opts, rep).await? };
+    let mut locs = if missing.is_empty() { HashMap::new() } else { locate(&crate::install::storage_root(&inst.root).join("indices"), cdn, cc, &missing, opts, rep).await? };
     // Some builds keep the patch manifest only under /patch/, not in an archive or as loose data; it is not needed to run.
     if let Some(p) = bc.patch.filter(|p| matches!(locs.get(p), Some(Loc::Loose))) {
         missing.remove(&p);
@@ -377,6 +390,17 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     if !opts.dry_run && game_running(&inst.root) {
         bail!("the game is running, close it first");
     }
+    if !inst.data_dir().join("shmem").is_file() {
+        let remote = crate::fresh::fetch_remote(&game.region, &game.product).await?;
+        if crate::fresh::product_info(&remote).await?.containerless {
+            install_files(&inst.root, &remote, &requested_tags(&row), opts, rep).await?;
+            if !opts.dry_run {
+                rewrite_build_info(inst, game, &remote.version, &remote.cdn_entry)?;
+                rep(Event::Log(format!("updated to {}", remote.version.versions_name)));
+            }
+            return Ok(());
+        }
+    }
     let cdns = PatchClient::new().cdns(&game.region, &game.product).await?;
     let entry = cdns.iter().find(|c| c.name == game.region).or(cdns.first()).context("no CDN entry")?;
     let cdn = CdnClient::from_entry(entry);
@@ -385,9 +409,10 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     let bc = BuildConfig::parse(&bc_text)?;
     let cc = CdnConfig::parse(&cc_text)?;
 
-    let files = install_manifest(&cdn, &bc).await?;
+    let keys = fetch_keys(&cdn, &remote).await;
+    let files = install_manifest(&cdn, &bc, &keys).await?;
     let storage = Storage::open(&inst.data_dir())?;
-    let plan = plan(inst, &cdn, (&bc, &cc), &row, &storage, opts, rep).await?;
+    let plan = plan(inst, &cdn, (&bc, &cc, &keys), &row, &storage, opts, rep).await?;
     let bytes: u64 = plan.missing.values().sum();
     let in_archives = plan.locs.values().filter(|l| matches!(l, Loc::Archive { .. })).count();
     rep(Event::Log(format!(
@@ -433,7 +458,7 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     }
 
     save_configs(inst, &remote, &bc_text, &cc_text)?;
-    write_files(inst, &cdn, &bc, todo, opts, &mut prog, rep).await?;
+    write_files(inst, &cdn, (&bc, &keys), todo, opts, &mut prog, rep).await?;
     rewrite_build_info(inst, game, &remote, entry)?;
     rep(Event::Log(format!("updated to {}", remote.versions_name)));
     Ok(())
@@ -441,7 +466,7 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
 
 fn save_configs(inst: &Install, v: &VersionEntry, bc: &str, cc: &str) -> Result<()> {
     for (hash, text) in [(&v.build_config, bc), (&v.cdn_config, cc)] {
-        let p = inst.root.join("Data").join("config").join(&hash[0..2]).join(&hash[2..4]).join(hash);
+        let p = crate::install::storage_root(&inst.root).join("config").join(&hash[0..2]).join(&hash[2..4]).join(hash);
         std::fs::create_dir_all(p.parent().unwrap())?;
         std::fs::write(p, text)?;
     }
@@ -459,8 +484,8 @@ fn rewrite_build_info(inst: &Install, game: &Game, v: &VersionEntry, cdn: &CdnEn
     row.cdn_hosts = cdn.hosts.clone();
     row.cdn_servers = cdn.servers.clone();
     let path = inst.root.join(".build.info");
-    // The install folder itself may be read-only (Battle.net installs on NTFS often are), so the backup goes into Data.
-    let _ = std::fs::copy(&path, inst.root.join("Data").join(".build.info.bnr-bak"));
+    // The install folder itself may be read-only (Battle.net installs on NTFS often are), so the backup goes to the storage.
+    let _ = std::fs::copy(&path, crate::install::storage_root(&inst.root).join(".build.info.bnr-bak"));
     write_replace(&path, info.render().as_bytes())?;
     Ok(())
 }
@@ -491,7 +516,7 @@ fn holds(path: &Path, ckey: &Key) -> bool {
 }
 
 /// Finds `rel` under `base` ignoring case in each component, so Windows-style duplicates map to one file.
-fn resolve_case(base: &Path, rel: &str) -> PathBuf {
+pub(crate) fn resolve_case(base: &Path, rel: &str) -> PathBuf {
     let mut cur = base.to_path_buf();
     for comp in rel.split('\\').filter(|c| !c.is_empty()) {
         let found = std::fs::read_dir(&cur).ok().and_then(|rd| {
@@ -512,14 +537,14 @@ fn stale_files<'a>(inst: &Install, game: &Game, man: &'a InstallManifest, row: &
 }
 
 /// Writes the loose files next to the CASC data.
-async fn write_files(inst: &Install, cdn: &CdnClient, bc: &BuildConfig, todo: Vec<(PathBuf, &InstallEntry)>, opts: &Options, prog: &mut Prog, rep: Reporter<'_>) -> Result<()> {
+async fn write_files(inst: &Install, cdn: &CdnClient, (bc, keys): (&BuildConfig, &KeyRing), todo: Vec<(PathBuf, &InstallEntry)>, opts: &Options, prog: &mut Prog, rep: Reporter<'_>) -> Result<()> {
     if todo.is_empty() {
         return Ok(());
     }
     rep(Event::Log(format!("{} loose files to write, fetching encoding table", todo.len())));
     prog.report(cdn, rep);
     let storage = Storage::open(&inst.data_dir())?;
-    let enc = EncodingFile::parse(&fetch_manifest(cdn, &bc.encoding.1).await?)?;
+    let enc = EncodingFile::parse(&fetch_manifest(cdn, &bc.encoding.1, keys).await?)?;
     for (path, e) in todo {
         check_cancel(opts)?;
         let started = Instant::now();
@@ -530,7 +555,7 @@ async fn write_files(inst: &Install, cdn: &CdnClient, bc: &BuildConfig, todo: Ve
         } else {
             cdn.fetch(Kind::Data, &hex_key(ekey), false).await?.to_vec()
         };
-        let data = blte::decode(&raw)?;
+        let data = blte::decode_with(&raw, keys)?;
         if <[u8; 16]>::from(Md5::digest(&data)) != e.ckey {
             bail!("{}: decoded content does not match its content key", e.name);
         }
@@ -547,29 +572,38 @@ async fn write_files(inst: &Install, cdn: &CdnClient, bc: &BuildConfig, todo: Ve
     Ok(())
 }
 
-/// Installs a containerless product: the install manifest's files are fetched and written as plain files under `root`.
+/// Installs or updates a containerless product: the install manifest's files are plain files under `root`. Those already
+/// there are kept, so an interrupted install goes on where it stopped.
 pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, tags: &[String], opts: &Options, rep: Reporter<'_>) -> Result<()> {
     let cdn = &remote.cdn;
-    let man = install_manifest(cdn, &remote.bc).await?;
+    let man = install_manifest(cdn, &remote.bc, &remote.keys).await?;
     let mtags = manifest_tag_list(&man.tags);
     let wanted = Wanted::new(&mtags, tags);
-    let enc = EncodingFile::parse(&fetch_manifest(cdn, &remote.bc.encoding.1).await?)?;
+    let enc = EncodingFile::parse(&fetch_manifest(cdn, &remote.bc.encoding.1, &remote.keys).await?)?;
     // One blob per file.
     let mut files: HashMap<Key, Vec<(PathBuf, Key)>> = HashMap::new();
     let mut missing: HashMap<Key, u64> = HashMap::new();
     for e in man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t))) {
         let (_, ekeys) = enc.ekeys_for_ckey(&e.ckey).with_context(|| format!("{} not in encoding", e.name))?;
         let ekey = *ekeys.first().context("empty ekey list")?;
-        files.entry(ekey).or_default().push((resolve_case(root, &e.name), e.ckey));
+        check_cancel(opts)?;
+        let path = resolve_case(root, &e.name);
+        if holds(&path, &e.ckey) {
+            continue;
+        }
+        files.entry(ekey).or_default().push((path, e.ckey));
         missing.insert(ekey, e.size);
     }
     rep(Event::Log(format!("{} files, {:.1} MiB", missing.len(), missing.values().sum::<u64>() as f64 / 1048576.0)));
+    if missing.is_empty() || opts.dry_run {
+        return Ok(());
+    }
     let cache = root.join(".bnr-cache");
     let locs = locate(&cache, cdn, &remote.cc, &missing, opts, rep).await?;
     let plan = Plan { missing, locs, selected: 0 };
     let mut prog = Prog::new(&plan);
     fetch_all(cdn, &plan, opts, &mut prog, rep, |ekey, blob| {
-        let data = blte::decode(blob)?;
+        let data = blte::decode_with(blob, &remote.keys)?;
         let sum = <[u8; 16]>::from(Md5::digest(&data));
         let targets = files.get(ekey).map(Vec::as_slice).unwrap_or(&[]);
         for (path, ckey) in targets {

@@ -292,7 +292,7 @@ fn agent_installs(prefix: &Path, log: &mut dyn FnMut(String)) -> Vec<(PathBuf, V
     out
 }
 
-/// Writes the rows of `i.missing` into its `.build.info`, once; the old file is kept in `Data/.build.info.bnr-bak`.
+/// Writes the rows of `i.missing` into its `.build.info`, once; the old file is kept as `.build.info.bnr-bak` in the storage folder.
 pub fn restore_rows(i: &Imported) -> anyhow::Result<()> {
     let path = i.root.join(".build.info");
     let mut info = BuildInfo::read(&path)?;
@@ -303,7 +303,7 @@ pub fn restore_rows(i: &Imported) -> anyhow::Result<()> {
         }
     }
     if info.rows.len() > before {
-        let _ = std::fs::copy(&path, i.root.join("Data").join(".build.info.bnr-bak"));
+        let _ = std::fs::copy(&path, crate::install::storage_root(&i.root).join(".build.info.bnr-bak"));
         crate::update::write_replace(&path, info.render().as_bytes())?;
     }
     Ok(())

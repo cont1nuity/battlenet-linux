@@ -32,6 +32,8 @@ pub enum Error {
     InvalidMagic { expected: &'static str },
     #[error("unsupported BLTE encoding mode {mode:#04x}")]
     Unsupported { mode: u8 },
+    #[error("encrypted with key {0:016X}, which this launcher did not get; Blizzard most likely gives it only to accounts that own the game")]
+    Encrypted(u64),
     #[error("unsupported {what} version {version}")]
     UnsupportedVersion { what: &'static str, version: u8 },
     #[error("BLTE chunk {index} checksum mismatch")]
