@@ -175,6 +175,23 @@ pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<s
     cmd.spawn().context("starting the game")
 }
 
+/// Waits until the game that `child` started has ended: its own programs are gone for `quiet`, as one of them may only
+/// start the next. Proton can stay longer, until every other program in the Wine prefix has ended, the Battle.net app
+/// included. It is left alone: another version of the game may be starting beside it.
+pub fn wait(game: &Game, child: &mut std::process::Child, quiet: std::time::Duration) -> std::io::Result<()> {
+    let dir = Install::open(&game.root).map_or_else(|_| game.root.clone(), |i| i.play_dir(&game.product));
+    let mut last_seen = None;
+    while child.try_wait()?.is_none() {
+        if crate::update::program_running(&game.root, &dir) {
+            last_seen = Some(std::time::Instant::now());
+        } else if last_seen.is_some_and(|t| t.elapsed() >= quiet) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +242,39 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "should stop on SIGTERM without waiting for the grace period");
         assert!(child.wait().is_ok());
         assert!(!crate::update::game_running(&game.root));
+    }
+
+    #[test]
+    fn a_game_has_ended_when_only_proton_is_left() {
+        use crate::config::{Game, Launcher};
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("Fake Root_9c1e");
+        for (dir, product) in [("_retail_", "wow"), ("_classic_", "wow_classic")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(".flavor.info"), format!("Product Flavor!STRING:0\n{product}\n")).unwrap();
+        }
+        std::fs::write(root.join(".build.info"), "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0\neu|1|aa|bb||0|tpr/wow|h|s|tags||t|1.0||wow\n").unwrap();
+        assert_eq!(Install::open(&root).unwrap().play_dir("wow"), root.join("_retail_"));
+        std::fs::copy("/usr/bin/sleep", root.join("_retail_/Game.exe")).unwrap();
+        let game = Game { product: "wow".into(), root: root.clone(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None };
+        let bash = |script: &str| std::process::Command::new("bash").args(["-c", script, "proton", "/games/Fake Root_9c1e/_retail_/Launcher.exe"]).current_dir(root.join("_retail_")).spawn().unwrap();
+
+        // Proton has the game's path as an argument. The launcher in it starts the game by its bare name and closes;
+        // two seconds later the game ends, and Proton stays.
+        let mut child = bash(r"(exec -a Game.exe ./Game.exe 2) & (exec -a 'Z:\Fake Root_9c1e\_retail_\Launcher.exe' sleep 0.3); wait; sleep 60; true");
+        let mut other = bash(r"exec -a 'Z:\Fake Root_9c1e\_classic_\WowClassic.exe' sleep 60");
+        let t = std::time::Instant::now();
+        wait(&game, &mut child, std::time::Duration::from_secs(1)).unwrap();
+        let took = t.elapsed().as_secs_f32();
+        assert!((2.4..10.0).contains(&took), "{took}");
+        assert!(child.try_wait().unwrap().is_none() && other.try_wait().unwrap().is_none(), "nothing is stopped");
+
+        assert!(crate::update::game_running(&root), "the other version");
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(!crate::update::game_running(&root), "only Proton is left");
+        stop_game(&game, std::time::Duration::from_secs(5)).unwrap();
+        assert!(child.wait().is_ok());
     }
 
     #[test]

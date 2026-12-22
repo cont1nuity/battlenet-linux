@@ -25,7 +25,7 @@ pub(crate) enum Msg {
     Started,
     /// Another start of the launcher asked for this one's window.
     ShowWindow,
-    Exited(String, Result<String, String>),
+    Exited(String, Result<(), String>),
     LoginDone(String, Result<(), String>),
     WindowFailed(String),
     Account(String, Result<Option<String>, String>),
@@ -629,15 +629,16 @@ impl App {
                 login::note_chat(&format!("no fresh game login, using the saved one: {e:#}"));
             }
             login::keep_license_apart(&game, &name);
-            let child = launch::start(&game, &[], Some(&log_path));
-            let r = match child {
+            match launch::start(&game, &[], Some(&log_path)) {
                 Ok(mut c) => {
                     send(Msg::Started);
-                    c.wait().map(|s| format!("{s}, log: {}", log_path.display())).map_err(|e| e.to_string())
+                    let r = launch::wait(&game, &mut c, Duration::from_secs(10)).map_err(|e| e.to_string());
+                    send(Msg::Exited(name, r));
+                    // Proton may outlive the game; it is still ours to collect when it ends.
+                    let _ = c.wait();
                 }
-                Err(e) => Err(format!("{e:#}")),
-            };
-            send(Msg::Exited(name, r));
+                Err(e) => send(Msg::Exited(name, Err(format!("{e:#}")))),
+            }
         });
     }
 
