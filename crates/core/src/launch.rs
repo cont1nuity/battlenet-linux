@@ -90,6 +90,11 @@ pub fn open_with_desktop(target: impl AsRef<std::ffi::OsStr>) {
     let _ = cmd.spawn();
 }
 
+/// The id in umu's `GAMEID` (`umu-<id>`), read as umu does: Proton names the window class `steam_app_<id>` by it.
+fn game_id(gameid: &str) -> &str {
+    gameid.strip_prefix("umu-").filter(|id| !id.is_empty() && id.chars().all(|c| c.is_alphanumeric() || c == '_')).unwrap_or("0")
+}
+
 pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: Vec<String>) -> Result<std::process::Command> {
     let prefix = game.prefix.clone().context("no prefix configured for this game (bnet-client add --prefix ...)")?;
     let runtime = pick_runtime(game.runtime.as_deref())?;
@@ -98,6 +103,9 @@ pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: V
     s.cwd = cwd;
     s.args = args.into_iter().map(Into::into).collect();
     s.env = game.env.iter().map(|(k, v)| (k.into(), v.into())).collect();
+    if let Some(v) = game.env.get("GAMEID").filter(|v| !v.is_empty()) {
+        s.game_id = game_id(v).into();
+    }
     let mut cmd = match game.launcher {
         Launcher::Proton => s.command(),
         Launcher::Umu => {
@@ -105,7 +113,7 @@ pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: V
             c.arg(&s.exe).args(&s.args);
             c.env("WINEPREFIX", &s.prefix);
             c.env("PROTONPATH", &s.runtime.dir);
-            c.env("GAMEID", "umu-0");
+            c.env("GAMEID", "umu-default");
             for (k, v) in &s.env {
                 c.env(k, v);
             }
@@ -190,6 +198,15 @@ mod tests {
         assert_eq!(without_dir(&near, dir).unwrap(), near);
         let only = std::env::join_paths(["/tmp/.mount_abc/usr/lib"]).unwrap();
         assert_eq!(without_dir(&only, dir), None);
+    }
+
+    #[test]
+    fn gameid_is_read_as_umu_reads_it() {
+        assert_eq!(game_id("umu-default"), "default");
+        assert_eq!(game_id("umu-1234"), "1234");
+        for none in ["umu-", "1234", "umu-a b"] {
+            assert_eq!(game_id(none), "0", "{none}");
+        }
     }
 
     #[test]
