@@ -562,7 +562,7 @@ mod tests {
         std::fs::write(cache.join("version-fenris-12"), versions(new)).unwrap();
         let config = r#"{"platform":{"win":{"config":{"binaries":{"game":{"launch_arguments":["-sso","-launch"],"relative_path":"Diablo IV.exe"}}}}}}"#;
         std::fs::write(cache.join("f5/e8").join(new), config).unwrap();
-        let game = |product: &str| Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: Some(d.path().into()), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec!["-mine".into()], env: Default::default(), install: None, update_mode: None };
+        let game = |product: &str| Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: Some(d.path().into()), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec!["-mine".into()], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None };
         let mut cfg = Config::default();
         cfg.games.insert("diablo-iv".into(), game("fenris"));
         cfg.games.insert("wow".into(), game("wow"));

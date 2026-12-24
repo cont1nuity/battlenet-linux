@@ -10,8 +10,7 @@ const BASE: &str = "https://blzprofile.akamaized.net";
 const SIZE: u32 = 96;
 
 fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("bnet-client").join("avatars"))
+    crate::controller::cache_dir("avatars")
 }
 
 /// Avatar id to the name of its picture, from the list's `avatarHashes`.

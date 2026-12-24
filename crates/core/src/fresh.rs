@@ -2,14 +2,16 @@
 //! and `.build.info`, then run the normal update.
 use crate::config::Game;
 use crate::install::Install;
+use crate::select::Wanted;
 use crate::update::{self, Event, Options, Reporter, fetch_manifest};
 use anyhow::{Context, Result, bail};
-use bnet_ngdp::buildinfo::{BuildInfo, BuildInfoRow};
+use bnet_ngdp::buildinfo::{BuildInfo, BuildInfoRow, tag_groups};
 use bnet_ngdp::cdn::CdnClient;
 use bnet_ngdp::patch::{CdnEntry, PatchClient, VersionEntry};
 use bnet_tact::blte::KeyRing;
 use bnet_tact::config::{BuildConfig, CdnConfig};
 use bnet_tact::download::DownloadManifest;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// One product's current build as the patch server and CDN describe it.
@@ -37,9 +39,9 @@ pub async fn fetch_remote(region: &str, product: &str) -> Result<Remote> {
     Ok(Remote { version, cdn_entry, cdn, bc_text, cc_text, bc, cc, keys })
 }
 
-pub async fn download_manifest(r: &Remote) -> Result<DownloadManifest> {
+async fn download_manifest(r: &Remote, storage: Option<&bnet_casc::Storage>) -> Result<DownloadManifest> {
     let key = r.bc.download.1.context("build config has no download ekey")?;
-    Ok(DownloadManifest::parse(&fetch_manifest(&r.cdn, &key, &r.keys).await?)?)
+    Ok(DownloadManifest::parse(&fetch_manifest(&r.cdn, &key, &r.keys, storage).await?)?)
 }
 
 /// What the product's own configuration says about installing it on Windows.
@@ -63,7 +65,7 @@ pub struct ProductInfo {
     pub packages: Vec<Package>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Package {
     pub id: String,
     pub title: String,
@@ -110,9 +112,27 @@ impl ProductInfo {
     }
 }
 
-/// Fails for a game whose files this launcher cannot install.
-pub async fn check_installable(r: &Remote) -> Result<()> {
-    update::install_manifest(&r.cdn, &r.bc, &r.keys).await.map(drop)
+/// The game's configuration, with the languages it really comes in, and the tags of its files. Fails for a game whose
+/// files this launcher cannot install.
+pub async fn installable(r: &Remote) -> Result<(ProductInfo, Vec<(String, u16)>)> {
+    let man = update::install_manifest(&r.cdn, &r.bc, &r.keys).await?;
+    let tags: Vec<_> = man.tags.into_iter().map(|t| (t.name, t.kind)).collect();
+    let mut info = product_info(r).await?;
+    info.locales = offered_locales(info.locales, &tags);
+    Ok((info, tags))
+}
+
+/// The languages of the configuration that the files have too, or those of the files if it names none of them. Warcraft
+/// Rumble lists enGB without having it, Cyberpunk 2077 lists nothing.
+pub(crate) fn offered_locales(mut listed: Vec<String>, manifest: &[(String, u16)]) -> Vec<String> {
+    let has: Vec<&String> = manifest.iter().map(|(t, _)| t).filter(|t| is_locale(t)).collect();
+    if !has.is_empty() {
+        listed.retain(|l| has.contains(&l));
+        if listed.is_empty() {
+            listed = has.into_iter().cloned().collect();
+        }
+    }
+    listed
 }
 
 pub async fn product_info(r: &Remote) -> Result<ProductInfo> {
@@ -129,9 +149,29 @@ fn is_folder_name(s: &str) -> bool {
     !s.contains('\\') && matches!(Path::new(s).components().collect::<Vec<_>>()[..], [std::path::Component::Normal(c)] if c == s)
 }
 
-fn is_locale(t: &str) -> bool {
+pub(crate) fn is_locale(t: &str) -> bool {
     let b = t.as_bytes();
     b.len() == 4 && b[..2].iter().all(u8::is_ascii_lowercase) && b[2..].iter().all(u8::is_ascii_uppercase)
+}
+
+/// The language to use of the `available` ones: the system's or the closest to it, else English.
+pub fn default_locale(available: &[String]) -> String {
+    let system = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty())).unwrap_or_default();
+    closest_locale(available, &system)
+}
+
+/// `system` is written as in `LANG` ("en_GB.UTF-8"). The closest is the same language of another country.
+fn closest_locale(available: &[String], system: &str) -> String {
+    let own = system.split(['.', '@']).next().unwrap_or_default().replace('_', "");
+    let language = own.get(..2).unwrap_or("en");
+    let find = |f: &dyn Fn(&str) -> bool| available.iter().find(|l| f(l));
+    find(&|l| l == own).or_else(|| find(&|l| l.starts_with(language))).or_else(|| find(&|l| l == "enUS")).or(available.first()).cloned().unwrap_or_else(|| "enUS".into())
+}
+
+/// A copy of a tag group for the `kind` ("text" or "speech") of another language.
+pub(crate) fn in_language(group: &str, locale: &str, kind: &str) -> String {
+    let keep = |t: &&str| !is_locale(t.trim_end_matches('?')) && !["text", "speech"].contains(&t.trim_end_matches('?'));
+    group.split_whitespace().filter(keep).chain([locale, kind]).collect::<Vec<_>>().join(" ")
 }
 
 /// The tags to install: the product's Windows tags, the chosen locale and region, and for every other kind of
@@ -172,40 +212,120 @@ pub fn choose_tags(manifest: &[(String, u16)], platform_tags: &[String], skip: &
     Ok(req)
 }
 
+/// Whether another language can be spoken than written.
+pub fn has_own_speech(manifest: &[(String, u16)], locales: &[String]) -> bool {
+    locales.len() > 1 && manifest.iter().any(|(t, _)| t == "speech")
+}
+
+/// One group of tags, or two when another language is spoken than written.
+fn install_tags(tags: Vec<String>, locale: &str, speech: Option<&str>) -> String {
+    let all = tags.join(" ");
+    match speech.filter(|s| *s != locale && tags.iter().any(|t| t == "speech")) {
+        Some(s) => format!("{}:{}", in_language(&all, locale, "text"), in_language(&all, s, "speech")),
+        None => all,
+    }
+}
+
+/// Fails when leaving out `skip_packages` leaves nothing of a kind of content: `.build.info` cannot say "none of it",
+/// and a kind it does not name is downloaded whole.
+pub fn check_choice(manifest: &[(String, u16)], packages: &[Package], skip_packages: &[String]) -> Result<()> {
+    let left_out = |tag: &String| packages.iter().any(|p| skip_packages.contains(&p.id) && p.tags.contains(tag));
+    let gone = |kind: u16| kind & crate::select::OPTIONAL_KIND == 0 && manifest.iter().filter(|(_, k)| *k == kind).all(|(t, _)| left_out(t));
+    if manifest.iter().any(|(_, k)| gone(*k)) {
+        bail!("choose at least one part of the game");
+    }
+    Ok(())
+}
+
+/// The `.build.info` tags of an install without the packages of `skip_packages` (by id).
+pub fn pick_tags(manifest: &[(String, u16)], info: &ProductInfo, region: &str, locale: &str, speech: Option<&str>, skip_packages: &[String]) -> Result<String> {
+    check_choice(manifest, &info.packages, skip_packages)?;
+    let (skipped, ticked): (Vec<&Package>, Vec<&Package>) = info.packages.iter().partition(|p| skip_packages.contains(&p.id));
+    let skip: Vec<String> = skipped.iter().flat_map(|p| p.tags.clone()).collect();
+    let mut tags = choose_tags(manifest, &info.tags, &skip, region, locale)?;
+    let optional = |t: &&String| manifest.iter().any(|(n, k)| n == *t && k & crate::select::OPTIONAL_KIND != 0);
+    tags.extend(ticked.iter().flat_map(|p| &p.tags).filter(optional).cloned());
+    Ok(install_tags(tags, locale, speech))
+}
+
+/// How large the files of a game are, by their tags.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FileSizes {
+    pub tags: Vec<(String, u16)>,
+    /// For every set of tags some file has: the bytes of its files, and of those not on the disk yet.
+    pub sizes: Vec<(Vec<bool>, (u64, u64))>,
+}
+
+impl FileSizes {
+    /// `root` is the install folder, if there is one yet, and `installed` the `.build.info` tags it has of the game.
+    pub async fn fetch(r: &Remote, info: &ProductInfo, root: Option<&Path>, installed: Option<&str>) -> Result<Self> {
+        let data = root.map(|r| r.join(&info.storage).join("data")).filter(|d| d.join("shmem").is_file());
+        let mut sizes: HashMap<Vec<bool>, (u64, u64)> = HashMap::new();
+        let mut add = |tags: Vec<bool>, size: u64, there: bool| {
+            let s = sizes.entry(tags).or_default();
+            s.0 += size;
+            s.1 += if there { 0 } else { size };
+        };
+        let named = |tags: &[bnet_tact::download::Tag]| tags.iter().map(|t| (t.name.clone(), t.kind)).collect::<Vec<_>>();
+        let tags;
+        if info.containerless && data.is_none() {
+            let man = update::install_manifest(&r.cdn, &r.bc, &r.keys).await?;
+            tags = named(&man.tags);
+            let now = installed.map(|i| Wanted::new(&tags, &tag_groups(i)));
+            for e in &man.entries {
+                // shortcut: files a newer version changes are not counted, hash them if the size shown is too far off
+                let there = match &now {
+                    Some(n) => n.accepts(|t| man.entry_has_tag(e, t)),
+                    None => root.is_some_and(|r| has_file(r, &e.name, e.size)),
+                };
+                add(man.tags_of(e), e.size, there);
+            }
+        } else {
+            let storage = data.map(|d| bnet_casc::Storage::open(&d)).transpose()?;
+            let dl = download_manifest(r, storage.as_ref()).await?;
+            tags = named(&dl.tags);
+            for e in &dl.entries {
+                add(dl.tags_of(e), e.size, storage.as_ref().is_some_and(|s| s.contains(&e.ekey)));
+            }
+        }
+        Ok(FileSizes { tags, sizes: sizes.into_iter().collect() })
+    }
+
+    /// Bytes of all files that the `.build.info` tags `tags` install, and of those that are not on the disk yet.
+    pub fn size(&self, tags: &str) -> (u64, u64) {
+        let wanted = Wanted::new(&self.tags, &tag_groups(tags));
+        let has = |set: &[bool], tag: &str| self.tags.iter().position(|(n, _)| n == tag).is_some_and(|i| set[i]);
+        self.sizes.iter().filter(|(set, _)| wanted.accepts(|t| has(set, t))).fold((0, 0), |sum, (_, s)| (sum.0 + s.0, sum.1 + s.1))
+    }
+}
+
+/// Whether an interrupted install has this file already, by its size: the install itself checks the content.
+fn has_file(root: &Path, name: &str, size: u64) -> bool {
+    std::fs::metadata(update::resolve_case(root, name)).is_ok_and(|m| m.is_file() && m.len() == size)
+}
+
+/// Free space that a download of `bytes` asks for: a little more, for the storage's own index and the like.
+pub fn space_needed(bytes: u64) -> u64 {
+    bytes + bytes / 20
+}
+
 /// What an install would fetch.
 pub struct Offer {
     pub info: ProductInfo,
     pub version: String,
-    pub tags: Vec<String>,
+    /// As in `.build.info`.
+    pub tags: String,
+    /// Of the files that are not in the install folder yet.
     pub bytes: u64,
-    pub files: usize,
 }
 
-/// `skip_packages` are ids of optional packages left out.
-pub async fn offer(remote: &Remote, region: &str, locale: &str, skip_packages: &[String]) -> Result<Offer> {
+/// `root` is the install folder, `skip_packages` are ids of optional packages left out.
+pub async fn offer(remote: &Remote, root: Option<&Path>, region: &str, locale: &str, speech: Option<&str>, skip_packages: &[String]) -> Result<Offer> {
     let info = product_info(remote).await?;
-    let man = update::install_manifest(&remote.cdn, &remote.bc, &remote.keys).await?;
-    let skip: Vec<String> = info.packages.iter().filter(|p| skip_packages.contains(&p.id)).flat_map(|p| p.tags.clone()).collect();
-    if info.containerless {
-        let mtags: Vec<(String, u16)> = man.tags.iter().map(|t| (t.name.clone(), t.kind)).collect();
-        let tags = choose_tags(&mtags, &info.tags, &skip, region, locale)?;
-        let wanted = crate::select::Wanted::new(&mtags, &tags);
-        let sel: Vec<_> = man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t))).collect();
-        let bytes = sel.iter().map(|e| e.size).sum();
-        return Ok(Offer { info, version: remote.version.versions_name.clone(), tags, bytes, files: sel.len() });
-    }
-    let dl = download_manifest(remote).await?;
-    let mtags: Vec<(String, u16)> = dl.tags.iter().map(|t| (t.name.clone(), t.kind)).collect();
-    let tags = choose_tags(&mtags, &info.tags, &skip, region, locale)?;
-    let wanted = crate::select::Wanted::new(&mtags, &tags);
-    let (mut bytes, mut files) = (0u64, 0usize);
-    for e in &dl.entries {
-        if wanted.accepts(|t| dl.entry_has_tag(e, t)) {
-            bytes += e.size;
-            files += 1;
-        }
-    }
-    Ok(Offer { info, version: remote.version.versions_name.clone(), tags, bytes, files })
+    let files = FileSizes::fetch(remote, &info, root, None).await?;
+    let tags = pick_tags(&files.tags, &info, region, locale, speech, skip_packages)?;
+    let (_, bytes) = files.size(&tags);
+    Ok(Offer { info, version: remote.version.versions_name.clone(), tags, bytes })
 }
 
 /// Free bytes on the filesystem holding `dir` (or its nearest existing parent).
@@ -219,7 +339,7 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     line.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024)
 }
 
-fn render_row(game: &Game, remote: &Remote, tags: &[String], complete: bool) -> BuildInfoRow {
+fn render_row(game: &Game, remote: &Remote, tags: &str, complete: bool) -> BuildInfoRow {
     BuildInfoRow {
         branch: game.region.to_lowercase(),
         active: true,
@@ -229,7 +349,7 @@ fn render_row(game: &Game, remote: &Remote, tags: &[String], complete: bool) -> 
         cdn_path: remote.cdn_entry.path.clone(),
         cdn_hosts: remote.cdn_entry.hosts.clone(),
         cdn_servers: remote.cdn_entry.servers.clone(),
-        tags: tags.join(" "),
+        tags: tags.to_string(),
         version: remote.version.versions_name.clone(),
         key_ring: remote.version.key_ring.clone(),
         product: game.product.clone(),
@@ -259,8 +379,11 @@ pub fn new_game(product: &str, root: &Path, region: &str, prefix: Option<std::pa
         exe: if wow { None } else { info.exe.clone() },
         args: if wow { vec![] } else { info.args.clone() },
         env: Default::default(),
-        install: Some(choice),
         update_mode: None,
+        locale: Some(choice.locale.clone()),
+        speech: choice.speech.clone().or(Some(choice.locale.clone())),
+        install: Some(choice),
+        modify: None,
     }
 }
 
@@ -294,19 +417,20 @@ fn make_version_folder(inst: &Install, product: &str, subfolder: &str) -> Result
 }
 
 /// Installs `game.product` into `game.root`, or finishes an install that was interrupted.
-pub async fn install(game: &Game, locale: &str, skip_packages: &[String], opts: &Options, rep: Reporter<'_>) -> Result<()> {
+pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &Options, rep: Reporter<'_>) -> Result<()> {
     let existing = Install::open(&game.root).ok().and_then(|i| i.info.product(&game.product).cloned());
     if existing.as_ref().is_some_and(|r| !r.build_key.is_empty()) {
         bail!("{} is already installed in {}", game.product, game.root.display());
     }
     rep(Event::Log(format!("looking up {}", game.product)));
     let remote = fetch_remote(&game.region, &game.product).await?;
-    let offer = offer(&remote, &game.region, locale, skip_packages).await?;
+    let offer = offer(&remote, Some(&game.root), &game.region, &choice.locale, choice.speech.as_deref(), &choice.skip).await?;
     // Warcraft III and StarCraft: Remastered name no folder.
     let name = if offer.info.dirname.is_empty() { crate::catalog::display_name(&game.product) } else { &offer.info.dirname };
-    rep(Event::Log(format!("{name} {}: {} files, {:.1} GiB to download", offer.version, offer.files, offer.bytes as f64 / 1073741824.0)));
-    if !opts.dry_run && let Some(free) = free_space(&game.root) && free < offer.bytes + offer.bytes / 20 {
-        bail!("not enough space in {}: {:.1} GiB needed, {:.1} GiB free", game.root.display(), offer.bytes as f64 / 1073741824.0, free as f64 / 1073741824.0);
+    rep(Event::Log(format!("{name} {}: {:.1} GiB to download", offer.version, offer.bytes as f64 / 1073741824.0)));
+    let needed = space_needed(offer.bytes);
+    if !opts.dry_run && let Some(free) = free_space(&game.root) && free < needed {
+        bail!("not enough space in {}: {:.1} GiB needed, {:.1} GiB free", game.root.display(), needed as f64 / 1073741824.0, free as f64 / 1073741824.0);
     }
     if opts.dry_run {
         return Ok(());
@@ -315,7 +439,7 @@ pub async fn install(game: &Game, locale: &str, skip_packages: &[String], opts: 
     put_row(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, false))?;
 
     if offer.info.containerless {
-        update::install_files(&game.root, &remote, &offer.tags, opts, rep).await?;
+        update::install_files(&game.root, &remote, &tag_groups(&offer.tags), opts, rep).await?;
     } else {
         let inst = Install::open(&game.root)?;
         let data = game.root.join(&offer.info.storage).join("data");
@@ -344,6 +468,18 @@ mod tests {
     }
 
     #[test]
+    fn the_language_is_the_systems_or_the_closest_to_it() {
+        let pick = |available: &[&str], system: &str| closest_locale(&available.iter().map(|l| l.to_string()).collect::<Vec<_>>(), system);
+        assert_eq!(pick(&["deDE", "enUS"], "en_GB.UTF-8"), "enUS", "the same language, not the first one");
+        assert_eq!(pick(&["deDE", "enUS", "enGB"], "en_GB.UTF-8"), "enGB");
+        assert_eq!(pick(&["enUS", "deDE"], "de_AT@euro"), "deDE");
+        assert_eq!(pick(&["deDE", "enUS"], "nl_NL.UTF-8"), "enUS", "none is close");
+        assert_eq!(pick(&["deDE", "enUS"], "C"), "enUS");
+        assert_eq!(pick(&["deDE", "frFR"], ""), "deDE", "no English either");
+        assert_eq!(pick(&[], "de_DE.UTF-8"), "enUS");
+    }
+
+    #[test]
     fn wow_style_tags_pick_windows_64_bit_region_locale_and_both_content_kinds() {
         let m = tags(&[("Windows", 1), ("OSX", 1), ("x86_32", 2), ("x86_64", 2), ("arm64", 2), ("Alternate", 0x4000), ("enUS", 3), ("deDE", 3), ("EU", 4), ("US", 4), ("speech", 5), ("text", 5)]);
         let t = choose_tags(&m, &["Windows".into()], &[], "eu", "enUS").unwrap();
@@ -358,6 +494,39 @@ mod tests {
         // Leaving a package out drops its tags from the choice.
         let t = choose_tags(&m, &["Windows".into()], &["hires".into()], "eu", "enUS").unwrap();
         assert_eq!(t, ["Windows", "enUS", "base", "speech", "text", "lowres"]);
+    }
+
+    #[test]
+    fn only_languages_the_files_have_are_offered() {
+        let offered = |listed: &[&str], files: &[(&str, u16)]| offered_locales(listed.iter().map(|l| l.to_string()).collect(), &tags(files)).join(" ");
+        assert_eq!(offered(&["enUS", "enGB", "deDE"], &[("Win64", 1), ("deDE", 3), ("enUS", 3)]), "enUS deDE");
+        assert_eq!(offered(&[], &[("Windows", 1), ("deDE", 2), ("plPL", 2)]), "deDE plPL");
+        assert_eq!(offered(&["enUS", "deDE"], &[("Windows", 1)]), "enUS deDE", "the files do not say");
+    }
+
+    #[test]
+    fn a_ticked_optional_package_is_installed() {
+        let m = tags(&[("Windows", 1), ("enUS", 3), ("HighRes", 0x4000), ("Alternate", 0x4000)]);
+        let info = ProductInfo { tags: vec!["Windows".into()], packages: vec![Package { id: "hd".into(), title: String::new(), tags: vec!["HighRes".into()], default_checked: false }], ..Default::default() };
+        assert_eq!(pick_tags(&m, &info, "eu", "enUS", None, &[]).unwrap(), "Windows enUS HighRes");
+        assert_eq!(pick_tags(&m, &info, "eu", "enUS", None, &["hd".into()]).unwrap(), "Windows enUS");
+    }
+
+    #[test]
+    fn a_game_of_parts_needs_one_of_them() {
+        // Black Ops Cold War: the packages are all there is, and none is ticked by default.
+        let m = tags(&[("Windows", 1), ("enUS", 3), ("cp", 4), ("mp", 4)]);
+        let part = |t: &str| Package { id: format!("zeus-{t}"), title: String::new(), tags: vec![t.into()], default_checked: false };
+        let info = ProductInfo { tags: vec!["Windows".into()], packages: vec![part("cp"), part("mp")], ..Default::default() };
+        assert!(pick_tags(&m, &info, "eu", "enUS", None, &["zeus-cp".into(), "zeus-mp".into()]).is_err());
+        assert_eq!(pick_tags(&m, &info, "eu", "enUS", None, &["zeus-cp".into()]).unwrap(), "Windows enUS mp");
+    }
+
+    #[test]
+    fn a_spoken_language_of_its_own_makes_two_groups() {
+        let tags = || ["Windows", "enUS", "EU", "speech", "text"].map(String::from).to_vec();
+        assert_eq!(install_tags(tags(), "enUS", Some("enUS")), "Windows enUS EU speech text");
+        assert_eq!(install_tags(tags(), "enUS", Some("deDE")), "Windows EU enUS text:Windows EU deDE speech");
     }
 
     #[test]
@@ -447,7 +616,7 @@ mod tests {
                 let named = serde_json::from_slice::<serde_json::Value>(&raw)?["all"]["config"]["data_dir"].as_str().unwrap_or("Data").trim_end_matches('/').to_string();
                 let info = ProductInfo::parse(&raw)?;
                 let files = update::install_manifest(&remote.cdn, &remote.bc, &remote.keys).await?;
-                offer(&remote, "us", "enUS", &[]).await?;
+                offer(&remote, None, "us", "enUS", None, &[]).await?;
                 anyhow::Ok((info, named, files.entries.into_iter().map(|f| f.name.replace('\\', "/")).collect::<Vec<_>>()))
             };
             let (info, named, files) = match checked.await {
@@ -478,14 +647,14 @@ mod tests {
 
     /// Downloads a small game that is plain files, breaks it and updates it:
     /// `cargo test -p bnet-client plain_files -- --ignored --nocapture`
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore = "downloads a game from Blizzard's servers"]
     async fn a_game_of_plain_files_updates_only_what_changed() {
         let d = tempfile::tempdir().unwrap();
         let remote = fetch_remote("us", "drtl").await.unwrap();
         let info = product_info(&remote).await.unwrap();
         assert!(info.containerless);
-        let game = new_game("drtl", d.path(), "us", None, &info, crate::config::InstallChoice { locale: "enUS".into(), skip: vec![], own_folder: false, own_prefix: false });
+        let game = new_game("drtl", d.path(), "us", None, &info, crate::config::InstallChoice { locale: "enUS".into(), speech: None, skip: vec![], own_folder: false, own_prefix: false });
         let total = std::sync::atomic::AtomicUsize::new(0);
         let rep = |e: Event| match e {
             Event::Log(l) => println!("{l}"),
@@ -493,7 +662,7 @@ mod tests {
             _ => {}
         };
         let opts = Options { dry_run: false, force: false, concurrency: 8, cancel: Default::default(), limiter: crate::throttle::RateLimiter::new(0) };
-        install(&game, "enUS", &[], &opts, &rep).await.unwrap();
+        install(&game, game.install.as_ref().unwrap(), &opts, &rep).await.unwrap();
         let exe = d.path().join(info.exe.unwrap());
         let good = std::fs::read(&exe).unwrap();
         std::fs::write(&exe, "old").unwrap();
@@ -505,6 +674,17 @@ mod tests {
         assert_eq!(total.into_inner(), 1, "files fetched by the update");
         let row = crate::install::read_build_info(d.path()).unwrap().rows[0].clone();
         assert_eq!(row.build_key, remote.version.build_config);
+    }
+
+    #[test]
+    fn an_interrupted_install_has_the_files_of_the_right_size() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("Main")).unwrap();
+        std::fs::write(d.path().join("Main/Game.exe"), "1234").unwrap();
+        assert!(has_file(d.path(), "main\\game.exe", 4), "found whatever the case");
+        assert!(!has_file(d.path(), "main\\game.exe", 5), "another version of it");
+        assert!(!has_file(d.path(), "main\\other.exe", 4));
+        assert!(!has_file(d.path(), "main", std::fs::metadata(d.path().join("Main")).unwrap().len()), "a folder");
     }
 
     #[test]

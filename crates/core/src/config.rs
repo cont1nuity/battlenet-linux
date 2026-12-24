@@ -324,6 +324,15 @@ pub struct Game {
     /// Empty in an older config until `Config::fill_update_modes` sets it from the global switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_mode: Option<UpdateMode>,
+    /// The language of the text picked in the settings, else the system's (see `login::locales_of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    /// The same for what is spoken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech: Option<String>,
+    /// The `.build.info` tags picked in Modify Install, until an update has brought them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modify: Option<String>,
 }
 
 impl Game {
@@ -336,6 +345,9 @@ impl Game {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallChoice {
     pub locale: String,
+    /// The spoken language, if not that of the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech: Option<String>,
     /// Optional packages left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skip: Vec<String>,
@@ -563,7 +575,7 @@ mod tests {
     }
 
     fn game(product: &str, prefix: Option<&str>) -> Game {
-        Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: prefix.map(Into::into), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: BTreeMap::new(), install: None, update_mode: None }
+        Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: prefix.map(Into::into), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: BTreeMap::new(), install: None, update_mode: None, locale: None, speech: None, modify: None }
     }
 
     #[test]
@@ -655,6 +667,9 @@ mod tests {
                 launch_key: None,
                 install: None,
                 update_mode: None,
+                locale: None,
+                speech: None,
+                modify: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },

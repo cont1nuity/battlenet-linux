@@ -21,12 +21,8 @@ static int set_str(HKEY k, const char *name, const char *val) {
     return RegSetValueExA(k, name, 0, REG_SZ, (const BYTE *)val, (DWORD)strlen(val) + 1) == ERROR_SUCCESS;
 }
 
-static int has_value(HKEY k, const char *name) {
-    return RegQueryValueExA(k, name, NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
-}
-
-/* write <code> <REGION> <LOCALE>; token in BNET_CLIENT_TOKEN. LOCALE is only set when missing. */
-static int cmd_write(const char *code, const char *region, const char *locale) {
+/* write <code> <REGION> <text locale> <speech locale>; token in BNET_CLIENT_TOKEN. */
+static int cmd_write(const char *code, const char *region, const char *text, const char *speech) {
     char token[512], path[256];
     if (read_token(token, sizeof token) < 8) { fputs("BNET_CLIENT_TOKEN not set\n", stderr); return 2; }
     DATA_BLOB in = {(DWORD)strlen(token), (BYTE *)token}, ent = {sizeof ENTROPY, (BYTE *)ENTROPY}, out;
@@ -36,8 +32,8 @@ static int cmd_write(const char *code, const char *region, const char *locale) {
     if (RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) != ERROR_SUCCESS) { fputs("registry open failed\n", stderr); return 4; }
     int ok = RegSetValueExA(k, "WEB_TOKEN", 0, REG_BINARY, out.pbData, out.cbData) == ERROR_SUCCESS;
     ok = ok && set_str(k, "REGION", region);
-    if (!has_value(k, "LOCALE")) ok = ok && set_str(k, "LOCALE", locale);
-    if (!has_value(k, "LOCALE_AUDIO")) ok = ok && set_str(k, "LOCALE_AUDIO", locale);
+    ok = ok && set_str(k, "LOCALE", text);
+    ok = ok && set_str(k, "LOCALE_AUDIO", speech);
     RegCloseKey(k);
     LocalFree(out.pbData);
     puts(ok ? "ok" : "failed");
@@ -122,7 +118,7 @@ int main(int argc, char **argv) {
     /* Proton drops the console, so results can also go to the file named by BNET_CLIENT_OUT. */
     char outp[512];
     if (GetEnvironmentVariableA("BNET_CLIENT_OUT", outp, sizeof outp) > 0) freopen(outp, "w", stdout);
-    if (argc == 5 && !strcmp(argv[1], "write")) return cmd_write(argv[2], argv[3], argv[4]);
+    if (argc == 6 && !strcmp(argv[1], "write")) return cmd_write(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 3 && !strcmp(argv[1], "clear")) return cmd_clear(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "check")) return cmd_check(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "export")) return cmd_export(argv[2]);

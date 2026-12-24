@@ -128,8 +128,7 @@ pub(crate) async fn fetch(client: &reqwest::Client, base: &str, slug: &str) -> O
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("bnet-client").join("news"))
+    crate::controller::cache_dir("news")
 }
 
 /// Takes out pictures nobody asked for in two weeks.

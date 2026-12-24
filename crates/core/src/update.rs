@@ -5,7 +5,7 @@ use crate::select::Wanted;
 use crate::throttle::RateLimiter;
 use anyhow::{Context, Result, bail};
 use bnet_casc::Storage;
-use bnet_ngdp::buildinfo::BuildInfoRow;
+use bnet_ngdp::buildinfo::{BuildInfoRow, tag_groups};
 use bnet_ngdp::cdn::{CdnClient, Kind};
 use bnet_ngdp::patch::{CdnEntry, PatchClient, VersionEntry};
 use bnet_tact::archive_index::ArchiveIndex;
@@ -94,13 +94,18 @@ pub async fn remote_version(region: &str, product: &str) -> Result<VersionEntry>
     rows.into_iter().next().with_context(|| format!("no version for {product} in {region}"))
 }
 
+/// The newest build, with nothing left of what Modify Install asked for.
+fn is_current(row: &BuildInfoRow, remote: &VersionEntry, game: &Game) -> bool {
+    row.build_key == remote.build_config && row.cdn_key == remote.cdn_config && game.modify.as_ref().is_none_or(|t| *t == row.tags)
+}
+
 pub async fn status(inst: &Install, game: &Game) -> Result<Status> {
     let row = inst.row(&game.product)?;
     let remote = remote_version(&game.region, &game.product).await?;
     Ok(Status {
         local_version: row.version.clone(),
         remote_version: remote.versions_name.clone(),
-        up_to_date: row.build_key == remote.build_config && row.cdn_key == remote.cdn_config,
+        up_to_date: is_current(row, &remote, game),
     })
 }
 
@@ -108,17 +113,12 @@ pub async fn status(inst: &Install, game: &Game) -> Result<Status> {
 /// used has to stop it before the download.
 pub(crate) async fn install_manifest(cdn: &CdnClient, bc: &BuildConfig, keys: &KeyRing) -> Result<InstallManifest> {
     let key = bc.install.1.context("build config has no install ekey")?;
-    let man = InstallManifest::parse(&fetch_manifest(cdn, &key, keys).await?)?;
+    let man = InstallManifest::parse(&fetch_manifest(cdn, &key, keys, None).await?)?;
     if man.entries.is_empty() {
         // Avowed and Sea of Thieves name their files in a `build-file-db` instead.
         bail!("this launcher cannot read this game's list of files yet");
     }
     Ok(man)
-}
-
-/// Tags the install was made with, as the manifests name them.
-fn requested_tags(row: &BuildInfoRow) -> Vec<String> {
-    row.tag_set()
 }
 
 fn manifest_tag_list(tags: &[bnet_tact::download::Tag]) -> Vec<(String, u16)> {
@@ -132,10 +132,13 @@ pub(crate) async fn fetch_keys(cdn: &CdnClient, v: &VersionEntry) -> KeyRing {
     cdn.fetch_config(hash).await.map(|t| blte::parse_key_ring(&t)).unwrap_or_default()
 }
 
-pub(crate) async fn fetch_manifest(cdn: &CdnClient, ekey: &Key, keys: &KeyRing) -> Result<Vec<u8>> {
-    let raw = cdn.fetch(Kind::Data, &hex_key(ekey), false).await?;
-    blte::verify_ekey(&raw, ekey)?;
-    Ok(blte::decode_with(&raw, keys)?)
+/// `storage` is the game's own, if there is one: it keeps the manifests of the builds it has.
+pub(crate) async fn fetch_manifest(cdn: &CdnClient, ekey: &Key, keys: &KeyRing, storage: Option<&Storage>) -> Result<Vec<u8>> {
+    let decode = |raw: &[u8]| blte::verify_ekey(raw, ekey).and_then(|()| blte::decode_with(raw, keys));
+    if let Some(kept) = storage.and_then(|s| decode(&s.read_blob(ekey).ok()?).ok()) {
+        return Ok(kept);
+    }
+    Ok(decode(&cdn.fetch(Kind::Data, &hex_key(ekey), false).await?)?)
 }
 
 enum Loc {
@@ -257,10 +260,10 @@ fn build_jobs(locs: &HashMap<Key, Loc>) -> (Vec<Job>, Vec<Key>) {
 
 async fn plan(root: &Path, cdn: &CdnClient, (bc, cc, keys): (&BuildConfig, &CdnConfig, &KeyRing), row: &BuildInfoRow, storage: &Storage, opts: &Options, rep: Reporter<'_>) -> Result<Plan> {
     let dl_key = bc.download.1.context("build config has no download ekey")?;
-    rep(Event::Log("fetching download manifest".into()));
-    let dl = DownloadManifest::parse(&fetch_manifest(cdn, &dl_key, keys).await?)?;
+    rep(Event::Log("reading download manifest".into()));
+    let dl = DownloadManifest::parse(&fetch_manifest(cdn, &dl_key, keys, Some(storage)).await?)?;
     let tags = manifest_tag_list(&dl.tags);
-    let wanted = Wanted::new(&tags, &requested_tags(row));
+    let wanted = Wanted::new(&tags, &tag_groups(&row.tags));
     let mut missing: HashMap<Key, u64> = HashMap::new();
     let mut selected = 0usize;
     for e in &dl.entries {
@@ -407,9 +410,12 @@ async fn fetch_all(cdn: &CdnClient, plan: &Plan, opts: &Options, prog: &mut Prog
 }
 
 pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'_>) -> Result<()> {
-    let row = inst.row(&game.product)?.clone();
+    let mut row = inst.row(&game.product)?.clone();
     let remote = remote_version(&game.region, &game.product).await?;
-    let up_to_date = row.build_key == remote.build_config && row.cdn_key == remote.cdn_config;
+    let up_to_date = is_current(&row, &remote, game);
+    if let Some(tags) = &game.modify {
+        row.tags = tags.clone();
+    }
     rep(Event::Log(format!("{}: local {} remote {}", game.product, row.version, remote.versions_name)));
     if up_to_date && !opts.force {
         rep(Event::Log("already up to date".into()));
@@ -430,7 +436,7 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     let data = root.join("data");
     if info.containerless && !data.join("shmem").is_file() {
         let remote = crate::fresh::fetch_remote(&game.region, &game.product).await?;
-        install_files(&inst.root, &remote, &requested_tags(&row), opts, rep).await?;
+        install_files(&inst.root, &remote, &tag_groups(&row.tags), opts, rep).await?;
         if !opts.dry_run {
             rewrite_build_info(inst, game, &root, &remote.version, &remote.cdn_entry)?;
             rep(Event::Log(format!("updated to {}", remote.version.versions_name)));
@@ -511,6 +517,9 @@ fn rewrite_build_info(inst: &Install, game: &Game, root: &Path, v: &VersionEntry
     row.build_key = v.build_config.clone();
     row.cdn_key = v.cdn_config.clone();
     row.version = v.versions_name.clone();
+    if let Some(tags) = &game.modify {
+        row.tags = tags.clone();
+    }
     row.key_ring = v.key_ring.clone();
     row.cdn_path = cdn.path.clone();
     row.cdn_hosts = cdn.hosts.clone();
@@ -563,7 +572,7 @@ pub(crate) fn resolve_case(base: &Path, rel: &str) -> PathBuf {
 fn stale_files<'a>(inst: &Install, game: &Game, man: &'a InstallManifest, row: &BuildInfoRow) -> Vec<(PathBuf, &'a InstallEntry)> {
     let game_dir = inst.play_dir(&game.product);
     let tags = manifest_tag_list(&man.tags);
-    let wanted = Wanted::new(&tags, &requested_tags(row));
+    let wanted = Wanted::new(&tags, &tag_groups(&row.tags));
     let entries = man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t)));
     entries.map(|e| (resolve_case(&game_dir, &e.name), e)).filter(|(path, e)| !holds(path, &e.ckey)).collect()
 }
@@ -575,7 +584,7 @@ async fn write_files(storage: &Storage, cdn: &CdnClient, (bc, keys): (&BuildConf
     }
     rep(Event::Log(format!("{} loose files to write, fetching encoding table", todo.len())));
     prog.report(cdn, rep);
-    let enc = EncodingFile::parse(&fetch_manifest(cdn, &bc.encoding.1, keys).await?)?;
+    let enc = EncodingFile::parse(&fetch_manifest(cdn, &bc.encoding.1, keys, Some(storage)).await?)?;
     for (path, e) in todo {
         check_cancel(opts)?;
         let started = Instant::now();
@@ -605,12 +614,12 @@ async fn write_files(storage: &Storage, cdn: &CdnClient, (bc, keys): (&BuildConf
 
 /// Installs or updates a containerless product: the install manifest's files are plain files under `root`. Those already
 /// there are kept, so an interrupted install goes on where it stopped.
-pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, tags: &[String], opts: &Options, rep: Reporter<'_>) -> Result<()> {
+pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, tags: &[Vec<String>], opts: &Options, rep: Reporter<'_>) -> Result<()> {
     let cdn = &remote.cdn;
     let man = install_manifest(cdn, &remote.bc, &remote.keys).await?;
     let mtags = manifest_tag_list(&man.tags);
     let wanted = Wanted::new(&mtags, tags);
-    let enc = EncodingFile::parse(&fetch_manifest(cdn, &remote.bc.encoding.1, &remote.keys).await?)?;
+    let enc = EncodingFile::parse(&fetch_manifest(cdn, &remote.bc.encoding.1, &remote.keys, None).await?)?;
     // One blob per file.
     let mut files: HashMap<Key, Vec<(PathBuf, Key)>> = HashMap::new();
     let mut missing: HashMap<Key, u64> = HashMap::new();
@@ -821,12 +830,19 @@ mod tests {
         std::fs::write(root.join(".product.db"), &db.0).unwrap();
         std::fs::create_dir_all(root.join("Data")).unwrap();
         let inst = Install::open(root).unwrap();
-        let game = Game { product: "fenris".into(), root: root.into(), region: "us".into(), prefix: None, runtime: None, launcher: crate::config::Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None };
+        let game = Game { product: "fenris".into(), root: root.into(), region: "us".into(), prefix: None, runtime: None, launcher: crate::config::Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None };
         let v = VersionEntry { region: "us".into(), build_config: "cc".into(), cdn_config: "dd".into(), key_ring: None, build_id: 2, versions_name: "2.0".into(), product_config: None };
         let cdn = CdnEntry { name: "us".into(), path: "tpr/fenris".into(), hosts: vec!["h".into()], servers: vec![], config_path: String::new() };
         rewrite_build_info(&inst, &game, &root.join("Data"), &v, &cdn).unwrap();
         let row = Install::open(root).unwrap().row("fenris").unwrap().clone();
         assert_eq!((row.build_key.as_str(), row.cdn_key.as_str(), row.version.as_str()), ("cc", "dd", "2.0"));
+
+        // Picking other languages is an update of its own, done once they are recorded.
+        assert!(is_current(&row, &v, &game));
+        let game = Game { modify: Some("Windows frFR".into()), ..game };
+        assert!(!is_current(&row, &v, &game));
+        rewrite_build_info(&inst, &game, &root.join("Data"), &v, &cdn).unwrap();
+        assert!(is_current(Install::open(root).unwrap().row("fenris").unwrap(), &v, &game));
     }
 
     #[test]
@@ -900,5 +916,55 @@ mod tests {
         std::fs::write(d.path().join("UTILS/LOCALES/KO.PAK"), "").unwrap();
         assert_eq!(resolve_case(d.path(), "Utils\\locales\\ko.pak"), d.path().join("UTILS/LOCALES/KO.PAK"));
         assert_eq!(resolve_case(d.path(), "new\\File.dll"), d.path().join("new/File.dll"));
+    }
+
+    #[tokio::test]
+    async fn a_manifest_the_game_has_is_not_downloaded() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        Storage::create(&data, "c:/x/Data/data").unwrap();
+        let blob: &[u8] = b"BLTE\0\0\0\0Nlist";
+        let key: Key = Md5::digest(blob).into();
+        let mut up = Storage::open(&data).unwrap().begin_update().unwrap();
+        up.append(&key, blob).unwrap();
+        up.commit().unwrap();
+        let storage = Storage::open(&data).unwrap();
+        // Nothing answers there.
+        let cdn = CdnClient::new(vec!["127.0.0.1:1".into()], "tpr/x".into());
+        assert_eq!(fetch_manifest(&cdn, &key, &KeyRing::new(), Some(&storage)).await.unwrap(), b"list");
+    }
+
+    #[tokio::test]
+    async fn a_damaged_manifest_is_downloaded_again() {
+        use std::io::{Read, Write};
+        let blocks: [&[u8]; 2] = [b"Nli", b"Nst"];
+        let mut blob = [b"BLTE".as_slice(), &(12 + 2 * 24u32).to_be_bytes(), &[0x0f, 0, 0, 2]].concat();
+        for b in blocks {
+            blob.extend([3u32.to_be_bytes(), 2u32.to_be_bytes()].concat());
+            blob.extend(Md5::digest(b));
+        }
+        // The key covers the header only.
+        let key: Key = Md5::digest(&blob).into();
+        blob.extend(blocks.concat());
+        let mut damaged = blob.clone();
+        *damaged.last_mut().unwrap() = b'x';
+
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        Storage::create(&data, "c:/x/Data/data").unwrap();
+        let mut up = Storage::open(&data).unwrap().begin_update().unwrap();
+        up.append(&key, &damaged).unwrap();
+        up.commit().unwrap();
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = server.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut c = server.accept().unwrap().0;
+            let _ = c.read(&mut [0; 4096]).unwrap();
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", blob.len()).unwrap();
+            c.write_all(&blob).unwrap();
+        });
+        let cdn = CdnClient::new(vec![host], "tpr/x".into());
+        assert_eq!(fetch_manifest(&cdn, &key, &KeyRing::new(), Some(&Storage::open(&data).unwrap())).await.unwrap(), b"list");
     }
 }
