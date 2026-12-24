@@ -1529,7 +1529,7 @@ export component MainWindow inherits Window {
         VerticalLayout {
             padding: 22px; spacing: 12px;
             Text { text: "Delete what " + root.cancel-title + " has downloaded so far?"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; wrap: word-wrap; }
-            Text { text: "Deleting empties " + root.cancel-folder + " and removes the game from the launcher."; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            Text { text: "Deleting removes the folder " + root.cancel-folder + " and takes the game out of the launcher."; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
             Text { text: root.cancel-removes ? "Keeping the files only removes the game from the launcher." : "Keeping the files pauses the install, and it can go on later."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
             if root.cancel-prefix != "": CheckBox { text: "When deleting, delete its Wine prefix too"; checked <=> root.cancel-prefix-too; }
             if root.cancel-prefix != "": Text { text: root.cancel-prefix; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }

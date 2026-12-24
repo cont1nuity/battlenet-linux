@@ -1423,14 +1423,14 @@ impl App {
                 Msg::ClearFailed(e) => self.error = Some(e),
                 Msg::UpdateDone(n, r) => {
                     let st = self.states.entry(n.clone()).or_default();
-                    // The install was cancelled for good. It counts as stopping until its folder is empty.
+                    // The install was cancelled for good. It counts as stopping until its folder is gone.
                     if let Some((root, prefix)) = st.clear.take() {
                         let send = self.sender();
                         // A game added meanwhile may use the prefix.
                         let prefix = prefix.filter(|p| !self.uses(p, ""));
                         std::thread::spawn(move || {
                             let failed = |dir: &Path, e| send(Msg::ClearFailed(format!("could not delete everything in {}: {e}", dir.display())));
-                            if let Err(e) = dl::empty(&root) {
+                            if let Err(e) = dl::clear(&root) {
                                 failed(&root, e);
                             }
                             if let Some(p) = prefix
@@ -2161,7 +2161,7 @@ impl App {
         self.pump();
     }
 
-    /// The folder of an unfinished install, when all in it came from that install: cancelling may then empty it.
+    /// The folder of an unfinished install, when all in it came from that install: cancelling may then delete it.
     pub(crate) fn clearable(&self, name: &str) -> Option<PathBuf> {
         let game = self.cfg.games.get(name).filter(|g| g.install.as_ref().is_some_and(|c| c.own_folder))?;
         let alone = dl::only_unfinished(&game.root, &game.product) && !self.uses(&game.root, name) && !dl::any_in(&game.root, game.prefix.iter());
