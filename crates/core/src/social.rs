@@ -22,7 +22,6 @@ const SVC_SESSION: u32 = 0x7b37_d770;
 const SVC_WHISPER_LISTENER: [u32; 2] = [0x6261_5e21, 0x2a6f_55f4];
 
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
-const RENEW_EVERY: Duration = Duration::from_secs(15 * 60);
 const MAX_PAGES: usize = 50;
 const PRESENCE_CHUNK: usize = 200;
 /// A refused chunk is asked for again in pieces this big, so one account the service dislikes costs few friends.
@@ -146,6 +145,8 @@ pub enum Event {
     Diag(String),
     /// The connection is gone; it is retried unless the saved login was refused.
     Offline { reason: String, retrying: bool },
+    /// The login to save for the next sign-in, handed out at every one. One made with `GameToken` does not last.
+    SavedLogin(Secret),
     /// The login token the service made for a game, answering `Command::GameToken`.
     GameToken { title: u64, token: Result<Secret, String> },
     /// What the service says about a game account, answering `Command::AccountStatus`.
@@ -239,8 +240,6 @@ pub struct Credentials {
     pub challenge: Option<Challenge>,
     /// Identifies this installation to the service, which remembers it once a security check was passed.
     pub device_id: String,
-    /// Ask for a fresh login token now and then (answered by `Event::GameToken`), so the saved one never goes stale.
-    pub renew: bool,
     /// Where the newest saved token is read from at every (re)connect, so a reconnect never uses an old one.
     pub token_source: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
@@ -649,6 +648,7 @@ async fn session<W: AsyncWrite + Unpin>(c: &mut Conn<W>, creds: &Credentials, cm
     lost!(c.call(SVC_AUTHENTICATION, 1, &logon.0, Pending::Silent("logon")).await);
 
     let battletag;
+    let ticket;
     let game_account: Option<Vec<u8>>;
     let mut logon_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut keepalive = tokio::time::interval(KEEPALIVE_EVERY);
@@ -658,7 +658,9 @@ async fn session<W: AsyncWrite + Unpin>(c: &mut Conn<W>, creds: &Credentials, cm
         trace(format_args!("<- (logon) service {} hash {:?} method {} token {} status {}", h.service, h.hash, h.method & 0x3fff_ffff, h.token, h.status));
         // The service wants a web security check, which the login window answers; the connection waits meanwhile.
         if !h.is_response() && h.method & 0x3fff_ffff == 4 && matches!(h.hash, Some(SVC_AUTH_LISTENER | SVC_AUTH_LISTENER_NAME)) {
-            let url = Msg::parse(&body).ok().and_then(|m| m.opt_bytes(3).ok().flatten().map(|b| String::from_utf8_lossy(b).into_owned())).unwrap_or_default();
+            let field = |n| Msg::parse(&body).ok().and_then(|m| m.opt_bytes(n).ok().flatten().map(|b| String::from_utf8_lossy(b).into_owned())).unwrap_or_default();
+            let url = field(3);
+            emit(Event::Diag(format!("security check type {}: {}", field(2), url_shape(&url))));
             let Some(solve) = creds.challenge.clone().filter(|_| trusted_challenge_url(&url)) else {
                 return End::Refused("the service wants a security check this client cannot do; log in again".into());
             };
@@ -704,11 +706,16 @@ async fn session<W: AsyncWrite + Unpin>(c: &mut Conn<W>, creds: &Credentials, cm
                 return End::Refused("the service signed in as a different account".into());
             }
             game_account = record.repeated_bytes(2).ok().and_then(|v| v.first().map(|b| b.to_vec()));
+            ticket = record.opt_bytes(7).ok().flatten().and_then(|b| crate::login::parse_token(std::str::from_utf8(b).ok()?).ok());
             battletag = record.bytes(3).ok().filter(|b| b.len() <= 256).and_then(|b| std::str::from_utf8(b).ok()).and_then(bgs::valid_battletag);
             break;
         }
     }
     emit(Event::Online { account: c.me, battletag });
+    emit(Event::Diag(format!("login for the next start: {}", match &ticket { None => "none", Some(t) if *t == creds.token => "the same", Some(_) => "a new one" })));
+    if let Some(t) = ticket {
+        emit(Event::SavedLogin(Secret(t)));
+    }
 
     // The app opens a session for the game account the logon names; presence and chat are routed through its instance id.
     let mut create = Writer::default();
@@ -717,12 +724,8 @@ async fn session<W: AsyncWrite + Unpin>(c: &mut Conn<W>, creds: &Credentials, cm
     }
     lost!(c.call(SVC_SESSION, 1, &create.0, Pending::Session).await);
 
-    let mut renew = tokio::time::interval(RENEW_EVERY);
     loop {
         tokio::select! {
-            _ = renew.tick(), if creds.renew => {
-                lost!(c.call(SVC_AUTHENTICATION, 3, &uid_body(1, creds.program), Pending::GameToken { title: creds.program }).await);
-            }
             f = next_frame(frx) => {
                 let (h, body) = lost!(f);
                 if let Err(e) = handle(c, &h, &body, emit).await {
@@ -763,6 +766,14 @@ fn trusted_challenge_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     !host.contains('@') && (host.ends_with(".battle.net") || host.ends_with(".battlenet.com.cn"))
+}
+
+/// An address for the log: its path without ids, and only the names of its parameters.
+fn url_shape(url: &str) -> String {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let path: Vec<&str> = path.split('/').map(|p| if p.len() > 24 && !p.contains('.') { "<id>" } else { p }).collect();
+    let names: Vec<&str> = query.split('&').filter_map(|p| p.split('=').next()).filter(|n| !n.is_empty()).collect();
+    format!("{} [{}]", path.join("/"), names.join(" "))
 }
 
 fn friends_request(cont: u64) -> Vec<u8> {
@@ -1479,6 +1490,7 @@ mod tests {
     const FRIEND: u64 = 1001;
     const OTHER: u64 = 1002;
     const TOKEN: &str = "EU-0123456789abcdef0123456789abcdef-424242";
+    const NEXT_TOKEN: &str = "EU-00112233445566778899aabbccddeeff-424242";
     const LISTENER_AUTH: u32 = SVC_AUTH_LISTENER;
 
     fn response(token: u64, status: u64, body: &[u8]) -> Vec<u8> {
@@ -1507,7 +1519,7 @@ mod tests {
     }
 
     fn creds() -> Credentials {
-        Credentials { token: TOKEN.into(), region: "eu".into(), build: 1234, program: bgs::program_code("App"), platform: "Win".into(), locale: "enUS".into(), challenge: None, device_id: String::new(), renew: false, token_source: None }
+        Credentials { token: TOKEN.into(), region: "eu".into(), build: 1234, program: bgs::program_code("App"), platform: "Win".into(), locale: "enUS".into(), challenge: None, device_id: String::new(), token_source: None }
     }
 
     fn friend(id: u64, tag: &str) -> Vec<u8> {
@@ -1604,6 +1616,7 @@ mod tests {
                 });
                 r.string(3, "Tester#1234");
                 r.bytes(5, b"session-key");
+                r.string(7, NEXT_TOKEN);
             });
         }
         s.write_all(&frame(1, 0, Some(LISTENER_AUTH), &res.0)).await.unwrap();
@@ -1856,15 +1869,20 @@ mod tests {
         assert!(!format!("{t:?}").contains("fedcba"));
     }
 
+    #[test]
+    fn a_logged_address_shows_no_values() {
+        let url = "https://eu.account.battle.net/login/challenge/6094a278-1e17-457c-9665-e4cc0df991f9?app=App&ST=EU-1234";
+        assert_eq!(url_shape(url), "https://eu.account.battle.net/login/challenge/<id> [app ST]");
+        assert_eq!(url_shape("https://eu.account.battle.net/login/"), "https://eu.account.battle.net/login/ []");
+    }
+
     #[tokio::test]
-    async fn the_saved_login_is_renewed_by_itself_when_asked_to() {
-        let (_cmd, mut rx, _h) = start_with(0, 0, Credentials { renew: true, ..creds() });
-        let events = collect_until(&mut rx, |e| matches!(e, Event::GameToken { .. })).await;
-        assert!(matches!(events.last(), Some(Event::GameToken { token: Ok(_), .. })), "{events:?}");
-        // Without the flag nothing is requested.
+    async fn the_login_handed_out_at_the_sign_in_is_the_one_to_save() {
         let (_cmd, mut rx, _h) = start(0, 0);
-        collect_until(&mut rx, |e| matches!(e, Event::Conversations(_))).await;
-        assert!(tokio::time::timeout(Duration::from_millis(300), async { while let Some(e) = rx.recv().await { assert!(!matches!(e, Event::GameToken { .. })) } }).await.is_err());
+        let events = collect_until(&mut rx, |e| matches!(e, Event::Conversations(_))).await;
+        let saved: Vec<_> = events.iter().filter_map(|e| if let Event::SavedLogin(t) = e { Some(t.expose()) } else { None }).collect();
+        assert_eq!(saved, [NEXT_TOKEN]);
+        assert!(!events.iter().any(|e| matches!(e, Event::GameToken { .. })), "none is asked for");
     }
 
     #[tokio::test]

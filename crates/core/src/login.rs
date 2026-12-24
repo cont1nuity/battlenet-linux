@@ -497,13 +497,14 @@ pub fn chat_credentials(game: &Game) -> Result<crate::social::Credentials> {
     let region = game.region.clone();
     let challenge: crate::social::Challenge = std::sync::Arc::new(move |url| {
         let started = std::time::Instant::now();
-        note_chat(&format!("security check on {}", url.split('/').nth(2).unwrap_or_default()));
+        let age = app_login(&region).and_then(|p| std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok()).map_or(0, |a| a.as_secs() / 60);
+        note_chat(&format!("security check on {}, the saved login is {age} min old", url.split('/').nth(2).unwrap_or_default()));
         let fresh = web_check(url)?;
         note_chat(&format!("security check done in {:.0}s ({})", started.elapsed().as_secs_f32(), if started.elapsed().as_secs() < 11 { "without the user" } else { "user was asked" }));
         write_chat_token(&region, &fresh)?;
         Ok(fresh)
     });
-    Ok(crate::social::Credentials { token, region: game.region.clone(), build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locale_of(game), challenge: Some(challenge), device_id: device_id()?, renew: false, token_source: Some(source) })
+    Ok(crate::social::Credentials { token, region: game.region.clone(), build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locale_of(game), challenge: Some(challenge), device_id: device_id()?, token_source: Some(source) })
 }
 
 /// Asks the game service who the saved login belongs to and which WoW licenses the account has, and remembers the answer.

@@ -1705,18 +1705,18 @@ impl App {
                     if let social::Event::Failed(m) = &e {
                         self.error = Some(m.clone());
                     }
-                    // A fresh app login from the service replaces the saved one; a game login starts the game waiting for it.
+                    if let social::Event::SavedLogin(t) = &e
+                        && let Err(e) = login::save_chat_token(&self.cfg.settings.region, t.expose())
+                    {
+                        login::note_chat(&format!("the login for the next start was not saved: {e:#}"));
+                    }
+                    // An app login signs in to a web page; a game login starts the game waiting for it.
                     if let social::Event::GameToken { title, token } = &e {
                         if *title == bnet_core::bgs::program_code("App") {
-                            // Asked for as a sign-in ticket, it is used up by that; otherwise it is the saved login.
-                            if !self.ticket_wants.is_empty() {
-                                if let Ok(t) = token {
-                                    self.ticket_arrived(t.clone());
-                                } else if self.ticket_wants.pop_front() == Some(TicketFor::Gifts) {
-                                    self.gifts_busy = false;
-                                }
-                            } else if let Ok(t) = token {
-                                let _ = login::save_chat_token(&self.cfg.settings.region, t.expose());
+                            if let Ok(t) = token {
+                                self.ticket_arrived(t.clone());
+                            } else if self.ticket_wants.pop_front() == Some(TicketFor::Gifts) {
+                                self.gifts_busy = false;
                             }
                         } else {
                             for (name, _, _, wanted) in take_where(&mut self.token_wait, |w| w.1 == *title) {
@@ -2480,7 +2480,7 @@ impl App {
         self.chat.dirty = true;
         let send = self.sender();
         let run = self.social_run;
-        std::thread::spawn(move || send(Msg::SocialCreds(run, login::chat_credentials(&game).map(|c| social::Credentials { renew: true, ..c }).map_err(|e| format!("{e:#}")))));
+        std::thread::spawn(move || send(Msg::SocialCreds(run, login::chat_credentials(&game).map_err(|e| format!("{e:#}")))));
     }
 
     /// Every version of a game family the version list shows: its title, the game it is set up as (if it is), its product.
