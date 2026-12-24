@@ -3,7 +3,7 @@
 //! Service layouts come from the public v2 client protocol descriptions (TrinityCore's `Client/api`). Calls name
 //! their service by hash in the frame header and the server answers the same way, so no bind step is needed.
 use crate::bgs::{self, SVC_AUTH_LISTENER, SVC_AUTH_LISTENER_NAME, SVC_AUTHENTICATION};
-use crate::wire::{Header, MAX_BODY, MAX_HEADER, Msg, Writer, frame, frame_with};
+use crate::wire::{Header, MAX_BODY, MAX_HEADER, Msg, Writer, frame, frame_with, reply};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,6 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+/// Calls about the connection itself.
+const SVC_CONNECTION: u32 = 0x6544_6991;
 /// The account service the app itself asks for the state of a game account (method 31).
 const SVC_ACCOUNT: u32 = 0x62da_0891;
 const SVC_FRIENDS: u32 = 0x5869_be8c;
@@ -418,6 +420,9 @@ struct Conn<W> {
     ciid: Option<String>,
     presence: HashMap<u64, PresenceState>,
     presence_seen: std::collections::HashSet<u64>,
+    /// How many times in a row the service denied opening chat.
+    chat_denied: u32,
+    calls_noted: std::collections::HashSet<(Option<u32>, u64)>,
 }
 
 fn trace(line: std::fmt::Arguments) {
@@ -605,7 +610,7 @@ where
     let (r, w) = tokio::io::split(stream);
     let (ftx, mut frx) = unbounded_channel::<Frame>();
     let reader = tokio::spawn(read_frames(r, ftx));
-    let mut c = Conn { w, next_token: 1, pending: HashMap::new(), friends: vec![], received: vec![], sent: vec![], me, ciid: None, presence: HashMap::new(), presence_seen: Default::default() };
+    let mut c = Conn { w, next_token: 1, pending: HashMap::new(), friends: vec![], received: vec![], sent: vec![], me, ciid: None, presence: HashMap::new(), presence_seen: Default::default(), chat_denied: 0, calls_noted: Default::default() };
     let end = session(&mut c, creds, cmds, &mut frx, emit).await;
     reader.abort();
     end
@@ -670,7 +675,7 @@ async fn session<W: AsyncWrite + Unpin>(c: &mut Conn<W>, creds: &Credentials, cm
                     _ = keepalive.tick() => {
                         let t = c.next_token;
                         c.next_token += 1;
-                        lost!(c.w.write_all(&frame(5, t, None, &[])).await);
+                        lost!(c.w.write_all(&frame(5, t, Some(SVC_CONNECTION), &[])).await);
                     }
                 }
             };
@@ -740,7 +745,7 @@ async fn session<W: AsyncWrite + Unpin>(c: &mut Conn<W>, creds: &Credentials, cm
                     // Courtesy goodbye; the server drops the session either way.
                     let mut w = Writer::default();
                     w.varint(1, 0);
-                    let _ = c.w.write_all(&frame(7, 0, None, &w.0)).await;
+                    let _ = c.w.write_all(&frame(7, 0, Some(SVC_CONNECTION), &w.0)).await;
                     return End::Stopped;
                 }
                 Some(cmd) => {
@@ -752,7 +757,10 @@ async fn session<W: AsyncWrite + Unpin>(c: &mut Conn<W>, creds: &Credentials, cm
             _ = keepalive.tick() => {
                 let token = c.next_token;
                 c.next_token += 1;
-                lost!(c.w.write_all(&frame(5, token, None, &[])).await);
+                lost!(c.w.write_all(&frame(5, token, Some(SVC_CONNECTION), &[])).await);
+                if c.chat_denied > 0 {
+                    lost!(c.call(SVC_WHISPER, 1, &[], Pending::WhisperSubscribe).await);
+                }
             }
         }
     }
@@ -917,13 +925,37 @@ async fn handle<W: AsyncWrite + Unpin>(c: &mut Conn<W>, h: &Header, body: &[u8],
         Some(x) if SVC_FRIENDS_LISTENER.contains(&x) => friends_note(c, method, body, emit),
         Some(x) if SVC_PRESENCE_LISTENER.contains(&x) => presence_note(c, method, body, emit),
         Some(x) if SVC_WHISPER_LISTENER.contains(&x) => whisper_note(c.me, method, body, emit),
-        Some(_) => Ok(()),
         // Connection service: the server hanging up.
-        None if h.service == 0 && method == 4 => {
+        None | Some(SVC_CONNECTION) if h.service == 0 && method == 4 => {
             let m = Msg::parse(body)?;
             Err(Closed(m.opt_string(2).ok().flatten().unwrap_or_else(|| format!("the service closed the connection (code {})", m.uint(1, Some(0)).unwrap_or(0)))).into())
         }
-        None => Ok(()),
+        // The server asks whether anyone is there and hangs up on a client that stays silent.
+        None | Some(SVC_CONNECTION) if h.service == 0 && method == 3 => {
+            let ask = Msg::parse(body)?;
+            let mut w = Writer::default();
+            if let Some(time) = ask.opt_uint(1)? {
+                w.fixed64(1, time);
+            }
+            if let Some(payload) = ask.opt_bytes(3)? {
+                w.bytes(2, payload);
+            }
+            c.w.write_all(&reply(h.token, 0, &w.0)).await.context("sending to the service")?;
+            note_call(c, h, "answered", emit);
+            Ok(())
+        }
+        _ => {
+            note_call(c, h, "not answered", emit);
+            Ok(())
+        }
+    }
+}
+
+/// Logs the first of each kind of call the server makes that is not friends, presence or chat.
+fn note_call<W>(c: &mut Conn<W>, h: &Header, what: &str, emit: &(dyn Fn(Event) + Send + Sync)) {
+    let call = (h.hash, h.method & 0x3fff_ffff);
+    if c.calls_noted.insert(call) {
+        emit(Event::Diag(format!("the service called {:08x} method {}: {what}", call.0.unwrap_or(0), call.1)));
     }
 }
 
@@ -1068,8 +1100,19 @@ async fn response<W: AsyncWrite + Unpin>(c: &mut Conn<W>, p: Pending, status: u6
         }
         Pending::WhisperSubscribe => {
             if status != 0 {
-                return Err(status_error("opening chat", status));
+                let e = status_error("opening chat", status);
+                c.chat_denied += 1;
+                // Seen right after a sign-in; the next keep-alive asks again, so only a lasting refusal is worth a message.
+                if e.is::<Disabled>() || c.chat_denied == 3 {
+                    return Err(e);
+                }
+                // The log is short: a refusal that stays must not fill it.
+                if c.chat_denied < 3 {
+                    emit(Event::Diag(format!("{e:#}, try {}", c.chat_denied)));
+                }
+                return Ok(());
             }
+            c.chat_denied = 0;
             let m = Msg::parse(body)?;
             let mut convs = Vec::new();
             for v in m.messages(1)? {
@@ -1375,7 +1418,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::wire::RESPONSE_SERVICE;
+    use crate::wire::reply as response;
     use tokio::io::{DuplexStream, duplex};
 
     #[test]
@@ -1481,20 +1524,6 @@ mod tests {
     const TOKEN: &str = "EU-0123456789abcdef0123456789abcdef-424242";
     const LISTENER_AUTH: u32 = SVC_AUTH_LISTENER;
 
-    fn response(token: u64, status: u64, body: &[u8]) -> Vec<u8> {
-        let mut h = Writer::default();
-        h.varint(1, RESPONSE_SERVICE);
-        h.varint(3, token);
-        h.varint(5, body.len() as u64);
-        if status != 0 {
-            h.varint(6, status);
-        }
-        let mut out = vec![(h.0.len() >> 8) as u8, h.0.len() as u8];
-        out.extend_from_slice(&h.0);
-        out.extend_from_slice(body);
-        out
-    }
-
     async fn read_request(s: &mut DuplexStream) -> Option<(Header, Vec<u8>)> {
         let mut l = [0u8; 2];
         s.read_exact(&mut l).await.ok()?;
@@ -1578,7 +1607,8 @@ mod tests {
     }
 
     /// Plays the service. `script` decides how the friends call is answered, so refusals can be tested.
-    async fn server(mut s: DuplexStream, logon_status: u64, friends_subscribe_status: u64) {
+    /// The first `chat_refusals` tries to open chat are denied.
+    async fn server(mut s: DuplexStream, logon_status: u64, friends_subscribe_status: u64, mut chat_refusals: u32) {
         let Some((h, _)) = read_request(&mut s).await else { return };
         assert_eq!((h.method, h.hash), (1, None));
         let mut connected = Writer::default();
@@ -1611,9 +1641,15 @@ mod tests {
             return;
         }
 
+        let (mut alive, mut echoed) = (0, false);
         while let Some((h, body)) = read_request(&mut s).await {
             let ok = |b: &[u8]| response(h.token, 0, b);
             match (h.hash, h.method) {
+                (None, 0) if h.is_response() => {
+                    let m = Msg::parse(&body).unwrap();
+                    assert_eq!((h.token, h.status, m.uint(1, None).unwrap(), m.bytes(2).unwrap()), (900, 0, 1234, &b"ping"[..]));
+                    echoed = true;
+                }
                 (Some(SVC_SESSION), 1) => {
                     let m = Msg::parse(&body).unwrap();
                     assert_eq!(Msg::parse(m.bytes(1).unwrap()).unwrap().uint(1, None).unwrap(), 77, "creates the session for the account the logon named");
@@ -1648,6 +1684,10 @@ mod tests {
                     assert_eq!(got, vec![ME, FRIEND, OTHER], "own account first, ids are sent packed");
                     s.write_all(&ok(&[])).await.unwrap();
                     s.write_all(&presence_push(&[(FRIEND, 1, Some("In App")), (OTHER, 0, None)])).await.unwrap();
+                }
+                (Some(SVC_WHISPER), 1) if chat_refusals > 0 => {
+                    chat_refusals -= 1;
+                    s.write_all(&response(h.token, 3, &[])).await.unwrap();
                 }
                 (Some(SVC_WHISPER), 1) => {
                     let mut r = Writer::default();
@@ -1727,7 +1767,21 @@ mod tests {
                     r.bytes(1, b"EU-fedcba9876543210fedcba9876543210-424242");
                     s.write_all(&ok(&r.0)).await.unwrap();
                 }
-                (None, 5) => {}
+                (Some(SVC_CONNECTION), 5) => {
+                    alive += 1;
+                    if alive == 2 {
+                        let mut ask = Writer::default();
+                        ask.fixed64(1, 1234);
+                        ask.bytes(3, b"ping");
+                        s.write_all(&frame(3, 900, Some(SVC_CONNECTION), &ask.0)).await.unwrap();
+                    }
+                    if alive == 6 {
+                        assert!(echoed, "the echo is answered");
+                        let mut bye = Writer::default();
+                        bye.string(2, "maintenance");
+                        s.write_all(&frame(4, 0, Some(SVC_CONNECTION), &bye.0)).await.unwrap();
+                    }
+                }
                 other => panic!("unexpected request {other:?}"),
             }
         }
@@ -1750,8 +1804,12 @@ mod tests {
     }
 
     fn start_with(logon_status: u64, friends_status: u64, creds: Credentials) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, tokio::task::JoinHandle<End>) {
+        start_denied(logon_status, friends_status, 0, creds)
+    }
+
+    fn start_denied(logon_status: u64, friends_status: u64, chat_refusals: u32, creds: Credentials) -> (UnboundedSender<Command>, UnboundedReceiver<Event>, tokio::task::JoinHandle<End>) {
         let (client, srv) = duplex(1 << 20);
-        tokio::spawn(server(srv, logon_status, friends_status));
+        tokio::spawn(server(srv, logon_status, friends_status, chat_refusals));
         let (ctx, mut crx) = unbounded_channel();
         let (etx, erx) = unbounded_channel();
         let h = tokio::spawn(async move {
@@ -1773,6 +1831,36 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, Event::Received(i) if i.len() == 1 && i[0].name == "Carol#3333" && i[0].id == 5)));
         assert!(events.iter().any(|e| matches!(e, Event::Presence { account, status: Status::Online, activity: Some(a), avatar: Some(38), game: Some(g), .. } if *account == FRIEND && a == "In App" && g == "WoW")));
         assert!(events.iter().any(|e| matches!(e, Event::Presence { account, status: Status::Offline, activity: None, avatar: None, last_online: Some(1_700_000_000_000_000), game: None } if *account == OTHER)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn denied_chat_is_asked_for_again_and_told_only_when_it_lasts() {
+        for (refusals, logged, told) in [(2, 2, 0), (3, 2, 1), (5, 2, 1)] {
+            let (_cmd, mut rx, _h) = start_denied(0, 0, refusals, creds());
+            let (mut noted, mut failed) = (0, 0);
+            loop {
+                match tokio::time::timeout(Duration::from_secs(100), rx.recv()).await.expect("chat opens in the end").expect("channel open") {
+                    Event::Failed(e) => {
+                        assert_eq!(e, "opening chat failed (status 3)");
+                        failed += 1;
+                    }
+                    Event::Diag(line) if line.starts_with("opening chat") => noted += 1,
+                    Event::Conversations(_) => break,
+                    _ => {}
+                }
+            }
+            assert_eq!((noted, failed), (logged, told), "{refusals} refusals");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_connection_service_is_kept_awake_answered_and_heard() {
+        let (_cmd, mut rx, h) = start(0, 0);
+        collect_until(&mut rx, |e| matches!(e, Event::Online { .. })).await;
+        tokio::time::sleep(Duration::from_secs(160)).await;
+        assert!(!h.is_finished(), "five keep-alives were taken");
+        let end = tokio::time::timeout(Duration::from_secs(30), h).await.expect("the goodbye ends the session").unwrap();
+        assert!(matches!(end, End::Lost(e) if e.to_string() == "maintenance"));
     }
 
     #[tokio::test]

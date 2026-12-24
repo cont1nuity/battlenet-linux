@@ -367,6 +367,7 @@ fn chat_log(e: &social::Event) {
         social::Event::Verifying => "security check requested".to_string(),
         social::Event::Offline { reason, retrying } => format!("offline: {reason} (retrying: {retrying})"),
         social::Event::Diag(line) => line.clone(),
+        social::Event::Failed(e) => format!("failed: {e}"),
         _ => return,
     };
     login::note_chat(&line);
@@ -1353,6 +1354,7 @@ impl App {
             self.gifts_due = None;
             self.refresh_gifts();
         }
+        self.chat.end_break(Instant::now());
         if self.diag_due.is_some_and(|t| Instant::now() >= t) {
             self.diag_due = None;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
