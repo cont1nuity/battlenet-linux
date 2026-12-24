@@ -28,6 +28,8 @@ pub(crate) enum Msg {
     Exited(String, Result<(), String>),
     LoginDone(String, Result<(), String>),
     WindowFailed(String),
+    /// The user closed the login window.
+    WindowClosed,
     Account(String, Result<Option<String>, String>),
     Icon(String, Option<crate::icons::RawIcon>),
     GameSvg(String, Vec<u8>),
@@ -1519,12 +1521,14 @@ impl App {
                 },
                 Msg::WindowFailed(e) => {
                     login::note_launcher(&format!("login window failed: {e}"));
-                    if let Some(f) = &mut self.login {
+                    // Without `window` the user has gone on in the browser already.
+                    if let Some(f) = self.login.as_mut().filter(|f| f.window) {
                         f.window = false;
                         f.error = Some(e);
                         login::open_browser(&f.url);
                     }
                 }
+                Msg::WindowClosed => self.login = self.login.take().filter(|f| !f.window),
                 Msg::Account(n, r) => {
                     let st = self.states.entry(n).or_default();
                     st.account_busy = false;
@@ -1785,6 +1789,7 @@ impl App {
             let name = name.to_string();
             std::thread::spawn(move || match login::web_login(&url) {
                 Ok(token) => send(Msg::LoginDone(name.clone(), finish_login(game.as_ref(), &name, &token))),
+                Err(e) if e.is::<login::WindowClosed>() => send(Msg::WindowClosed),
                 Err(e) => send(Msg::WindowFailed(format!("{e:#}"))),
             });
         } else {
