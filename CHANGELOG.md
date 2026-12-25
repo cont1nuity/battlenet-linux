@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.2.1
+
+- Shrink the progress bar text to fit inside the bar
+- Add a Download Manager with a queue
+- Steady download figures, disk usage, and cancelling an install
+- Install and update games whose files are laid out differently
+- Check daily that the user agent still matches the official app
+- Keep the wheel inside the Download Manager
+- Grow the selected version in place, and scroll the versions with the wheel
+- Scroll long menus, and open Game Settings at the game
+- Try failed downloads again at the next start
+- Take the storage folder from the game's configuration, read key names right
+- Notice that a game has ended when only Proton is left
+- Leave Proton alone when a game ends, and find games called by bare name
+- Give the account a region of its own
+- Give game windows the class umu and Lutris give them
+- Test that GAMEID reaches the game, and read Lutris' UMU_ID too
+- Keep the region and the logins safe from each other
+- Start every game with a fresh login and the official client's arguments
+- Download the next pieces while others are stored
+- Save the login that lasts
+- Answer the chat service when it asks whether anyone is there
+- Do not open the browser when the login window is closed by hand
+- Remove the folder of a cancelled install, not only its files
+- Choose the languages and parts of a game, and see how large they are
+- Keep a game's language unless another one is picked in the launcher
+- Keep the new login when a game starts while chat is offline
+- Save a game's language in Modify Install only when it was picked
+
 ## 0.2.0
 
 - Run natively on Wayland, and on X11 and Xwayland too, with a rebuilt Games tab
