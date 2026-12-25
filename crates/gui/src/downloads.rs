@@ -30,12 +30,14 @@ pub(crate) fn any_in<'a>(dir: &Path, mut folders: impl Iterator<Item = &'a PathB
     folders.any(|f| folder_key(f).starts_with(&dir))
 }
 
-/// Deletes everything in `root`, but not what links in it lead to; the folder itself stays.
-pub(crate) fn empty(root: &Path) -> std::io::Result<()> {
+/// Deletes `root` with everything in it, but not what links in it lead to.
+pub(crate) fn clear(root: &Path) -> std::io::Result<()> {
     for e in std::fs::read_dir(root)? {
         let e = e?;
         if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path())? } else { std::fs::remove_file(e.path())? }
     }
+    // A folder that cannot go (a drive's own folder, a link) may stay behind empty.
+    let _ = std::fs::remove_dir(root);
     Ok(())
 }
 
@@ -223,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_folder_with_nothing_but_the_unfinished_install_is_emptied() {
+    fn only_a_folder_with_nothing_but_the_unfinished_install_is_deleted() {
         let d = std::env::temp_dir().join(format!("bnet-empty-{}", std::process::id()));
         let (root, outside) = (d.join("game"), d.join("outside"));
         assert!(is_empty(&root), "a folder that is not there yet");
@@ -250,9 +252,13 @@ mod tests {
         assert!(any_in(&root, [root.join("prefix")].iter()));
         assert!(any_in(&root, [d.join("outside/../game")].iter()), "the same folder, written another way");
 
-        empty(&root).unwrap();
-        assert!(root.is_dir() && is_empty(&root));
+        clear(&root).unwrap();
+        assert!(!root.exists() && d.is_dir());
         assert!(outside.join("mine").exists(), "what a link leads to stays");
+        let link = d.join("linked");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        clear(&link).unwrap();
+        assert!(outside.is_dir() && is_empty(&link), "a linked folder is only emptied");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

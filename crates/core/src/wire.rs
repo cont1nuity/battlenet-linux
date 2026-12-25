@@ -206,6 +206,21 @@ pub(crate) fn frame_with(method: u64, token: u64, hash: Option<u32>, ciid: Optio
     out
 }
 
+/// The answer to the call that carried `token`.
+pub(crate) fn reply(token: u64, status: u64, body: &[u8]) -> Vec<u8> {
+    let mut h = Writer::default();
+    h.varint(1, RESPONSE_SERVICE);
+    h.varint(3, token);
+    h.varint(5, body.len() as u64);
+    if status != 0 {
+        h.varint(6, status);
+    }
+    let mut out = vec![(h.0.len() >> 8) as u8, h.0.len() as u8];
+    out.extend_from_slice(&h.0);
+    out.extend_from_slice(body);
+    out
+}
+
 impl Msg {
     pub(crate) fn opt_uint(&self, n: u32) -> Result<Option<u64>> {
         if self.has(n) { self.uint(n, None).map(Some) } else { Ok(None) }

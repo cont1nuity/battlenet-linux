@@ -138,7 +138,7 @@ fn chrome(window: &std::rc::Rc<tao::window::Window>, vbox: &gtk::Box, title: &st
     min.connect_clicked(move |_| w.set_minimized(true));
     let w = window.clone();
     max.connect_clicked(move |_| w.set_maximized(!w.is_maximized()));
-    close.connect_clicked(|_| finish(1, "window close requested"));
+    close.connect_clicked(|_| finish(CLOSED_BY_USER, "window close requested"));
     header.pack_start(&name, false, false, 8);
     header.pack_start(&lock, false, false, 0);
     header.pack_start(&url, true, true, 0);
@@ -208,6 +208,9 @@ fn set_icon(window: &tao::window::Window) {
 fn glib_stop() -> gtk::glib::Propagation {
     gtk::glib::Propagation::Stop
 }
+
+/// Its own exit code: a toolkit that fails ends with 1 as well. The launcher (`login.rs`) knows it by this number.
+const CLOSED_BY_USER: i32 = 4;
 
 fn finish(code: i32, why: &str) -> ! {
     log(&format!("exit {code}: {why}"));
@@ -380,7 +383,7 @@ fn main() {
                     finish(0, "token captured")
                 }
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => finish(1, "window close requested"),
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => finish(CLOSED_BY_USER, "window close requested"),
             Event::WindowEvent { event: WindowEvent::Destroyed, .. } => finish(1, "window destroyed"),
             _ => {}
         }

@@ -1,6 +1,10 @@
 //! What the friends panel shows: the social connection's events folded into state the window can render.
 use bnet_core::social::{Chat, Command, Event, Friend, Invite, Status};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// How long a dropped connection may take to come back before the panel shows it as gone.
+const SHORT_BREAK: Duration = Duration::from_secs(20);
 
 pub(crate) enum Link {
     Off,
@@ -57,6 +61,8 @@ pub(crate) struct Pres {
 
 pub(crate) struct Chats {
     pub(crate) link: Link,
+    /// When the connection dropped, while it is a short break: the panel then goes on showing what it did.
+    pub(crate) lost_at: Option<Instant>,
     pub(crate) me: Option<String>,
     pub(crate) own_id: u64,
     pub(crate) friends: Vec<Friend>,
@@ -90,6 +96,7 @@ impl Default for Chats {
     fn default() -> Self {
         Self {
             link: Link::Off,
+            lost_at: None,
             me: None,
             own_id: 0,
             friends: vec![],
@@ -122,6 +129,7 @@ impl Chats {
         match e {
             Event::Online { account, battletag } => {
                 self.link = Link::Online;
+                self.lost_at = None;
                 self.own_id = account;
                 self.me = battletag;
             }
@@ -209,12 +217,29 @@ impl Chats {
             Event::Verifying => self.link = Link::Verifying,
             Event::Failed(_) | Event::Diag(_) | Event::SavedLogin(_) | Event::GameToken { .. } | Event::AccountStatus { .. } => self.dirty = false,
             Event::Offline { reason, retrying } => {
+                if !retrying {
+                    self.lost_at = None;
+                } else if matches!(self.link, Link::Online) {
+                    self.lost_at = Some(Instant::now());
+                }
                 self.link = Link::Offline { reason, retrying };
-                self.presence.clear();
+                if self.lost_at.is_none() {
+                    self.presence.clear();
+                }
+                self.typing.clear();
                 self.history_asked.clear();
             }
         }
         out
+    }
+
+    /// Shows the connection as gone once the break is no longer a short one.
+    pub(crate) fn end_break(&mut self, now: Instant) {
+        if self.lost_at.is_some_and(|t| now >= t + SHORT_BREAK) {
+            self.lost_at = None;
+            self.presence.clear();
+            self.dirty = true;
+        }
     }
 
     /// Keeps a conversation ordered by time and ignores a message already shown (a reply and its echo).
@@ -716,6 +741,32 @@ mod tests {
         c.apply(Event::Offline { reason: "gone".into(), retrying: true });
         assert_eq!(c.status_of(11), Status::Offline);
         assert!(matches!(c.link, Link::Offline { retrying: true, .. }));
+    }
+
+    #[test]
+    fn a_short_break_keeps_the_friends_as_they_were() {
+        let online = || Event::Online { account: 1, battletag: None };
+        let gone = |retrying| Event::Offline { reason: "gone".into(), retrying };
+        let mut c = loaded();
+        c.apply(online());
+        c.apply(gone(true));
+        let lost = c.lost_at.expect("a short break");
+        c.apply(Event::Verifying);
+        c.apply(gone(true));
+        assert_eq!((c.lost_at, c.status_of(11)), (Some(lost), Status::Online), "a failed retry does not start the time again");
+        c.end_break(lost + SHORT_BREAK - Duration::from_secs(1));
+        assert_eq!(c.status_of(11), Status::Online);
+        c.end_break(lost + SHORT_BREAK);
+        assert_eq!((c.lost_at, c.status_of(11)), (None, Status::Offline), "gone for too long");
+
+        let mut c = loaded();
+        c.apply(online());
+        c.apply(gone(true));
+        c.apply(online());
+        assert_eq!((c.lost_at, c.status_of(11)), (None, Status::Online));
+        c.apply(gone(true));
+        c.apply(gone(false));
+        assert_eq!((c.lost_at, c.status_of(11)), (None, Status::Offline), "a refused login is shown at once");
     }
 
     #[test]

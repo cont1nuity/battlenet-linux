@@ -759,8 +759,21 @@ fn run_login_window(url: &str, silent: bool) -> Result<String> {
     if let Ok(t) = parse_token(String::from_utf8_lossy(&out.stdout).trim()) {
         return Ok(t);
     }
+    if out.status.code() == Some(4) {
+        return Err(WindowClosed.into());
+    }
     bail!("the login window ended without a login ({}), see {}", out.status, webview_log_path().display())
 }
+
+/// The user closed the login window (the helper's exit code 4).
+#[derive(Debug)]
+pub struct WindowClosed;
+impl std::fmt::Display for WindowClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the login window was closed")
+    }
+}
+impl std::error::Error for WindowClosed {}
 
 /// Opens a site in a window of its own that keeps the login window's cookies, so Battle.net sites know who is logged in.
 pub fn open_web_window(url: &str, title: &str) -> Result<()> {
@@ -845,16 +858,20 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let ok = d.path().join("ok.sh");
         std::fs::write(&ok, format!("#!/bin/sh\necho 'http://localhost:0/?ST={TOKEN}&x=1'\n")).unwrap();
+        let failed = d.path().join("failed.sh");
+        std::fs::write(&failed, "#!/bin/sh\nexit 1\n").unwrap();
         let closed = d.path().join("closed.sh");
-        std::fs::write(&closed, "#!/bin/sh\nexit 1\n").unwrap();
-        for f in [&ok, &closed] {
+        std::fs::write(&closed, "#!/bin/sh\nexit 4\n").unwrap();
+        for f in [&ok, &failed, &closed] {
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // The env var is process-wide, so both cases share one test.
+        // The env var is process-wide, so all cases share one test.
         unsafe { std::env::set_var("BNET_CLIENT_LOGIN_BIN", &ok) };
         assert_eq!(web_login("https://x").unwrap(), TOKEN);
-        unsafe { std::env::set_var("BNET_CLIENT_LOGIN_BIN", &closed) };
+        unsafe { std::env::set_var("BNET_CLIENT_LOGIN_BIN", &failed) };
         assert!(web_login("https://x").unwrap_err().to_string().contains("without a login"));
+        unsafe { std::env::set_var("BNET_CLIENT_LOGIN_BIN", &closed) };
+        assert!(web_login("https://x").unwrap_err().is::<WindowClosed>());
         unsafe { std::env::remove_var("BNET_CLIENT_LOGIN_BIN") };
     }
 

@@ -315,25 +315,11 @@ fn rustls_roots() -> tokio_rustls::rustls::RootCertStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::RESPONSE_SERVICE;
+    use crate::wire::reply as response;
     use tokio::io::{DuplexStream, duplex};
 
     const WOW: u64 = 5_730_135;
     const OWNER: u64 = 424242;
-
-    fn response(token: u64, status: u64, body: &[u8]) -> Vec<u8> {
-        let mut h = Writer::default();
-        h.varint(1, RESPONSE_SERVICE);
-        h.varint(3, token);
-        h.varint(5, body.len() as u64);
-        if status != 0 {
-            h.varint(6, status);
-        }
-        let mut out = vec![(h.0.len() >> 8) as u8, h.0.len() as u8];
-        out.extend_from_slice(&h.0);
-        out.extend_from_slice(body);
-        out
-    }
 
     fn notify(method: u64, body: &[u8]) -> Vec<u8> {
         frame(method, 0, Some(SVC_AUTH_LISTENER), body)

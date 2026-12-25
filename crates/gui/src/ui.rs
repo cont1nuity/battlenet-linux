@@ -875,12 +875,14 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
     let logged = app.chat_logged_in();
     soc.set_link(match (&c.link, logged) {
         (_, false) => 0,
+        _ if c.lost_at.is_some() => 2,
         (Link::Off | Link::Connecting | Link::Verifying, true) => 1,
         (Link::Online, true) => 2,
         (Link::Offline { .. }, true) => 3,
     });
     soc.set_busy(app.social_busy || app.login.is_some());
     let (note, reconnect) = match &c.link {
+        _ if c.lost_at.is_some() => (String::new(), false),
         Link::Connecting => ("Connecting...".to_string(), false),
         Link::Verifying => ("Waiting for the security check window...".to_string(), false),
         Link::Offline { reason, retrying } => (format!("Offline: {reason}{}", if *retrying { " (retrying)" } else { "" }), !*retrying),

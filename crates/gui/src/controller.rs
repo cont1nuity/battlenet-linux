@@ -28,6 +28,8 @@ pub(crate) enum Msg {
     Exited(String, Result<(), String>),
     LoginDone(String, Result<(), String>),
     WindowFailed(String),
+    /// The user closed the login window.
+    WindowClosed,
     Account(String, Result<Option<String>, String>),
     Icon(String, Option<crate::icons::RawIcon>),
     GameSvg(String, Vec<u8>),
@@ -370,6 +372,7 @@ fn chat_log(e: &social::Event) {
         social::Event::Verifying => "security check requested".to_string(),
         social::Event::Offline { reason, retrying } => format!("offline: {reason} (retrying: {retrying})"),
         social::Event::Diag(line) => line.clone(),
+        social::Event::Failed(e) => format!("failed: {e}"),
         _ => return,
     };
     login::note_chat(&line);
@@ -1358,6 +1361,7 @@ impl App {
             self.gifts_due = None;
             self.refresh_gifts();
         }
+        self.chat.end_break(Instant::now());
         if self.diag_due.is_some_and(|t| Instant::now() >= t) {
             self.diag_due = None;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
@@ -1424,14 +1428,14 @@ impl App {
                 Msg::ClearFailed(e) => self.error = Some(e),
                 Msg::UpdateDone(n, r) => {
                     let st = self.states.entry(n.clone()).or_default();
-                    // The install was cancelled for good. It counts as stopping until its folder is empty.
+                    // The install was cancelled for good. It counts as stopping until its folder is gone.
                     if let Some((root, prefix)) = st.clear.take() {
                         let send = self.sender();
                         // A game added meanwhile may use the prefix.
                         let prefix = prefix.filter(|p| !self.uses(p, ""));
                         std::thread::spawn(move || {
                             let failed = |dir: &Path, e| send(Msg::ClearFailed(format!("could not delete everything in {}: {e}", dir.display())));
-                            if let Err(e) = dl::empty(&root) {
+                            if let Err(e) = dl::clear(&root) {
                                 failed(&root, e);
                             }
                             if let Some(p) = prefix
@@ -1514,12 +1518,14 @@ impl App {
                 },
                 Msg::WindowFailed(e) => {
                     login::note_launcher(&format!("login window failed: {e}"));
-                    if let Some(f) = &mut self.login {
+                    // Without `window` the user has gone on in the browser already.
+                    if let Some(f) = self.login.as_mut().filter(|f| f.window) {
                         f.window = false;
                         f.error = Some(e);
                         login::open_browser(&f.url);
                     }
                 }
+                Msg::WindowClosed => self.login = self.login.take().filter(|f| !f.window),
                 Msg::Account(n, r) => {
                     let st = self.states.entry(n).or_default();
                     st.account_busy = false;
@@ -1782,6 +1788,7 @@ impl App {
             let name = name.to_string();
             std::thread::spawn(move || match login::web_login(&url) {
                 Ok(token) => send(Msg::LoginDone(name.clone(), finish_login(game.as_ref(), &name, &token))),
+                Err(e) if e.is::<login::WindowClosed>() => send(Msg::WindowClosed),
                 Err(e) => send(Msg::WindowFailed(format!("{e:#}"))),
             });
         } else {
@@ -2147,7 +2154,7 @@ impl App {
         self.pump();
     }
 
-    /// The folder of an unfinished install, when all in it came from that install: cancelling may then empty it.
+    /// The folder of an unfinished install, when all in it came from that install: cancelling may then delete it.
     pub(crate) fn clearable(&self, name: &str) -> Option<PathBuf> {
         let game = self.cfg.games.get(name).filter(|g| g.install.as_ref().is_some_and(|c| c.own_folder))?;
         let alone = dl::only_unfinished(&game.root, &game.product) && !self.uses(&game.root, name) && !dl::any_in(&game.root, game.prefix.iter());
