@@ -1712,10 +1712,8 @@ impl App {
                     if let social::Event::Failed(m) = &e {
                         self.error = Some(m.clone());
                     }
-                    if let social::Event::SavedLogin(t) = &e
-                        && let Err(e) = login::save_chat_token(&self.cfg.settings.region, t.expose())
-                    {
-                        login::note_chat(&format!("the login for the next start was not saved: {e:#}"));
+                    if let social::Event::SavedLogin(t) = &e {
+                        login::save_chat_token(&self.cfg.settings.region, t.expose());
                     }
                     // An app login signs in to a web page; a game login starts the game waiting for it.
                     if let social::Event::GameToken { title, token } = &e {

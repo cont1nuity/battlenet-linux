@@ -302,9 +302,11 @@ pub fn chat_login_saved(region: &str) -> bool {
     app_login(region).is_some()
 }
 
-/// Replaces the saved app login, e.g. with the fresh token the service made.
-pub fn save_chat_token(region: &str, token: &str) -> Result<()> {
-    write_chat_token(region, &parse_token(token)?)
+/// Replaces the saved app login with the one a sign-in handed out for the next start; a failure is only logged.
+pub fn save_chat_token(region: &str, token: &str) {
+    if let Err(e) = parse_token(token).and_then(|t| write_chat_token(region, &t)) {
+        note_chat(&format!("the login for the next start was not saved: {e:#}"));
+    }
 }
 
 fn write_chat_token(region: &str, token: &str) -> Result<()> {
@@ -377,8 +379,15 @@ fn clear_app_login_in(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir.join("webview"));
 }
 
-pub fn chat_logout(region: &str) {
-    let _ = std::fs::remove_file(chat_token_path(region));
+fn chat_logout(region: &str) {
+    chat_logout_in(&state_dir(), region);
+}
+
+/// The login may be saved under the account's region instead of the game's, so every one good for `region` goes.
+fn chat_logout_in(dir: &Path, region: &str) {
+    for p in app_logins_in(dir, region) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /// Makes a fresh game login from the app login and stores it, as the official client does just before it starts a game.
@@ -826,6 +835,9 @@ mod tests {
         }
         assert_eq!(names("CN"), ["chat-cn.token"]);
         assert!(same_accounts("us", "EU") && same_accounts("CN", "cn") && !same_accounts("cn", "eu"));
+        chat_logout_in(d.path(), "kr");
+        assert!(names("us").is_empty(), "a failed login leaves none behind, whichever region it was saved for");
+        assert_eq!(names("CN"), ["chat-cn.token"]);
     }
 
     #[test]
