@@ -1485,6 +1485,20 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     }
 }
 
+/// The names of the games to install that hold every one of `words`.
+fn games_named(words: &str) -> Vec<SharedString> {
+    let words = words.to_lowercase();
+    let mut names: Vec<&str> = bnet_core::catalog::CATALOG.iter().map(|e| e.name).filter(|n| words.split_whitespace().all(|w| n.to_lowercase().contains(w))).collect();
+    // Enter takes the first: "Diablo" is not Diablo IV.
+    names.sort_by_key(|n| n.to_lowercase() != words.trim());
+    names.into_iter().map(ss).collect()
+}
+
+/// The game chosen in the add-game dialog.
+fn picked_game(win: &MainWindow) -> Option<&'static bnet_core::catalog::Entry> {
+    bnet_core::catalog::CATALOG.iter().find(|e| e.name == win.get_inst_game().as_str())
+}
+
 /// Opens the add-game dialog on installing `product`.
 fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str, near: Option<std::path::PathBuf>) {
     use bnet_core::catalog::CATALOG;
@@ -1506,8 +1520,7 @@ fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str,
     win.set_inst_faugus(ss(form.faugus.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
     refresh_products(win, m, Some(product));
     // Installing is the first choice; the chosen game is looked up right away.
-    m.inst_games.set_vec(CATALOG.iter().map(|e| SharedString::from(e.name)).collect::<Vec<_>>());
-    win.set_inst_game_index(index as i32);
+    win.set_inst_game(ss(CATALOG[index].name));
     win.set_add_mode(0);
     list_prefixes(&a, m);
     reset_inst_prefix(&a, win, m);
@@ -1606,7 +1619,7 @@ fn show_prefix(win: &MainWindow, m: &Models, install: bool, path: Option<&std::p
 
 /// Goes back to the Wine prefix the chosen game starts with.
 fn reset_inst_prefix(app: &App, win: &MainWindow, m: &Models) {
-    let product = bnet_core::catalog::CATALOG.get(win.get_inst_game_index().max(0) as usize).map_or("", |e| e.product);
+    let product = picked_game(win).map_or("", |e| e.product);
     win.set_inst_prefix_fixed(app.cfg.version_prefix(product).is_some());
     show_prefix(win, m, true, app.cfg.default_prefix(product).as_deref());
 }
@@ -2321,9 +2334,14 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         win.set_add_open(false);
     });
     {
+        let games = m.inst_games.clone();
+        w.on_inst_game_search(move |words| games.set_vec(games_named(&words)));
+    }
+    {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
-        w.on_inst_game_picked(move |i| {
-            let (Some(win), Some(e)) = (weak.upgrade(), bnet_core::catalog::CATALOG.get(i as usize)) else { return };
+        w.on_inst_game_picked(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(e) = picked_game(&win) else { return };
             let region = region_code(win.get_add_region_index());
             app.borrow_mut().fetch_install_info(e.product, &region);
             win.set_inst_busy(true);
@@ -2377,7 +2395,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_inst_confirm(move || {
             let Some(win) = weak.upgrade() else { return };
-            let Some(e) = bnet_core::catalog::CATALOG.get(win.get_inst_game_index().max(0) as usize) else { return };
+            let Some(e) = picked_game(&win) else { return };
             let Some((locale, speech, skip)) = app.borrow().add.as_ref().map(|f| install_choice(f, &win, &m)) else { return };
             let req = InstallRequest { product: e.product.to_string(), locale, speech, root: win.get_inst_dir().to_string(), region: region_code(win.get_add_region_index()), prefix: win.get_inst_prefix().to_string(), skip };
             let ok = app.borrow_mut().install_confirm(req);
@@ -2802,6 +2820,18 @@ mod tests {
         assert_eq!(gametime_text(&AccountStatus::default(), now), "");
     }
 
+    #[test]
+    fn the_game_list_follows_the_words_searched() {
+        assert_eq!(games_named("").len(), bnet_core::catalog::CATALOG.len());
+        assert_eq!(games_named(" over"), ["Overwatch"]);
+        assert_eq!(games_named("anniversary WORLD"), ["World of Warcraft Classic Anniversary"]);
+        assert!(games_named("nope").is_empty());
+        // Enter takes the first, so every game's own name must lead to it.
+        for e in bnet_core::catalog::CATALOG {
+            assert_eq!(games_named(e.name)[0], e.name);
+        }
+    }
+
     struct NoScreen(Rc<slint::platform::software_renderer::MinimalSoftwareWindow>);
 
     impl slint::platform::Platform for NoScreen {
@@ -3099,6 +3129,64 @@ mod tests {
         app.borrow_mut().cfg.settings.library_order.retain(|f| *f != family);
         assert_eq!(app.borrow().library_families().last(), Some(&family));
 
+        // The list of games: words and Enter choose the first match, Enter alone nothing, and it opens at the chosen game.
+        {
+            use slint::platform::{Key, PointerEventButton, WindowEvent as E};
+            w.window().set_size(slint::PhysicalSize::new(1280, 900));
+            w.invoke_install_product("fenris".into());
+            let chosen = w.get_inst_game();
+            let click = |y: f32| {
+                let (position, button) = (slint::LogicalPosition::new(640., y), PointerEventButton::Left);
+                for e in [E::PointerMoved { position }, E::PointerPressed { position, button }, E::PointerReleased { position, button }] {
+                    w.window().dispatch_event(e);
+                }
+            };
+            let keys = |text: &str| {
+                for c in text.chars() {
+                    w.window().dispatch_event(E::KeyPressed { text: c.into() });
+                    w.window().dispatch_event(E::KeyReleased { text: c.into() });
+                }
+            };
+            let enter = char::from(Key::Return).to_string();
+            let settle = || {
+                for _ in 0..12 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    slint::platform::update_timers_and_animations();
+                }
+            };
+            settle();
+            // The field, then what is typed, then a click on a row that far below the field.
+            let choose = |text: &str, row: Option<f32>| {
+                click(256.);
+                keys(text);
+                if let Some(y) = row {
+                    settle();
+                    click(256. + y);
+                }
+                settle();
+                w.get_inst_game().to_string()
+            };
+            assert_eq!(choose(&enter, None), chosen.as_str());
+            assert_eq!(choose(&format!(" {enter}"), None), chosen.as_str());
+            assert_eq!(choose(&format!("nope{enter}{}", char::from(Key::Escape)), None), chosen.as_str());
+            assert_eq!(choose(&format!("warcraft iii{enter}"), None), "Warcraft III: Reforged");
+            let all = bnet_core::catalog::CATALOG;
+            let last = all[all.len() - 1].name;
+            assert_eq!(choose(&format!("{last}{enter}"), None), last);
+            // The Wine prefix follows the game picked by name: a version of one that is set up uses the same.
+            let wow = bnet_core::config::Game { prefix: Some("/shared".into()), ..crate::controller::account_game("eu".into()) };
+            app.borrow_mut().cfg.games.insert("wow".into(), wow);
+            assert_eq!(choose(&format!("world of warcraft classic{enter}"), None), "World of Warcraft Classic");
+            assert_eq!((w.get_inst_prefix_fixed(), w.get_inst_prefix().as_str()), (true, "/shared"));
+            assert_eq!(choose(&format!("{last}{enter}"), None), last);
+            assert!(!w.get_inst_prefix_fixed());
+            app.borrow_mut().cfg.games.clear();
+            let near = choose("", Some(200.));
+            assert!(all.iter().position(|e| e.name == near).unwrap() > all.len() - 12, "{near}");
+            choose(&format!("{last}{enter}"), None);
+            assert_eq!(choose("warcraft iii", Some(84.)), "Warcraft III: Reforged", "the matches are in view");
+            app.borrow_mut().add = None;
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
