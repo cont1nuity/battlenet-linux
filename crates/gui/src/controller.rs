@@ -172,6 +172,10 @@ pub(crate) struct ModifyForm {
     /// The languages the game starts in; empty if it has none, `speech` also if it speaks the one of the text.
     pub(crate) text: String,
     pub(crate) speech: String,
+    /// The user picked the text or speech language, now or earlier. One that is only shown is not saved: the game may be
+    /// set to another one by the official client.
+    text_picked: bool,
+    speech_picked: bool,
     /// Ids of the optional packages.
     pub(crate) packages: Vec<String>,
 }
@@ -187,6 +191,7 @@ impl ModifyForm {
         self.text = if texts.is_empty() { String::new() } else { text };
         let own_speech = bnet_core::fresh::has_own_speech(&content.files.tags, &content.locales);
         self.speech = if speeches.is_empty() || !own_speech { String::new() } else { speech };
+        (self.text_picked, self.speech_picked) = (game.locale.is_some(), game.speech.is_some());
         self.languages = content.locales.iter().filter(|l| texts.contains(l) || speeches.contains(l)).cloned().collect();
         self.packages = content.packages.iter().filter(|p| content.has(tags, p)).map(|p| p.id.clone()).collect();
         self.content = Some(content);
@@ -204,6 +209,27 @@ impl ModifyForm {
             if !first.is_empty() && !self.languages.contains(first) {
                 first.clone_from(&self.languages[0]);
             }
+        }
+    }
+
+    /// The game is to start in the ticked language at `i`.
+    pub(crate) fn pick_language(&mut self, speech: bool, i: usize) {
+        let Some(l) = self.languages.get(i).cloned() else { return };
+        if speech {
+            (self.speech, self.speech_picked) = (l, true);
+        } else {
+            (self.text, self.text_picked) = (l, true);
+        }
+    }
+
+    fn save_languages(&self, game: &mut Game) {
+        if self.text_picked && !self.text.is_empty() {
+            game.locale = Some(self.text.clone());
+        }
+        // Without a speech language of its own the game speaks the one of the text.
+        let (speech, picked) = if self.speech.is_empty() { (&self.text, self.text_picked) } else { (&self.speech, self.speech_picked) };
+        if picked && !speech.is_empty() {
+            game.speech = Some(speech.clone());
         }
     }
 
@@ -2255,10 +2281,7 @@ impl App {
         // A running download would end with the old choice.
         let Some(f) = self.modify.take_if(|f| self.states.get(&f.name).is_none_or(|s| s.updating.is_none())) else { return };
         let (Some(tags), Some(content), Some(g)) = (f.tags(&f.packages), &f.content, self.cfg.games.get_mut(&f.name)) else { return };
-        if !f.text.is_empty() {
-            g.speech = Some(if f.speech.is_empty() { f.text.clone() } else { f.speech });
-            g.locale = Some(f.text);
-        }
+        f.save_languages(g);
         let changed = tags != content.tags;
         g.modify = changed.then_some(tags);
         self.save();
@@ -2896,6 +2919,27 @@ mod tests {
         let mut one = ModifyForm::default();
         one.fill(Arc::new(Content { files: bnet_core::fresh::FileSizes { tags: vec![], sizes: vec![] }, tags: "Windows enUS deDE".into(), locales: content().locales.clone(), packages: vec![], version: String::new() }), &game);
         assert_eq!((one.text.is_empty(), one.speech.as_str()), (false, ""), "text and speech are one, so there is one choice");
+
+        // Only a language the user picked is saved, not the system's the window shows without one.
+        let unset = account_game("eu".into());
+        let saved = |game: &Game, pick: &dyn Fn(&mut ModifyForm)| {
+            let (mut f, mut game) = (ModifyForm::default(), game.clone());
+            f.fill(content(), &game);
+            pick(&mut f);
+            f.save_languages(&mut game);
+            (game.locale, game.speech)
+        };
+        let some = |l: &str| Some(l.to_string());
+        assert_eq!(saved(&unset, &|f| f.toggle_language("frFR")), (None, None));
+        assert_eq!(saved(&unset, &|f| f.pick_language(false, 1)), (some("deDE"), None));
+        assert_eq!(saved(&unset, &|f| f.pick_language(true, 1)), (None, some("deDE")));
+        let picked = Game { locale: some("deDE"), speech: some("deDE"), ..unset.clone() };
+        assert_eq!(saved(&picked, &|f| f.toggle_language("deDE")), (some("enUS"), some("enUS")), "the picked one is gone");
+        let mut game = unset;
+        one.fill(one.content.clone().unwrap(), &game);
+        one.pick_language(false, 1);
+        one.save_languages(&mut game);
+        assert_eq!((game.locale, game.speech), (some("deDE"), some("deDE")), "one choice is for both");
     }
 
     #[test]

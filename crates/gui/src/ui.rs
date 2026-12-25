@@ -1960,10 +1960,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         }
     });
     on!(on_mod_first_picked, |a, win, speech, i| {
-        if let Some(f) = &mut a.modify
-            && let Some(l) = f.languages.get(i.max(0) as usize).cloned()
-        {
-            *(if speech { &mut f.speech } else { &mut f.text }) = l;
+        if let Some(f) = &mut a.modify {
+            f.pick_language(speech, i.max(0) as usize);
         }
     });
     on!(on_mod_confirm, |a, win| {
