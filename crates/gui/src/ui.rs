@@ -2,7 +2,7 @@
 use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, human_bytes, human_eta, progress_line, speeds, time_left, PRODUCTS};
 use crate::chat::{Link, RowKind};
 use crate::{ChangeLine, DlRow, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, LibRow, NewsRow, PanelLicense, PanelRow, ViewVersion, GsVersion, ImportRow, MainWindow, News, AvatarChoice, PackageRow, Social};
-use bnet_core::config::{AfterLaunch, DownloadKind, Launcher, UpdateMode};
+use bnet_core::config::{AfterLaunch, DownloadKind, Launcher, UpdateMode, typed_path};
 use bnet_core::install::Install;
 use bnet_core::login;
 use bnet_core::social::{Command, Status};
@@ -34,6 +34,11 @@ struct Models {
     runtimes: Rc<VecModel<SharedString>>,
     families: Rc<VecModel<FamilyRow>>,
     detected: Rc<VecModel<SharedString>>,
+    /// What the Wine prefix can be, and the paths behind it: the first is a new one, the last any other folder.
+    prefixes: Rc<VecModel<SharedString>>,
+    prefix_paths: RefCell<Vec<String>>,
+    /// The prefix the folder of the install to add sits in.
+    prefix_start: RefCell<(Option<std::path::PathBuf>, bool)>,
     imports: Rc<VecModel<ImportRow>>,
     products: Rc<VecModel<SharedString>>,
     /// The product ids behind `products`, which shows their names.
@@ -144,7 +149,7 @@ fn show_install_size(app: &App, f: &AddForm, w: &MainWindow, m: &Models) {
                 Err(e) => (e.to_string(), true),
                 Ok(tags) => {
                     let dir = w.get_inst_dir();
-                    let dir = std::path::Path::new(dir.trim());
+                    let dir = &typed_path(&dir);
                     let (all, missing) = sizes.size(&tags);
                     let bytes = if f.sibling_root() == Some(dir) { missing } else { all };
                     let free = app.free_space(f, dir);
@@ -231,7 +236,7 @@ fn default_install_dir(f: &AddForm, w: &MainWindow) -> String {
         Some(d) if !d.is_empty() => d.to_string(),
         _ => bnet_core::catalog::display_name(&f.product).to_string(),
     };
-    let prefix = w.get_add_prefix();
+    let prefix = w.get_inst_prefix();
     let base = match &f.faugus {
         Some(p) if !prefix.is_empty() && std::path::Path::new(prefix.as_str()) == p => p.join("drive_c/Program Files (x86)"),
         _ => std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Games"),
@@ -325,6 +330,9 @@ fn give_popout_icon(app: &App, m: &Models) {
 
 fn sync(app: &App, w: &MainWindow, m: &Models) {
     sync_install(app, w, m);
+    if app.gs_changed.take() {
+        load_family(app, w);
+    }
     sync_modify(app, w, m);
     sync_downloads(app, w, m);
     sync_about(app, w);
@@ -1337,6 +1345,7 @@ fn load_settings(app: &App, w: &MainWindow, m: &Models) {
     apply_interface(app, w);
     let s = &app.cfg.settings;
     w.set_own_region_index(region_index(&s.region));
+    w.set_new_games_prefix(ss(s.prefix.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
     w.set_after_launch(match s.after_launch {
         AfterLaunch::Keep => 0,
         AfterLaunch::Minimize => 1,
@@ -1441,6 +1450,8 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     s.auto_update = w.get_auto_update();
     s.downloads_at_once = w.get_downloads_at_once().clamp(1, 8) as u32;
     s.pause_while_playing = w.get_pause_while_playing() == 1;
+    let p = w.get_new_games_prefix();
+    s.prefix = Some(p.trim()).filter(|p| !p.is_empty()).map(typed_path);
     s.notify_messages = w.get_notify_messages();
     s.message_sound = w.get_message_sound();
     s.close_to_tray = w.get_close_to_tray();
@@ -1462,7 +1473,7 @@ fn store_settings(app: &mut App, w: &MainWindow) {
         let mut g = app.cfg.settings_of(&family);
         g.region = region_code(w.get_gs_region_index());
         let p = w.get_gs_prefix().to_string();
-        g.prefix = if p.is_empty() { None } else { Some(p.into()) };
+        g.prefix = if p.is_empty() { None } else { Some(typed_path(&p)) };
         g.runtime = usize::try_from(w.get_gs_runtime_index() - 1).ok().and_then(|i| runtimes.get(i).cloned());
         g.launcher = if w.get_gs_launcher_index() == 1 { Launcher::Umu } else { Launcher::Proton };
         g.args = w.get_gs_args().split_whitespace().map(String::from).collect();
@@ -1481,14 +1492,14 @@ fn store_settings(app: &mut App, w: &MainWindow) {
 }
 
 /// Opens the add-game dialog on installing `product`.
-fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str, near: Option<(std::path::PathBuf, Option<std::path::PathBuf>)>) {
+fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str, near: Option<std::path::PathBuf>) {
     use bnet_core::catalog::CATALOG;
     // A WoW flavor is installed as WoW; a product the catalog does not know leaves the first game chosen.
     let index = CATALOG.iter().position(|e| e.product == product).unwrap_or(0);
     let product = CATALOG[index].product;
     app.borrow_mut().add_open();
-    if let (Some((root, _)), Some(form)) = (&near, app.borrow_mut().add.as_mut()) {
-        form.sibling = Some((product.to_string(), root.clone()));
+    if let (Some(root), Some(form)) = (near, app.borrow_mut().add.as_mut()) {
+        form.sibling = Some((product.to_string(), root));
     }
     let a = app.borrow();
     let form = a.add.as_ref().expect("just opened");
@@ -1498,13 +1509,15 @@ fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str,
     win.set_add_root(ss(""));
     let region = a.cfg.settings.region.clone();
     win.set_add_region_index(region_index(&region));
-    win.set_add_prefix(ss(near.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| p.display().to_string()).unwrap_or_default()));
     win.set_inst_faugus(ss(form.faugus.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
     refresh_products(win, m, Some(product));
     // Installing is the first choice; the chosen game is looked up right away.
     m.inst_games.set_vec(CATALOG.iter().map(|e| SharedString::from(e.name)).collect::<Vec<_>>());
     win.set_inst_game_index(index as i32);
     win.set_add_mode(0);
+    list_prefixes(&a, m);
+    reset_inst_prefix(&a, win, m);
+    reset_add_prefix(&a, win, m);
     win.set_inst_dir(ss(""));
     m.inst_locales.set_vec(vec![]);
     m.inst_packages.set_vec(vec![]);
@@ -1516,8 +1529,8 @@ fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str,
 
 /// Lists the products of the install folder (or the usual WoW ones), keeping the chosen one, or `prefer`, selected.
 fn refresh_products(w: &MainWindow, m: &Models, prefer: Option<&str>) {
-    let root = w.get_add_root().to_string();
-    let from_info: Vec<String> = Install::open(std::path::Path::new(&root)).map(|i| i.info.rows.iter().map(|r| r.product.clone()).collect()).unwrap_or_default();
+    let root = typed_path(&w.get_add_root());
+    let from_info: Vec<String> = Install::open(&root).map(|i| i.info.rows.iter().map(|r| r.product.clone()).collect()).unwrap_or_default();
     let ids: Vec<String> = if from_info.is_empty() { PRODUCTS.iter().map(|p| p.to_string()).collect() } else { from_info };
     let chosen = prefer.map(str::to_string).or_else(|| m.product_ids.borrow().get(w.get_add_product_index() as usize).cloned());
     let index = chosen.and_then(|c| ids.iter().position(|p| *p == c)).unwrap_or(0);
@@ -1525,7 +1538,7 @@ fn refresh_products(w: &MainWindow, m: &Models, prefer: Option<&str>) {
     *m.product_ids.borrow_mut() = ids;
     w.set_add_product_index(index as i32);
     // Everything that is in the folder (or the folders below it) can be added in one go.
-    let found = bnet_core::install::scan_folder(std::path::Path::new(root.trim()));
+    let found = bnet_core::install::scan_folder(&root);
     let all: Vec<String> = found.iter().flat_map(|f| f.products.iter().map(|p| bnet_core::catalog::product_label(p))).collect();
     w.set_add_found_count(all.len() as i32);
     w.set_add_found(ss(if all.len() > 1 { format!("Found: {}", all.join(", ")) } else { String::new() }));
@@ -1538,16 +1551,87 @@ fn import_rows(app: &App) -> Vec<ImportRow> {
 }
 
 /// Fills the add-existing form from an install folder: its name, the wine prefix around it and the products in it.
-fn fill_existing(win: &MainWindow, m: &Models, p: &std::path::Path) {
+fn fill_existing(app: &App, win: &MainWindow, m: &Models, p: &std::path::Path) {
     win.set_add_root(ss(p.display().to_string()));
     if win.get_add_name().is_empty() {
         win.set_add_name(ss(p.file_name().map(|n| n.to_string_lossy().to_lowercase().replace(' ', "-")).unwrap_or_default()));
     }
-    // The wineprefix is the directory above drive_c, when there is one.
-    if let Some(pfx) = p.ancestors().find(|x| x.join("drive_c").is_dir()) {
-        win.set_add_prefix(ss(pfx.display().to_string()));
-    }
+    reset_add_prefix(app, win, m);
     refresh_products(win, m, None);
+}
+
+/// Lists the Wine prefixes there are: the one for new games, those of the games, Faugus's, and those of removed games.
+fn list_prefixes(app: &App, m: &Models) {
+    use bnet_core::catalog::{family_id, family_name};
+    let mut found: Vec<(std::path::PathBuf, Vec<String>)> = app.cfg.settings.prefix.iter().map(|p| (p.clone(), vec!["for new games".to_string()])).collect();
+    let mut note = |p: &std::path::Path, what: &str| match found.iter_mut().find(|(q, _)| q == p) {
+        Some((_, notes)) if notes.iter().any(|n| n == what) => {}
+        Some((_, notes)) => notes.push(what.into()),
+        None => found.push((p.to_path_buf(), vec![what.into()])),
+    };
+    for n in app.ordered_games() {
+        let g = &app.cfg.games[&n];
+        if let Some(p) = &g.prefix {
+            note(p, family_name(family_id(&g.product)));
+        }
+    }
+    for (family, p) in bnet_core::config::made_prefixes() {
+        note(&p, family_name(&family));
+    }
+    if let Some(p) = app.add.as_ref().and_then(|f| f.faugus.as_ref()) {
+        note(p, "Faugus");
+    }
+    for (family, s) in &app.cfg.game_settings {
+        if let Some(p) = s.prefix.as_ref().filter(|p| p.is_dir()) {
+            note(p, family_name(family));
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let label = |p: &std::path::Path| p.strip_prefix(&home).map_or(p.display().to_string(), |r| format!("~/{}", r.display()));
+    let mut rows = vec![ss("Create a new one")];
+    rows.extend(found.iter().map(|(p, notes)| ss(format!("{} ({})", label(p), notes.join(", ")))));
+    rows.push(ss("Choose a folder..."));
+    set_vec(&m.prefixes, rows);
+    *m.prefix_paths.borrow_mut() = std::iter::once(String::new()).chain(found.iter().map(|(p, _)| p.display().to_string())).chain([String::new()]).collect();
+}
+
+/// Chooses a Wine prefix for the game to install, or for the install to add; without a path a new one.
+fn show_prefix(win: &MainWindow, m: &Models, install: bool, path: Option<&std::path::Path>) {
+    let path = path.unwrap_or(std::path::Path::new(""));
+    let paths = m.prefix_paths.borrow();
+    let index = paths.iter().position(|p| std::path::Path::new(p) == path).unwrap_or(paths.len() - 1) as i32;
+    let text = ss(path.display().to_string());
+    if install {
+        win.set_inst_prefix_index(index);
+        win.set_inst_prefix(text);
+    } else {
+        win.set_add_prefix_index(index);
+        win.set_add_prefix(text);
+    }
+}
+
+/// Goes back to the Wine prefix the chosen game starts with.
+fn reset_inst_prefix(app: &App, win: &MainWindow, m: &Models) {
+    let product = bnet_core::catalog::CATALOG.get(win.get_inst_game_index().max(0) as usize).map_or("", |e| e.product);
+    win.set_inst_prefix_fixed(app.cfg.version_prefix(product).is_some());
+    show_prefix(win, m, true, app.cfg.default_prefix(product).as_deref());
+}
+
+/// The Wine prefix the install to add starts with, and whether it has to keep it. With several games, none decides for the others.
+fn start_prefix(app: &App, win: &MainWindow) -> (Option<std::path::PathBuf>, bool) {
+    use bnet_core::catalog::family_id;
+    let root = typed_path(&win.get_add_root());
+    let products: Vec<String> = bnet_core::install::scan_folder(&root).into_iter().flat_map(|f| f.products).collect();
+    let game = products.first().filter(|f| products.iter().all(|p| family_id(p) == family_id(f))).map_or("", |p| p.as_str());
+    (app.cfg.start_prefix(game, &root), app.cfg.version_prefix(game).is_some())
+}
+
+/// Goes back to the Wine prefix the install to add starts with.
+fn reset_add_prefix(app: &App, win: &MainWindow, m: &Models) {
+    let start = start_prefix(app, win);
+    show_prefix(win, m, false, start.0.as_deref());
+    win.set_add_prefix_fixed(start.1);
+    *m.prefix_start.borrow_mut() = start;
 }
 
 fn resize_direction(dir: i32) -> winit::window::ResizeDirection {
@@ -1592,6 +1676,9 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         runtimes: Rc::new(VecModel::default()),
         families: Rc::new(VecModel::default()),
         detected: Rc::new(VecModel::default()),
+        prefixes: Rc::new(VecModel::default()),
+        prefix_paths: RefCell::new(Vec::new()),
+        prefix_start: Default::default(),
         imports: Rc::new(VecModel::default()),
         products: Rc::new(VecModel::default()),
         product_ids: RefCell::new(Vec::new()),
@@ -1648,6 +1735,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     w.set_licenses(ModelRc::from(m.licenses.clone()));
     w.set_gs_runtimes(ModelRc::from(m.runtimes.clone()));
     w.set_add_detected(ModelRc::from(m.detected.clone()));
+    w.set_add_prefixes(ModelRc::from(m.prefixes.clone()));
     w.set_import_rows(ModelRc::from(m.imports.clone()));
     w.set_add_products(ModelRc::from(m.products.clone()));
     w.set_inst_games(ModelRc::from(m.inst_games.clone()));
@@ -2072,7 +2160,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let Some(win) = weak.upgrade() else { return };
             let near = {
                 let a = app.borrow();
-                a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).zip(a.page_product()).map(|(g, p)| (p, (g.root.clone(), g.prefix.clone())))
+                a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).zip(a.page_product()).map(|(g, p)| (p, g.root.clone()))
             };
             let Some((product, near)) = near else { return };
             open_add(&app, &win, &m, &product, Some(near));
@@ -2084,7 +2172,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let Some(win) = weak.upgrade() else { return };
             let near = {
                 let a = app.borrow();
-                a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).map(|g| (g.root.clone(), g.prefix.clone()))
+                a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).map(|g| g.root.clone())
             };
             open_add(&app, &win, &m, &product, near);
         });
@@ -2102,20 +2190,22 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let Some(win) = weak.upgrade() else { return };
             let a = app.borrow();
             let Some(f) = a.add.as_ref() else { return };
-            win.set_add_prefix(win.get_inst_faugus());
+            show_prefix(&win, &m, true, f.faugus.as_deref());
             win.set_inst_dir(ss(default_install_dir(f, &win)));
             show_install_size(&a, f, &win, &m);
         });
     }
     {
         // The dialog blocks until it is answered, so it runs on a thread and the answer comes back to this one.
-        let (weak, m) = (w.as_weak(), m.clone());
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_browse(move |kind| {
             let Some(win) = weak.upgrade() else { return };
             let (title, current) = match kind {
                 0 => ("Install folder", win.get_inst_dir()),
                 1 => ("Existing install folder", win.get_add_root()),
                 2 => ("Wine prefix", win.get_add_prefix()),
+                5 => ("Wine prefix", win.get_inst_prefix()),
+                4 => ("Wine prefix for new games", win.get_new_games_prefix()),
                 _ => ("Wine prefix", win.get_gs_prefix()),
             };
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2123,7 +2213,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             std::thread::spawn(move || {
                 let _ = tx.send(crate::folder::pick(title, &current));
             });
-            let (weak, m) = (weak.clone(), m.clone());
+            let (app, weak, m) = (app.clone(), weak.clone(), m.clone());
             let _ = slint::spawn_local(async move {
                 let (Ok(Some(dir)), Some(win)) = (rx.await, weak.upgrade()) else { return };
                 let text = ss(dir.display().to_string());
@@ -2132,8 +2222,12 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                         win.set_inst_dir(text);
                         win.invoke_inst_changed();
                     }
-                    1 => fill_existing(&win, &m, &dir),
-                    2 => win.set_add_prefix(text),
+                    1 => fill_existing(&app.borrow(), &win, &m, &dir),
+                    2 | 5 => show_prefix(&win, &m, kind == 5, Some(&dir)),
+                    4 => {
+                        win.set_new_games_prefix(text);
+                        win.invoke_settings_changed();
+                    }
                     _ => {
                         win.set_gs_prefix(text);
                         win.invoke_settings_changed();
@@ -2148,13 +2242,17 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let Some(win) = weak.upgrade() else { return };
             let a = app.borrow();
             let Some(p) = a.add.as_ref().and_then(|f| f.detected.get(i as usize)) else { return };
-            fill_existing(&win, &m, p);
+            fill_existing(&a, &win, &m, p);
         });
     }
     {
-        let (weak, m) = (w.as_weak(), m.clone());
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_add_root_edited(move || {
             if let Some(win) = weak.upgrade() {
+                // What was chosen stays while the folder is typed, unless that leads to another prefix.
+                if start_prefix(&app.borrow(), &win) != *m.prefix_start.borrow() {
+                    reset_add_prefix(&app.borrow(), &win, &m);
+                }
                 refresh_products(&win, &m, None);
             }
         });
@@ -2198,6 +2296,10 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let Some(win) = weak.upgrade() else { return };
             app.borrow_mut().import_one(i.max(0) as usize);
             set_vec(&m.imports, import_rows(&app.borrow()));
+            // The game brought its prefix along, which another version of it shares.
+            list_prefixes(&app.borrow(), &m);
+            reset_inst_prefix(&app.borrow(), &win, &m);
+            reset_add_prefix(&app.borrow(), &win, &m);
             // Nothing left to import: the dialog has done its job.
             if m.imports.row_count() == 0 {
                 app.borrow_mut().add = None;
@@ -2222,13 +2324,35 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         win.set_add_open(false);
     });
     {
-        let (app, weak) = (app.clone(), w.as_weak());
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_inst_game_picked(move |i| {
             let (Some(win), Some(e)) = (weak.upgrade(), bnet_core::catalog::CATALOG.get(i as usize)) else { return };
             let region = region_code(win.get_add_region_index());
             app.borrow_mut().fetch_install_info(e.product, &region);
             win.set_inst_busy(true);
+            reset_inst_prefix(&app.borrow(), &win, &m);
             win.invoke_inst_changed();
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_add_prefix_picked(move |install| {
+            let Some(win) = weak.upgrade() else { return };
+            let index = if install { win.get_inst_prefix_index() } else { win.get_add_prefix_index() };
+            let path = ss(m.prefix_paths.borrow().get(index as usize).cloned().unwrap_or_default());
+            if !install {
+                return win.set_add_prefix(path);
+            }
+            // The folder follows into Faugus's prefix and out of it, unless another one was chosen.
+            let a = app.borrow();
+            let usual = || a.add.as_ref().map(|f| ss(default_install_dir(f, &win)));
+            let follows = usual() == Some(win.get_inst_dir());
+            win.set_inst_prefix(path);
+            if let (true, Some(dir)) = (follows, usual()) {
+                win.set_inst_dir(dir);
+                drop(a);
+                win.invoke_inst_changed();
+            }
         });
     }
     {
@@ -2258,7 +2382,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let Some(win) = weak.upgrade() else { return };
             let Some(e) = bnet_core::catalog::CATALOG.get(win.get_inst_game_index().max(0) as usize) else { return };
             let Some((locale, speech, skip)) = app.borrow().add.as_ref().map(|f| install_choice(f, &win, &m)) else { return };
-            let req = InstallRequest { product: e.product.to_string(), locale, speech, root: win.get_inst_dir().to_string(), region: region_code(win.get_add_region_index()), prefix: win.get_add_prefix().to_string(), skip };
+            let req = InstallRequest { product: e.product.to_string(), locale, speech, root: win.get_inst_dir().to_string(), region: region_code(win.get_add_region_index()), prefix: win.get_inst_prefix().to_string(), skip };
             let ok = app.borrow_mut().install_confirm(req);
             if ok {
                 app.borrow_mut().add = None;
@@ -2696,6 +2820,7 @@ mod tests {
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", &dir);
             std::env::set_var("XDG_STATE_HOME", &dir);
+            std::env::set_var("HOME", &dir);
         }
         std::fs::create_dir_all(dir.join("bnet-client")).unwrap();
         std::fs::write(bnet_core::config::config_path(), "[settings]\nregion = \"kr\"\nlimit_download = true\ndownload_limit_kbps = 5000\n").unwrap();
@@ -2736,6 +2861,144 @@ mod tests {
         }
         assert!(free(std::path::Path::new("/")).unwrap().is_some());
         app.borrow_mut().add = None;
+
+        // A game added without a prefix gets a new one, whatever the others use and one of its kind had before.
+        {
+            let mut a = app.borrow_mut();
+            let game = |product: &str, prefix: std::path::PathBuf| bnet_core::config::Game { product: product.into(), prefix: Some(prefix), ..crate::controller::account_game("eu".into()) };
+            for (name, product) in [("ow", "pro"), ("w3", "w3")] {
+                a.cfg.games.insert(name.into(), game(product, "/shared".into()));
+            }
+            a.cfg.apply_settings();
+            a.cfg.game_settings.get_mut("w3").unwrap().env = [("CACHE", "/shared"), ("SUB", "/shared/x"), ("OTHER", "/shared2")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+            a.cfg.games.remove("w3");
+            let new = a.cfg.new_prefix("w3");
+            assert!(new.ends_with("prefixes/w3"), "{new:?}");
+            a.cfg.follow_prefix("w3", &new);
+            a.cfg.games.insert("w3".into(), game("w3", new.clone()));
+            a.cfg.apply_settings();
+            assert_eq!((a.cfg.games["w3"].prefix.as_ref(), a.cfg.games["ow"].prefix.as_deref()), (Some(&new), Some(std::path::Path::new("/shared"))));
+            assert_eq!(a.cfg.new_prefix("w3"), new, "another version of it");
+            let env = &a.cfg.games["w3"].env;
+            assert_eq!((std::path::Path::new(&env["CACHE"]), std::path::Path::new(&env["SUB"]), env["OTHER"].as_str()), (new.as_path(), new.join("x").as_path(), "/shared2"));
+            // Its executable is not in the new prefix, so it comes from Blizzard.
+            let info = bnet_core::fresh::ProductInfo { exe: Some("x86_64/Warcraft III.exe".into()), args: vec!["-launch".into()], ..Default::default() };
+            a.sender()(crate::controller::Msg::Executable("w3".into(), info));
+            a.drain();
+            assert_eq!((a.cfg.games["w3"].exe.as_deref(), &a.cfg.games["w3"].args[..]), (Some("x86_64/Warcraft III.exe"), &["-launch".to_string()][..]));
+            a.cfg.games.clear();
+            a.cfg.game_settings.clear();
+        }
+
+        // The Wine prefix of a new game: its own, one that is there, or any folder. Versions of a game share one.
+        {
+            let game = |product: &str, prefix: &str| bnet_core::config::Game { product: product.into(), prefix: Some(prefix.into()), ..crate::controller::account_game("eu".into()) };
+            app.borrow_mut().cfg.games.extend([("wow".to_string(), game("wow", "/shared")), ("ow".to_string(), game("pro", "/shared"))]);
+            let picked = || (w.get_inst_prefix_index(), w.get_inst_prefix().to_string(), w.get_inst_prefix_fixed());
+            let added = || (w.get_add_prefix_index(), w.get_add_prefix().to_string());
+            w.invoke_install_product("fenris".into());
+            assert_eq!(w.get_add_prefixes().iter().take(2).collect::<Vec<_>>(), ["Create a new one", "/shared (World of Warcraft, Overwatch)"]);
+            assert_eq!(picked(), (0, String::new(), false));
+            w.set_inst_prefix_index(1);
+            w.invoke_add_prefix_picked(true);
+            assert_eq!(picked(), (1, "/shared".into(), false));
+            w.invoke_install_product("wow_classic".into());
+            assert_eq!(picked(), (1, "/shared".into(), true));
+            assert_eq!(app.borrow().add.as_ref().unwrap().sibling_root(), Some(app.borrow().cfg.games["wow"].root.as_path()), "it goes in the same folder");
+            // A slash at the end is the same prefix, and one of a removed game can be had again.
+            app.borrow_mut().cfg.games.get_mut("wow").unwrap().prefix = Some("/shared/".into());
+            w.invoke_install_product("wow_classic".into());
+            assert_eq!((picked().0, picked().2), (1, true));
+            let made = dir.join(".local/share/bnet-client/prefixes");
+            let (kept, second) = (made.join("w3"), made.join("w3-2"));
+            std::fs::create_dir_all(&kept).unwrap();
+            w.invoke_install_product("w3".into());
+            assert_eq!((picked().1, picked().2), (kept.display().to_string(), false));
+            assert!(w.get_add_prefixes().iter().any(|p| p == "~/.local/share/bnet-client/prefixes/w3 (Warcraft III: Reforged)"), "{:?}", w.get_add_prefixes().iter().collect::<Vec<_>>());
+            // Also one elsewhere, if it is still there.
+            let old = dir.join("old");
+            std::fs::create_dir_all(&old).unwrap();
+            app.borrow_mut().cfg.game_settings.insert("w3".into(), bnet_core::config::GameSettings { prefix: Some(old.clone()), ..Default::default() });
+            w.invoke_install_product("fenris".into());
+            assert!(w.get_add_prefixes().iter().any(|p| p == "~/old (Warcraft III: Reforged)"));
+            w.invoke_install_product("w3".into());
+            assert_eq!(picked().1, old.display().to_string());
+            // A new one is really new. Of several, the last one is offered.
+            assert_eq!(app.borrow().cfg.new_prefix("w3"), second);
+            std::fs::create_dir_all(&second).unwrap();
+            assert_eq!(app.borrow().cfg.new_prefix("w3"), made.join("w3-3"));
+            for p in [&kept, &second] {
+                app.borrow_mut().cfg.game_settings.insert("w3".into(), bnet_core::config::GameSettings { prefix: Some(p.clone()), ..Default::default() });
+                assert_eq!(app.borrow().cfg.default_prefix("w3").as_ref(), Some(p));
+            }
+            app.borrow_mut().cfg.settings.prefix = Some("/all".into());
+            w.invoke_install_product("fenris".into());
+            assert_eq!(picked(), (1, "/all".into(), false));
+            w.set_add_mode(1);
+            assert_eq!(added(), (1, "/all".into()));
+            // One that was chosen stays while the folder is typed.
+            w.set_add_prefix_index(2);
+            w.invoke_add_prefix_picked(false);
+            w.set_add_root("/nowhere".into());
+            w.invoke_add_root_edited();
+            assert_eq!((added().0, picked()), (2, (1, "/all".into(), false)));
+            // Typed, a folder in a prefix finds it too. What is chosen then counts for "Add all" as well.
+            let around = dir.join("around");
+            let root = around.join("drive_c/w3");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(".build.info"), "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0\neu|1|aa|bb||p|h|s|t|1.0||w3\n").unwrap();
+            w.set_add_root(ss(root.display().to_string()));
+            w.invoke_add_root_edited();
+            assert_eq!(w.get_add_prefix(), around.display().to_string());
+            // A folder outside of a prefix finds the one made for its game, if none is set for new games.
+            let moved = dir.join("moved/w3");
+            std::fs::create_dir_all(&moved).unwrap();
+            std::fs::copy(root.join(".build.info"), moved.join(".build.info")).unwrap();
+            let all = app.borrow_mut().cfg.settings.prefix.take();
+            w.set_add_root(ss(moved.display().to_string()));
+            w.invoke_add_root_edited();
+            assert_eq!((w.get_add_prefix().to_string(), w.get_add_prefix_fixed()), (second.display().to_string(), false));
+            // So does the folder above it, with no other game in there.
+            w.set_add_root("".into());
+            w.invoke_add_root_edited();
+            w.set_add_root(ss(dir.join("moved").display().to_string()));
+            w.invoke_add_root_edited();
+            assert_eq!(w.get_add_prefix(), second.display().to_string());
+            // Another version of the game decides, even over the prefix around the folder.
+            app.borrow_mut().cfg.games.insert("w3".into(), game("w3", "/shared"));
+            w.set_add_root(ss(root.display().to_string()));
+            w.invoke_add_root_edited();
+            assert_eq!((w.get_add_prefix().to_string(), w.get_add_prefix_fixed()), ("/shared".to_string(), true));
+            // The install folder goes into Faugus's prefix and out of it with the choice.
+            w.invoke_install_product("fenris".into());
+            app.borrow_mut().add.as_mut().unwrap().faugus = Some("/shared".into());
+            w.invoke_inst_use_faugus();
+            assert!(w.get_inst_dir().starts_with("/shared/drive_c/"), "{}", w.get_inst_dir());
+            w.set_inst_prefix_index(0);
+            w.invoke_add_prefix_picked(true);
+            assert!(w.get_inst_dir().starts_with(dir.join("Games").to_str().unwrap()), "{}", w.get_inst_dir());
+            app.borrow_mut().cfg.settings.prefix = all;
+            w.set_add_open(false);
+            let mut a = app.borrow_mut();
+            let mut add = |folder: &std::path::Path, prefix: &str| {
+                a.cfg.games.retain(|_, g| g.product != "w3");
+                assert!(a.add_all(&crate::controller::AddForm { root: folder.display().to_string(), prefix: prefix.into(), region: "eu".into(), ..Default::default() }), "{:?}", a.error);
+                a.cfg.games.values().find(|g| g.product == "w3").unwrap().prefix.clone().unwrap()
+            };
+            assert_eq!(add(&root, ""), made.join("w3-3"));
+            // Not "/all": adding creates the folder, which only root can do there, and one that is there is kept.
+            let last = dir.join("last");
+            assert_eq!(add(&root, last.to_str().unwrap()), last);
+            // Several games at once: each gets the one it had.
+            let other = dir.join("moved/ow");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join(".build.info"), std::fs::read_to_string(root.join(".build.info")).unwrap().replace("||w3", "||pro")).unwrap();
+            assert_eq!(add(&dir.join("moved"), ""), last);
+            assert_eq!(a.cfg.games.values().find(|g| g.product == "pro").unwrap().prefix, Some("/shared".into()));
+            (a.add, a.cfg.settings.prefix, a.selected) = (None, None, None);
+            a.cfg.games.clear();
+            a.cfg.game_settings.clear();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

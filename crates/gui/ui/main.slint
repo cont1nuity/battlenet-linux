@@ -330,6 +330,21 @@ component Field inherits HorizontalLayout {
     @children
 }
 
+/// The Wine prefix of a game to add: a new one, one that is there, or (the last choice) any folder.
+component PrefixField inherits VerticalLayout {
+    in property <[string]> choices;
+    in-out property <int> index;
+    in-out property <string> folder;
+    // another version of the game is set up already, and they share one
+    in property <bool> fixed;
+    callback picked();
+    callback browse();
+    spacing: 10px;
+    Field { label: "Wine prefix"; ComboBox { model: root.choices; current-index <=> root.index; enabled: !root.fixed; selected(v) => { root.picked(); } } }
+    if root.index == root.choices.length - 1: Field { label: ""; Input { text <=> root.folder; placeholder-text: "folder of the prefix"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(); } } }
+    if root.fixed: Text { text: "All versions of a game share one."; color: P.weak; font-size: 12px * Fonts.scale; }
+}
+
 /// A tab above the library: a list of games and how many there are.
 component LibTab inherits Rectangle {
     in property <string> text;
@@ -686,6 +701,7 @@ export component MainWindow inherits Window {
     in property <[string]> regions;
     in-out property <int> gs-region-index;
     in-out property <int> own-region-index;
+    in-out property <string> new-games-prefix;
     in property <bool> gs-show-login;
     in property <[HelpItem]> gs-args-help;
     in property <[HelpItem]> gs-env-help;
@@ -822,7 +838,17 @@ export component MainWindow inherits Window {
     in-out property <string> add-name;
     in-out property <string> add-root;
     in-out property <int> add-region-index: 1;
+    in property <[string]> add-prefixes;
+    // of the game to install, and of the install to add; empty: a new one
+    in-out property <string> inst-prefix;
+    in-out property <int> inst-prefix-index;
+    in-out property <bool> inst-prefix-fixed;
     in-out property <string> add-prefix;
+    in-out property <int> add-prefix-index;
+    in-out property <bool> add-prefix-fixed;
+    // any folder is to be used, but none is given yet
+    pure function prefix-missing(index: int, folder: string) -> bool { return index == root.add-prefixes.length - 1 && folder == ""; }
+    callback add-prefix-picked(install: bool);
     in property <[string]> add-products;
     in-out property <int> add-product-index;
     // pick a folder with the desktop's dialog: 0 install folder, 1 existing install, 2 add-dialog prefix, 3 game settings prefix
@@ -1216,7 +1242,7 @@ export component MainWindow inherits Window {
     // ===== settings dialog =====
     if root.settings-live: Dialog {
         open: root.settings-open; faded-out => { root.settings-live = false; }
-        heading: "Settings"; dialog-width: 820px; dialog-height: 600px; close-outside: true;
+        heading: "Settings"; dialog-width: 820px; dialog-height: min(660px, root.height - 40px); close-outside: true;
         closed => { root.close-settings(); }
         HorizontalLayout {
             VerticalLayout {
@@ -1232,22 +1258,34 @@ export component MainWindow inherits Window {
             Rectangle { width: 1px; background: P.line; }
             VerticalLayout {
                 padding: 22px; spacing: 14px; alignment: start;
-                if root.settings-tab == 0: VerticalLayout {
-                    spacing: 10px;
-                    Text { text: "Your region"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
-                    ComboBox { width: 280px; model: root.regions; current-index <=> root.own-region-index; selected(v) => { root.settings-changed(); } }
-                    Text { text: "Where you log in, for friends, chat and the shop, and what games you add start with. Each game can have another one in Game Settings."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
-                    Text { text: "When I launch a game"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
-                    ComboBox { width: 280px; model: ["Keep the launcher open", "Minimize the launcher", "Close the launcher"]; current-index <=> root.after-launch; selected(v) => { root.settings-changed(); } }
-                    Text { text: "Messages"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
-                    CheckBox { text: "Show a notification for new messages (not while a game is running)"; checked <=> root.notify-messages; toggled => { root.settings-changed(); } }
-                    CheckBox { text: "Play a sound for new messages"; checked <=> root.message-sound; enabled: root.notify-messages; toggled => { root.settings-changed(); } }
-                    Text { text: "System tray"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
-                    CheckBox { text: "Closing the window keeps the launcher running in the tray"; checked <=> root.close-to-tray; enabled: root.tray-available; toggled => { root.settings-changed(); } }
-                    if !root.tray-available: Text { text: "No system tray was found on this desktop."; color: P.weak; font-size: 12px * Fonts.scale; }
-                    Text { text: "Start-up"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
-                    CheckBox { text: "Start the launcher when I log in"; checked <=> root.autostart; toggled => { root.settings-changed(); } }
-                    Text { text: "It starts in the system tray when there is one, else it opens its window."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                if root.settings-tab == 0: ScrollView {
+                    // the dialog without its heading and the space around this
+                    height: min(660px, root.height - 40px) - 90px;
+                    VerticalLayout {
+                        padding-right: 14px; alignment: start;
+                        spacing: 10px;
+                        Text { text: "Your region"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                        ComboBox { width: 280px; model: root.regions; current-index <=> root.own-region-index; selected(v) => { root.settings-changed(); } }
+                        Text { text: "Where you log in, for friends, chat and the shop, and what games you add start with. Each game can have another one in Game Settings."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                        Text { text: "Wine prefix for new games"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Input { text <=> root.new-games-prefix; placeholder-text: "a new one for each game"; edited(t) => { root.settings-changed(); } }
+                            Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(4); } }
+                        }
+                        Text { text: "What a game you install or add starts with. The games you have keep theirs."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                        Text { text: "When I launch a game"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                        ComboBox { width: 280px; model: ["Keep the launcher open", "Minimize the launcher", "Close the launcher"]; current-index <=> root.after-launch; selected(v) => { root.settings-changed(); } }
+                        Text { text: "Messages"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                        CheckBox { text: "Show a notification for new messages (not while a game is running)"; checked <=> root.notify-messages; toggled => { root.settings-changed(); } }
+                        CheckBox { text: "Play a sound for new messages"; checked <=> root.message-sound; enabled: root.notify-messages; toggled => { root.settings-changed(); } }
+                        Text { text: "System tray"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                        CheckBox { text: "Closing the window keeps the launcher running in the tray"; checked <=> root.close-to-tray; enabled: root.tray-available; toggled => { root.settings-changed(); } }
+                        if !root.tray-available: Text { text: "No system tray was found on this desktop."; color: P.weak; font-size: 12px * Fonts.scale; }
+                        Text { text: "Start-up"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                        CheckBox { text: "Start the launcher when I log in"; checked <=> root.autostart; toggled => { root.settings-changed(); } }
+                        Text { text: "It starts in the system tray when there is one, else it opens its window."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                    }
                 }
                 if root.settings-tab == 1: VerticalLayout {
                     spacing: 12px;
@@ -1302,7 +1340,7 @@ export component MainWindow inherits Window {
                                 if i == root.gs-open: VerticalLayout {
                                     padding-left: 12px; padding-right: 12px; padding-bottom: 10px; spacing: 10px;
                                     Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.gs-region-index; selected(v) => { root.settings-changed(); } } }
-                                    Field { label: "Wine prefix"; Input { text <=> root.gs-prefix; edited(t) => { root.settings-changed(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(3); } } }
+                                    Field { label: "Wine prefix"; Input { text <=> root.gs-prefix; placeholder-text: root.gs-versions.length == 0 ? "chosen when you add it" : ""; edited(t) => { root.settings-changed(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(3); } } }
                                     Field { label: "Proton runtime"; ComboBox { width: 260px; model: root.gs-runtimes; current-index <=> root.gs-runtime-index; selected(v) => { root.settings-changed(); } } }
                                     Field { label: "Launcher"; ComboBox { width: 160px; model: ["proton", "umu"]; current-index <=> root.gs-launcher-index; selected(v) => { root.settings-changed(); } } }
                                     Field {
@@ -1482,14 +1520,14 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 10px; padding-right: 14px; alignment: start;
-                        if root.inst-faugus != "": Text { text: "Faugus has a Battle.net folder"; color: P.weak; font-size: 13px * Fonts.scale; }
-                        if root.inst-faugus != "": Btn { text: root.inst-faugus; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.inst-use-faugus(); } }
+                        if root.inst-faugus != "" && !root.inst-prefix-fixed: Text { text: "Faugus has a Battle.net folder"; color: P.weak; font-size: 13px * Fonts.scale; }
+                        if root.inst-faugus != "" && !root.inst-prefix-fixed: Btn { text: root.inst-faugus; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.inst-use-faugus(); } }
                         Field { label: "Game"; ComboBox { model: root.inst-games; current-index <=> root.inst-game-index; selected(v) => { root.inst-game-picked(self.current-index); } } }
                         Field { label: root.inst-own-speech ? "Text language" : "Language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-locale-index; enabled: root.inst-locales.length > 0; selected(v) => { root.inst-changed(); } } }
                         if root.inst-own-speech: Field { label: "Spoken language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-speech-index; enabled: root.inst-locales.length > 0; selected(v) => { root.inst-changed(); } } }
                         Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; selected(v) => { root.inst-changed(); } } }
                         Field { label: "Install folder"; Input { text <=> root.inst-dir; edited(t) => { root.inst-changed(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(0); } } }
-                        Field { label: "Wine prefix"; Input { text <=> root.add-prefix; placeholder-text: "same as your other games"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
+                        PrefixField { choices: root.add-prefixes; index <=> root.inst-prefix-index; folder <=> root.inst-prefix; fixed: root.inst-prefix-fixed; picked => { root.add-prefix-picked(true); } browse => { root.browse(5); } }
                         for p[i] in root.inst-packages: Field {
                             label: i == 0 ? "Optional content" : "";
                             CheckBox { text: p.title; checked: p.checked; toggled => { root.inst-package-toggled(i); } }
@@ -1502,7 +1540,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 10px; alignment: end;
                     Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }
-                    Btn { text: "Install"; primary: true; width: 120px * Fonts.scale; enabled: !root.inst-busy && root.inst-locales.length > 0 && root.inst-dir != ""; clicked => { root.inst-confirm(); } }
+                    Btn { text: "Install"; primary: true; width: 120px * Fonts.scale; enabled: !root.inst-busy && root.inst-locales.length > 0 && root.inst-dir != "" && !root.prefix-missing(root.inst-prefix-index, root.inst-prefix); clicked => { root.inst-confirm(); } }
                 }
             }
             if root.add-mode == 1: VerticalLayout {
@@ -1520,14 +1558,14 @@ export component MainWindow inherits Window {
                 Field { label: "Install folder"; Input { text <=> root.add-root; edited(t) => { root.add-root-edited(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(1); } } }
                 Field { label: "Product"; ComboBox { width: 220px; model: root.add-products; current-index <=> root.add-product-index; } }
                 Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }
-                Field { label: "Wine prefix"; Input { text <=> root.add-prefix; placeholder-text: "a new one is created for you"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
-                Text { text: "Leave the prefix empty to get a new one, for an install moved over from Windows. It is set up the first time the game starts."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                PrefixField { choices: root.add-prefixes; index <=> root.add-prefix-index; folder <=> root.add-prefix; fixed: root.add-prefix-fixed; picked => { root.add-prefix-picked(false); } browse => { root.browse(2); } }
+                Text { text: "A new prefix is for an install moved over from Windows. It is set up the first time the game starts. All versions of a game share one. Several games added at once each get the one made for them before."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
                 if root.add-found != "": Text { text: root.add-found; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 10px; alignment: end;
-                    if root.add-found-count > 1: Btn { text: "Add all " + root.add-found-count; width: 130px * Fonts.scale; clicked => { root.add-all(); } }
+                    if root.add-found-count > 1: Btn { text: "Add all " + root.add-found-count; width: 130px * Fonts.scale; enabled: !root.prefix-missing(root.add-prefix-index, root.add-prefix); clicked => { root.add-all(); } }
                     Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }
-                    Btn { text: "Add"; primary: true; width: 100px * Fonts.scale; enabled: root.add-name != "" && root.add-root != ""; clicked => { root.add-confirm(); } }
+                    Btn { text: "Add"; primary: true; width: 100px * Fonts.scale; enabled: root.add-name != "" && root.add-root != "" && !root.prefix-missing(root.add-prefix-index, root.add-prefix); clicked => { root.add-confirm(); } }
                 }
             }
             if root.add-mode == 2: VerticalLayout {
