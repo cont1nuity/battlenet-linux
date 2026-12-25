@@ -937,8 +937,8 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
     soc.set_own_has_avatar(own.is_some());
     soc.set_own_name(ss(c.me.as_deref().map(crate::chat::base_name).unwrap_or_default()));
     soc.set_own_tag(ss(c.me.as_deref().and_then(|m| m.find('#').map(|i| &m[i..])).unwrap_or_default()));
-    let region = app.cfg.settings_of("wow").region;
-    let region_name = bnet_core::catalog::REGIONS.iter().find(|r| r.0.eq_ignore_ascii_case(&region)).map_or(region.as_str(), |r| r.1);
+    let region = &app.cfg.settings.region;
+    let region_name = bnet_core::catalog::REGIONS.iter().find(|r| r.0.eq_ignore_ascii_case(region)).map_or(region.as_str(), |r| r.1);
     soc.set_own_region(ss(region_name.split(" (").next().unwrap_or(region_name)));
 
     match c.open {
@@ -1223,6 +1223,7 @@ fn text_size_index(percent: u32) -> i32 {
 fn load_settings(app: &App, w: &MainWindow, m: &Models) {
     apply_interface(app, w);
     let s = &app.cfg.settings;
+    w.set_own_region_index(region_index(&s.region));
     w.set_after_launch(match s.after_launch {
         AfterLaunch::Keep => 0,
         AfterLaunch::Minimize => 1,
@@ -1319,8 +1320,14 @@ fn store_settings(app: &mut App, w: &MainWindow) {
         g.launcher_login = if family == "wow" { w.get_gs_launcher_login() } else { g.launcher_login };
         app.cfg.set_settings(&family, g);
     }
+    let region = region_code(w.get_own_region_index());
+    let moved = !region.eq_ignore_ascii_case(&app.cfg.settings.region);
+    app.cfg.settings.region = region;
     app.save();
     app.pump();
+    if moved {
+        app.region_changed();
+    }
 }
 
 /// Opens the add-game dialog on installing `product`.
@@ -1339,7 +1346,7 @@ fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str,
     set_vec(&m.imports, import_rows(&a));
     win.set_add_name(ss(""));
     win.set_add_root(ss(""));
-    let region = a.cfg.settings_of("wow").region;
+    let region = a.cfg.settings.region.clone();
     win.set_add_region_index(region_index(&region));
     win.set_add_prefix(ss(near.as_ref().and_then(|(_, p)| p.as_ref()).map(|p| p.display().to_string()).unwrap_or_default()));
     win.set_inst_faugus(ss(form.faugus.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
@@ -1453,7 +1460,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         dl_rows: Rc::new(VecModel::default()),
     });
     w.set_regions(ModelRc::new(VecModel::from(bnet_core::catalog::REGIONS.iter().map(|r| ss(r.1)).collect::<Vec<_>>())));
-    apply_interface(&app.borrow(), w);
+    // Before anything can store them: the "What's new" window has a setting too.
+    load_settings(&app.borrow(), w, &m);
     w.set_gs_families(ModelRc::from(m.families.clone()));
     w.set_avatar_choices(ModelRc::from(m.choices.clone()));
     w.set_changes(ModelRc::from(m.changes.clone()));
@@ -1570,7 +1578,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     on!(on_open_upgrade, |a, win, product| {
         // The shop page of the expansion, in the launcher's own Shop tab.
         let Some(up) = a.upgrades.get(product.as_str()) else { return };
-        let region = a.cfg.settings_of("wow").region.to_lowercase();
+        let region = a.cfg.settings.region.to_lowercase();
         let url = format!("https://{}.shop.battle.net/en-us/product/{}", if region == "cn" { "us" } else { region.as_str() }, up.slug);
         a.shop_go(&url);
         win.set_nav_page(1);
@@ -2184,7 +2192,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
             soc.on_account_action(move |action| {
                 let Some(win) = weak.upgrade() else { return };
-                let region = app.borrow().cfg.settings_of("wow").region.to_lowercase();
+                let region = app.borrow().cfg.settings.region.to_lowercase();
                 let shop = |path: &str| format!("https://{}.shop.battle.net{path}", if region == "cn" { "us" } else { &region });
                 match action.as_str() {
                     "settings" => login::open_browser("https://account.battle.net/"),
@@ -2474,5 +2482,43 @@ mod tests {
         assert_eq!(gametime_text(&AccountStatus { unlimited_time: true, ..Default::default() }, now), "Game time: unlimited");
         assert_eq!(gametime_text(&AccountStatus { play_time_expires: Some(in_ten_days), subscription: true, recurring: true, ..Default::default() }, now), "Subscription renews in 10 days");
         assert_eq!(gametime_text(&AccountStatus::default(), now), "");
+    }
+
+    struct NoScreen(Rc<slint::platform::software_renderer::MinimalSoftwareWindow>);
+
+    impl slint::platform::Platform for NoScreen {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_setting_stored_before_the_settings_were_opened_keeps_the_others() {
+        let dir = std::env::temp_dir().join(format!("bnet-settings-{}", std::process::id()));
+        // No other test here reads these, and the real config and logins stay out of it.
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &dir);
+            std::env::set_var("XDG_STATE_HOME", &dir);
+        }
+        std::fs::create_dir_all(dir.join("bnet-client")).unwrap();
+        std::fs::write(bnet_core::config::config_path(), "[settings]\nregion = \"kr\"\nlimit_download = true\ndownload_limit_kbps = 5000\n").unwrap();
+        slint::platform::set_platform(Box::new(NoScreen(slint::platform::software_renderer::MinimalSoftwareWindow::new(Default::default())))).unwrap();
+        let w = MainWindow::new().unwrap();
+        let app = Rc::new(RefCell::new(App::new(w.as_weak(), false)));
+        let _timer = wire(&w, &app);
+
+        // The checkbox of the "What's new" window.
+        w.set_show_whats_new(false);
+        w.invoke_settings_changed();
+        let s = app.borrow().cfg.settings.clone();
+        assert_eq!((s.region.as_str(), s.limit_download, s.download_limit_kbps, s.show_whats_new), ("kr", true, 5000, false));
+
+        // Another region does not reopen the shop where the old one left it.
+        app.borrow_mut().shop_go("https://kr.shop.battle.net/ko-kr/family/diablo-iv");
+        w.set_own_region_index(1);
+        w.invoke_settings_changed();
+        assert_eq!(app.borrow().cfg.settings.region, "eu");
+        assert_eq!(app.borrow().shop_url, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

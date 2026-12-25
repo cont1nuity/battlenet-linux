@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+iana-time-zone = "0.1"
 bnet-ngdp = { path = "../ngdp" }
 bnet-tact = { path = "../tact" }
 bnet-casc = { path = "../casc" }

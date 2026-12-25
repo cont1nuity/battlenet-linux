@@ -80,7 +80,7 @@ pub fn account_login(game: &Game, name: &str) -> Option<Saved> {
     if let Some(s) = saved(name) {
         return Some(s);
     }
-    let token = parse_token(&std::fs::read_to_string(chat_token_path(&game.region)).ok()?).ok()?;
+    let token = parse_token(&std::fs::read_to_string(app_login(&game.region)?).ok()?).ok()?;
     let account_id = token.rsplit('-').next()?.to_string();
     let key = launch_key(game).unwrap_or_default();
     let same: Vec<Saved> = all_saved().into_iter().filter(|s| s.account_id == account_id && s.region.eq_ignore_ascii_case(&game.region)).collect();
@@ -277,8 +277,29 @@ fn chat_token_path(region: &str) -> PathBuf {
     state_dir().join(format!("chat-{}.token", region.to_lowercase()))
 }
 
+/// Whether one login works in both regions: it does in all of them, only China has accounts of its own.
+pub fn same_accounts(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case("cn") == b.eq_ignore_ascii_case("cn")
+}
+
+/// The saved app logins that are good for `region`, the newest first, whichever region they were saved for.
+fn app_logins_in(dir: &Path, region: &str) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut saved: Vec<_> = rd
+        .flatten()
+        .filter(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("chat-")?.strip_suffix(".token")).is_some_and(|r| same_accounts(r, region)))
+        .map(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.path()))
+        .collect();
+    saved.sort();
+    saved.into_iter().rev().map(|(_, p)| p).collect()
+}
+
+fn app_login(region: &str) -> Option<PathBuf> {
+    app_logins_in(&state_dir(), region).into_iter().next()
+}
+
 pub fn chat_login_saved(region: &str) -> bool {
-    chat_token_path(region).is_file()
+    app_login(region).is_some()
 }
 
 /// Replaces the saved app login, e.g. with the fresh token the service made.
@@ -295,7 +316,11 @@ fn write_chat_token(region: &str, token: &str) -> Result<()> {
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
     f.write_all(token.as_bytes())?;
     drop(f);
-    std::fs::rename(tmp, path)?;
+    std::fs::rename(tmp, &path)?;
+    // The ones it replaces, which would run out unused.
+    for old in app_logins_in(&state_dir(), region).into_iter().filter(|p| *p != path) {
+        let _ = std::fs::remove_file(old);
+    }
     Ok(())
 }
 
@@ -333,19 +358,6 @@ fn region_of(token: &str) -> String {
 pub fn finish_app_login(input: &str) -> Result<()> {
     let token = parse_token(input)?;
     write_chat_token(&region_of(&token), &token)
-}
-
-/// The regions that have an app login saved (`chat-<region>.token`).
-fn chat_regions_in(dir: &Path) -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
-    let mut regions: Vec<String> = rd.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("chat-")?.strip_suffix(".token").map(String::from))).collect();
-    regions.sort();
-    regions
-}
-
-/// The region of the saved app login, if there is one.
-pub fn saved_chat_region() -> Option<String> {
-    chat_regions_in(&state_dir()).into_iter().next()
 }
 
 /// Forgets the app login and everything kept with it (the games' saved logins and the web session), with no game needed.
@@ -414,7 +426,9 @@ pub fn prepare_launch(game: &Game, name: &str) -> Result<()> {
 
 /// A login token for the game, made by the service from the app login, as the official client does before it starts one.
 pub fn mint_game_token(game: &Game) -> Result<String> {
-    let creds = chat_credentials(game)?;
+    let mut creds = chat_credentials(game)?;
+    // The account's region, not the game's: the service asks for a security check when the account signs in elsewhere.
+    creds.region = region_of(&creds.token);
     let title = crate::bgs::program_code(&launch_key(game)?);
     let t = crate::social::fetch_game_token(creds, title)?;
     parse_token(t.expose())
@@ -472,17 +486,18 @@ pub fn note_launcher(line: &str) {
 
 /// What the social connection needs to sign in. Chat is a session of its own, so it runs alongside the game.
 pub fn chat_credentials(game: &Game) -> Result<crate::social::Credentials> {
-    let token = std::fs::read_to_string(chat_token_path(&game.region)).context("not logged in")?;
-    let token = parse_token(&token)?;
+    let region = game.region.clone();
+    let read = move || std::fs::read_to_string(app_login(&region)?).ok();
+    let token = parse_token(&read().context("not logged in")?)?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let build = rt.block_on(crate::update::remote_version(&game.region, "bna")).map(|v| u64::from(v.build_id)).unwrap_or(0);
-    let path = chat_token_path(&game.region);
-    let source: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> = std::sync::Arc::new(move || std::fs::read_to_string(&path).ok().and_then(|t| parse_token(&t).ok()));
+    let source: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> = std::sync::Arc::new(move || read().and_then(|t| parse_token(&t).ok()));
     // The service sometimes wants a web security check; the login window answers it.
     // The check ends with a fresh token; keep it, so the next sign-in is not asked again at once.
     let region = game.region.clone();
     let challenge: crate::social::Challenge = std::sync::Arc::new(move |url| {
         let started = std::time::Instant::now();
+        note_chat(&format!("security check on {}", url.split('/').nth(2).unwrap_or_default()));
         let fresh = web_check(url)?;
         note_chat(&format!("security check done in {:.0}s ({})", started.elapsed().as_secs_f32(), if started.elapsed().as_secs() < 11 { "without the user" } else { "user was asked" }));
         write_chat_token(&region, &fresh)?;
@@ -545,13 +560,7 @@ pub fn clear_login(game: &Game, _name: &str) -> Result<()> {
         bail!("token helper said: {r}");
     }
     // The one login covers every game, so it goes for all of them.
-    if let Ok(dir) = std::fs::read_dir(state_dir()) {
-        for e in dir.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("login-") && n.ends_with(".json"))) {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
-    let _ = std::fs::remove_dir_all(state_dir().join("webview"));
-    chat_logout(&game.region);
+    clear_app_login();
     Ok(())
 }
 
@@ -791,6 +800,21 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_login_is_used_everywhere_but_in_china() {
+        let d = tempfile::tempdir().unwrap();
+        for (region, age) in [("eu", 100), ("us", 50), ("cn", 0)] {
+            let f = std::fs::File::create(d.path().join(format!("chat-{region}.token"))).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        }
+        let names = |region: &str| app_logins_in(d.path(), region).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        for region in ["eu", "US", "kr"] {
+            assert_eq!(names(region), ["chat-us.token", "chat-eu.token"], "{region}");
+        }
+        assert_eq!(names("CN"), ["chat-cn.token"]);
+        assert!(same_accounts("us", "EU") && same_accounts("CN", "cn") && !same_accounts("cn", "eu"));
+    }
+
+    #[test]
     fn a_token_names_its_region_and_saved_logins_are_found_by_file_name() {
         assert_eq!(region_of(TOKEN), "eu");
         assert_eq!(region_of("US-0123456789abcdef0123456789abcdef-1"), "us");
@@ -798,8 +822,8 @@ mod tests {
         for f in ["chat-us.token", "chat-eu.tmp", "login-wow.json", "chat.log"] {
             std::fs::write(d.path().join(f), "x").unwrap();
         }
-        assert_eq!(chat_regions_in(d.path()), ["us"]);
-        assert!(chat_regions_in(&d.path().join("missing")).is_empty());
+        assert_eq!(app_logins_in(d.path(), "us"), [d.path().join("chat-us.token")]);
+        assert!(app_logins_in(&d.path().join("missing"), "us").is_empty());
         std::fs::create_dir_all(d.path().join("webview")).unwrap();
         clear_app_login_in(d.path());
         let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();

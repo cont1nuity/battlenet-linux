@@ -39,8 +39,9 @@ pub(crate) enum Msg {
     Lookup(String, Result<(), String>),
     NotInstalled(String),
     InstallInfo(String, Result<bnet_core::fresh::ProductInfo, String>),
-    SocialCreds(Result<social::Credentials, String>),
-    Social(social::Event),
+    /// With the number of the connection they belong to (`social_run`).
+    SocialCreds(u32, Result<social::Credentials, String>),
+    Social(u32, social::Event),
     /// The web page has a new picture to draw (X11).
     WebFrame,
     /// What the product database says about the upgrade of a version (none when it has none).
@@ -176,6 +177,8 @@ pub(crate) struct App {
     pub(crate) social: Option<Social>,
     /// Credentials for the chat connection are being prepared.
     pub(crate) social_busy: bool,
+    /// Counts up when a connection is dropped: what it still sends is not about the next one.
+    social_run: u32,
     pub(crate) chat_filter: String,
     pub(crate) pop_filter: String,
     /// Games waiting for the chat connection to make their login token: name, the game's program code, since when, why.
@@ -207,7 +210,7 @@ pub(crate) struct App {
     web_has_ticket: bool,
     /// What the web view shows now.
     web_ctx: Option<WebCtx>,
-    shop_url: Option<String>,
+    pub(crate) shop_url: Option<String>,
     news_url: Option<String>,
     /// The news page of the selected game: its name on the site, the articles found, and when they were asked for.
     pub(crate) news_slug: Option<String>,
@@ -435,6 +438,7 @@ impl App {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(format!("{e:#}"))),
         };
+        cfg.fill_region();
         // After an update the changes are shown once; a config that could not be read is not written over.
         let (mut whats_new, mut version_changed) = (None, false);
         let current = crate::selfupdate::VERSION;
@@ -467,6 +471,7 @@ impl App {
             chat: Chats::default(),
             social: None,
             social_busy: false,
+            social_run: 0,
             chat_filter: String::new(),
             pop_filter: String::new(),
             token_wait: Vec::new(),
@@ -604,7 +609,7 @@ impl App {
         self.pump();
         // The service wants a fresh login token for each start. The chat connection can make it, which avoids a
         // second sign-in (that is what the service asks security checks of).
-        let online = game.uses_launcher_login() && matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some();
+        let online = game.uses_launcher_login() && self.chat_makes_login(&game);
         if let (true, Ok(key)) = (online, login::launch_key(&game)) {
             let title = bnet_core::bgs::program_code(&key);
             self.token_wait.push((name.to_string(), title, Instant::now(), Wanted::Play));
@@ -926,7 +931,7 @@ impl App {
     }
 
     pub(crate) fn gifts_url(&self) -> String {
-        crate::gifts::host(&self.cfg.settings_of("wow").region).map(|h| format!("https://{h}/?locale=en-us")).unwrap_or_default()
+        crate::gifts::host(&self.cfg.settings.region).map(|h| format!("https://{h}/?locale=en-us")).unwrap_or_default()
     }
 
     /// Asks the service for a login ticket for a web sign-in; it arrives as the next app login token.
@@ -943,7 +948,7 @@ impl App {
     fn ticket_arrived(&mut self, ticket: social::Secret) {
         match self.ticket_wants.pop_front() {
             Some(TicketFor::Gifts) => {
-                let (region, send) = (self.cfg.settings_of("wow").region, self.sender());
+                let (region, send) = (self.cfg.settings.region.clone(), self.sender());
                 std::thread::spawn(move || {
                     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
                     let r = rt.block_on(crate::gifts::count(&region, ticket.expose())).map_err(|e| format!("{e:#}"));
@@ -1047,7 +1052,7 @@ impl App {
     }
 
     pub(crate) fn news_home(&self) -> String {
-        let locale = match self.cfg.settings_of("wow").region.to_lowercase().as_str() {
+        let locale = match self.cfg.settings.region.to_lowercase().as_str() {
             "us" => "en-us",
             "kr" => "ko-kr",
             "tw" => "zh-tw",
@@ -1057,7 +1062,7 @@ impl App {
     }
 
     pub(crate) fn shop_home(&self) -> String {
-        let region = self.cfg.settings_of("wow").region.to_lowercase();
+        let region = self.cfg.settings.region.to_lowercase();
         // The sign-in is optional: the login window's cookies sign the shop in, and without them it stays open to everyone.
         format!("https://{}.shop.battle.net/api/auth/login?optLogin=true&ref=%2Fen-us", if region == "cn" { "us" } else { &region })
     }
@@ -1174,8 +1179,8 @@ impl App {
 
     /// Opens the shop in a window of its own with the saved login's cookies.
     pub(crate) fn open_shop(&self) {
-        let region = self.cfg.settings_of("wow").region;
-        if let Err(e) = login::open_web_window(&format!("https://{}.shop.battle.net/", if region.eq_ignore_ascii_case("cn") { "us" } else { &region }), "Battle.net Shop") {
+        let region = &self.cfg.settings.region;
+        if let Err(e) = login::open_web_window(&format!("https://{}.shop.battle.net/", if region.eq_ignore_ascii_case("cn") { "us" } else { region }), "Battle.net Shop") {
             login::note_chat(&format!("could not open the shop window: {e:#}"));
             login::open_browser(&format!("https://{}.shop.battle.net/", region.to_lowercase()));
         }
@@ -1270,7 +1275,7 @@ impl App {
         st.lookup_busy = true;
         st.lookup_tried = true;
         // A second app sign-in would push the chat connection off; ask it for the game login instead.
-        let online = matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some();
+        let online = self.chat_makes_login(&game);
         if let (true, Ok(key)) = (online, login::launch_key(&game)) {
             let title = bnet_core::bgs::program_code(&key);
             self.token_wait.push((name.to_string(), title, Instant::now(), Wanted::Lookup));
@@ -1473,13 +1478,6 @@ impl App {
                     // The account's own login: no game is involved.
                     Ok(()) if n.is_empty() => {
                         self.login = None;
-                        // Its region is where the shop, and any game added later, belong.
-                        if let Some(region) = login::saved_chat_region() {
-                            let mut s = self.cfg.settings_of("wow");
-                            s.region = region;
-                            self.cfg.set_settings("wow", s);
-                        }
-                        self.save();
                         self.start_social();
                         self.chat.dirty = true;
                     }
@@ -1500,8 +1498,7 @@ impl App {
                             self.start_social();
                         } else {
                             // Logged out: one login covers chat too.
-                            self.social = None;
-                            self.chat = Chats::default();
+                            self.drop_social();
                         }
                         self.chat.dirty = true;
                     }
@@ -1684,18 +1681,20 @@ impl App {
                         f.info_busy = false;
                     }
                 }
-                Msg::SocialCreds(r) => {
+                Msg::SocialCreds(run, r) => {
                     self.social_busy = false;
                     match r {
+                        _ if run != self.social_run => self.start_social(),
                         Ok(c) => {
                             let send = self.sender();
-                            self.social = Some(Social::start(c, move |e| send(Msg::Social(e))));
+                            self.social = Some(Social::start(c, move |e| send(Msg::Social(run, e))));
                         }
                         Err(e) => self.chat.link = crate::chat::Link::Offline { reason: e, retrying: false },
                     }
                     self.chat.dirty = true;
                 }
-                Msg::Social(e) => {
+                Msg::Social(run, _) if run != self.social_run => {}
+                Msg::Social(_, e) => {
                     // A refused login ends the connection for good; drop it so the button can start a new one.
                     if matches!(e, social::Event::Offline { retrying: false, .. }) {
                         self.social = None;
@@ -1717,8 +1716,8 @@ impl App {
                                 } else if self.ticket_wants.pop_front() == Some(TicketFor::Gifts) {
                                     self.gifts_busy = false;
                                 }
-                            } else if let (Ok(t), Some(region)) = (token, self.chat_region()) {
-                                let _ = login::save_chat_token(&region, t.expose());
+                            } else if let Ok(t) = token {
+                                let _ = login::save_chat_token(&self.cfg.settings.region, t.expose());
                             }
                         } else {
                             for (name, _, _, wanted) in take_where(&mut self.token_wait, |w| w.1 == *title) {
@@ -1772,7 +1771,7 @@ impl App {
     pub(crate) fn open_login(&mut self, name: &str) {
         let game = self.cfg.games.get(name).cloned();
         let name = if game.is_some() { name } else { "" };
-        let region = game.as_ref().map_or_else(|| self.cfg.settings_of("wow").region, |g| g.region.clone());
+        let region = game.as_ref().map_or_else(|| self.cfg.settings.region.clone(), |g| g.region.clone());
         let url = login::app_login_url(&region);
         let helper = login::webview_helper();
         login::note_launcher(&format!("login for {}: {}", if game.is_some() { name } else { "the account" }, helper.as_ref().map_or("window helper not found, using the browser".into(), |h| format!("window helper {}", h.display()))));
@@ -1794,9 +1793,7 @@ impl App {
         let Some(game) = self.cfg.games.get(name).cloned() else {
             // No game: forget the app login itself.
             login::clear_app_login();
-            self.social = None;
-            self.chat = Chats::default();
-            self.chat.dirty = true;
+            self.drop_social();
             return;
         };
         let send = self.sender();
@@ -1835,7 +1832,7 @@ impl App {
         log(format!("import: {} offered (the rest are in the list already)", imports.len()));
         let detected = find_installs_with(&mut log);
         let faugus = bnet_core::install::faugus_battlenet_prefix_with(&home, &mut log);
-        self.add = Some(AddForm { product: "wow".into(), region: "eu".into(), detected, faugus, imports, ..Default::default() });
+        self.add = Some(AddForm { product: "wow".into(), region: self.cfg.settings.region.clone(), detected, faugus, imports, ..Default::default() });
     }
 
     /// Every version in the install folder is in the list already.
@@ -1849,20 +1846,17 @@ impl App {
         self.cfg.games.values().any(|g| g.product == product && g.root.canonicalize().unwrap_or_else(|_| g.root.clone()) == root)
     }
 
-    /// Adds every version found in the install folders, each as a game of its own, in the region of its `.build.info`.
+    /// Adds every version found in the install folders, each as a game of its own, in `region`.
     /// A folder's prefix is `prefix`, else the one of `from` (the other launcher), else the one it sits in, else ours.
     /// The first game of a kind also takes the settings of `from`. Returns the names added.
     pub(crate) fn add_folder(&mut self, found: &[bnet_core::install::Found], prefix: Option<&Path>, region: &str, from: Option<&bnet_core::import::Imported>) -> Vec<String> {
         let mut added = Vec::new();
         for f in found {
             let root = f.root.canonicalize().unwrap_or_else(|_| f.root.clone());
-            let install = match Install::open(&root) {
-                Ok(i) => i,
-                Err(e) => {
-                    login::note_import(&format!("add: could not read the install in {}: {e:#}", root.display()));
-                    continue;
-                }
-            };
+            if let Err(e) = Install::open(&root) {
+                login::note_import(&format!("add: could not read the install in {}: {e:#}", root.display()));
+                continue;
+            }
             for product in &f.products {
                 if self.has_game(&root, product) {
                     login::note_import(&format!("add: {product} in {} is in the list already", root.display()));
@@ -1880,12 +1874,10 @@ impl App {
                 let _ = std::fs::create_dir_all(&prefix);
                 let family = bnet_core::catalog::family_id(product).to_string();
                 let first_of_kind = !self.cfg.games.values().any(|g| bnet_core::catalog::family_id(&g.product) == family);
-                let own_region = install.row(product).map(|r| r.branch.to_lowercase()).ok().filter(|b| bnet_core::catalog::REGIONS.iter().any(|(c, _)| c == b));
-                let region = own_region.unwrap_or_else(|| region.to_string());
                 let name = self.free_name(&Self::game_name(product));
                 self.cfg.games.insert(
                     name.clone(),
-                    Game { product: product.clone(), root: root.clone(), region: region.clone(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None },
+                    Game { product: product.clone(), root: root.clone(), region: region.into(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None },
                 );
                 self.cfg.apply_settings();
                 login::note_import(&format!(
@@ -1896,7 +1888,7 @@ impl App {
                 ));
                 if let (true, Some(i)) = (first_of_kind, from) {
                     let mut s = self.cfg.settings_of(&family);
-                    s.region = region;
+                    s.region = region.into();
                     s.prefix = Some(prefix);
                     s.runtime = i.runner.as_deref().and_then(bnet_proton::find_runtime).map(|r| r.name).or(s.runtime);
                     s.env.extend(i.env.clone());
@@ -1967,7 +1959,8 @@ impl App {
         }
         let found = bnet_core::install::scan_folder(&item.root);
         login::note_import(&format!("import: \"{}\" from {}, {} holds {} installs", item.title, item.source.name(), item.root.display(), found.len()));
-        let added = self.add_folder(&found, None, "eu", Some(&item));
+        let region = self.cfg.settings.region.clone();
+        let added = self.add_folder(&found, None, &region, Some(&item));
         if added.is_empty() {
             self.error = Some(format!("{} is in the list already", item.title));
         }
@@ -2436,17 +2429,42 @@ impl App {
 
     // ---------- chat ----------
 
-    /// The game whose region chat uses: the selected one, else any, else the account's own region.
-    fn chat_game(&self) -> Option<Game> {
-        self.selected.as_ref().and_then(|n| self.cfg.games.get(n)).or_else(|| self.cfg.games.values().next()).cloned().or_else(|| login::saved_chat_region().map(account_game))
-    }
-
-    pub(crate) fn chat_region(&self) -> Option<String> {
-        self.chat_game().map(|g| g.region)
+    /// What chat signs in with: the language of the selected game, else of any, and the region of the account.
+    fn chat_game(&self) -> Game {
+        let region = self.cfg.settings.region.clone();
+        match self.selected.as_ref().and_then(|n| self.cfg.games.get(n)).or_else(|| self.cfg.games.values().next()) {
+            Some(g) => Game { region, ..g.clone() },
+            None => account_game(region),
+        }
     }
 
     pub(crate) fn chat_logged_in(&self) -> bool {
-        self.chat_region().is_some_and(|r| login::chat_login_saved(&r))
+        login::chat_login_saved(&self.cfg.settings.region)
+    }
+
+    fn drop_social(&mut self) {
+        self.social = None;
+        self.social_run += 1;
+        self.ticket_wants.clear();
+        self.gifts_busy = false;
+        self.chat = Chats::default();
+        self.chat.dirty = true;
+    }
+
+    /// Whether the chat connection can make this game's login. It works in the game's region too, so no second sign-in
+    /// is needed there.
+    fn chat_makes_login(&self, game: &Game) -> bool {
+        matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some() && login::same_accounts(&game.region, &self.cfg.settings.region)
+    }
+
+    /// The account's region was changed in the settings: chat and the shop move there.
+    pub(crate) fn region_changed(&mut self) {
+        self.drop_social();
+        self.forget_web();
+        self.web_started = false;
+        // The pages, gifts and news remembered so far are the old region's.
+        (self.shop_url, self.news_url, self.gifts, self.news_slug) = (None, None, None, None);
+        self.start_social();
     }
 
     /// Connects to chat when a chat login is saved; credentials are prepared off the UI thread.
@@ -2454,15 +2472,16 @@ impl App {
         if self.social.is_some() || self.social_busy {
             return;
         }
-        let Some(game) = self.chat_game() else { return };
-        if !login::chat_login_saved(&game.region) {
+        let game = self.chat_game();
+        if !self.chat_logged_in() {
             return;
         }
         self.social_busy = true;
         self.chat.link = crate::chat::Link::Connecting;
         self.chat.dirty = true;
         let send = self.sender();
-        std::thread::spawn(move || send(Msg::SocialCreds(login::chat_credentials(&game).map(|c| social::Credentials { renew: true, ..c }).map_err(|e| format!("{e:#}")))));
+        let run = self.social_run;
+        std::thread::spawn(move || send(Msg::SocialCreds(run, login::chat_credentials(&game).map(|c| social::Credentials { renew: true, ..c }).map_err(|e| format!("{e:#}")))));
     }
 
     /// Every version of a game family the version list shows: its title, the game it is set up as (if it is), its product.
