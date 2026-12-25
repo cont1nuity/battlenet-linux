@@ -3,7 +3,7 @@
 //! The login is Blizzard's own web page (2FA included). It ends in a redirect to
 //! `http://localhost:0/?ST=<token>`; the token goes into the Wine registry under
 //! `Launch Options\<key>` (DPAPI-protected `WEB_TOKEN`, as the official client does),
-//! and the game reads it when started with `-launcherlogin -uid <product>`.
+//! and the game reads it when started with the official client's arguments (`launch::command`).
 use crate::config::Game;
 use crate::install::Install;
 use crate::launch;
@@ -96,7 +96,7 @@ pub fn account_login(game: &Game, name: &str) -> Option<Saved> {
     })
 }
 
-/// The `Launch Options` key the game reads. Only `wow` is confirmed against a real install.
+/// The `Launch Options` key the game reads. Those of WoW, Diablo IV and StarCraft II are confirmed against a real install.
 pub fn launch_key(game: &Game) -> Result<String> {
     if let Some(k) = &game.launch_key {
         return Ok(k.clone());
@@ -104,7 +104,7 @@ pub fn launch_key(game: &Game) -> Result<String> {
     match game.product.as_str() {
         // Every WoW flavor is one game family to the service, with the same licenses and the same login.
         p if p.starts_with("wow") => Ok("WoW".into()),
-        p => bail!("no known login key for product '{p}', set launch_key in the config"),
+        p => crate::catalog::find(p).map(|e| e.program.into()).with_context(|| format!("no known login key for product '{p}', set launch_key in the config")),
     }
 }
 
@@ -230,7 +230,7 @@ fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String>
     bail!("token helper reported nothing")
 }
 
-/// Stores the token for the game; the game then logs in with it on `-launcherlogin`.
+/// Stores the token for the game, which logs in with it at its next start.
 fn store_game_token(game: &Game, name: &str, token: &str) -> Result<Saved> {
     let key = launch_key(game)?;
     let region = game.region.to_uppercase();

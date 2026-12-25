@@ -247,7 +247,7 @@ async fn main() -> Result<()> {
             g.launcher_login = true;
             cfg.games.insert(n.clone(), g.clone());
             cfg.save(&path)?;
-            println!("saved login for account {} ({}); '{n}' now starts with -launcherlogin", s.account_id, s.region);
+            println!("saved login for account {} ({}); '{n}' now starts logged in", s.account_id, s.region);
             match tokio::task::block_in_place(|| login::lookup_account(&g, &n)) {
                 Ok(s) => println!("BattleTag {}, {} WoW licenses", s.battletag.as_deref().unwrap_or("unknown"), s.licenses.len()),
                 Err(e) => eprintln!("could not look up the account details: {e:#}"),

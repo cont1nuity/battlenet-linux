@@ -396,8 +396,8 @@ pub fn client_product_info(prefix: &Path, product: &str, region: &str) -> Option
     crate::fresh::ProductInfo::parse(&std::fs::read(cache.join(&hash[..2]).join(&hash[2..4]).join(&hash)).ok()?).ok()
 }
 
-/// Gives each game but WoW that has no executable yet (one added from another launcher) the executable, arguments and
-/// login key a fresh install gets, from the official client's cache in its prefix. True when any game changed.
+/// Gives each game but WoW that has no executable yet (one added from another launcher) the executable and arguments
+/// a fresh install gets, from the official client's cache in its prefix. True when any game changed.
 pub fn fill_from_client(cfg: &mut crate::config::Config) -> bool {
     let mut any = false;
     // WoW's arguments are shared by all its versions and its executables are known; every other family is one product.
@@ -405,7 +405,6 @@ pub fn fill_from_client(cfg: &mut crate::config::Config) -> bool {
         let Some(info) = g.prefix.as_deref().and_then(|p| client_product_info(p, &g.product, &g.region)) else { continue };
         let Some(exe) = info.exe else { continue };
         g.exe = Some(exe);
-        g.launch_key = g.launch_key.take().or_else(|| crate::catalog::find(&g.product).map(|e| e.program.to_string()));
         g.args.splice(0..0, info.args.iter().cloned());
         if let Some(s) = cfg.game_settings.get_mut(&g.product) {
             s.args.splice(0..0, info.args.iter().cloned());
@@ -571,7 +570,7 @@ mod tests {
         assert!(fill_from_client(&mut cfg));
         assert!(!fill_from_client(&mut cfg), "once");
         let d4 = &cfg.games["diablo-iv"];
-        assert_eq!((d4.exe.as_deref(), d4.launch_key.as_deref()), (Some("Diablo IV.exe"), Some("Fen")));
+        assert_eq!((d4.exe.as_deref(), crate::login::launch_key(d4).unwrap().as_str()), (Some("Diablo IV.exe"), "Fen"));
         assert_eq!(d4.args, ["-sso", "-launch", "-mine"], "the newest list, for the game's region");
         cfg.apply_settings();
         assert_eq!(cfg.games["diablo-iv"].args, ["-sso", "-launch", "-mine"], "kept in its settings");
