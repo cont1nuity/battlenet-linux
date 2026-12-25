@@ -19,7 +19,7 @@ use futures_util::{StreamExt, stream};
 use md5::{Digest, Md5};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -339,43 +339,71 @@ async fn fetch_work(w: Work, cdn: &CdnClient, missing: &HashMap<Key, u64>, opts:
     }
 }
 
-/// Downloads what the plan misses and hands every blob, checked, to `store`, which returns how many bytes it wrote.
-async fn fetch_all(cdn: &CdnClient, plan: &Plan, opts: &Options, prog: &mut Prog, rep: Reporter<'_>, mut store: impl FnMut(&Key, &[u8]) -> Result<u64>) -> Result<()> {
+/// Pieces of up to `MAX_JOB` that wait to be stored, besides those a download still holds.
+const STORE_QUEUE: usize = 8;
+
+/// Downloads what the plan misses and hands every blob, checked, to `store`, which returns how many bytes it wrote. It
+/// stores on a thread of its own, so the downloads go on meanwhile; what has arrived is stored even after a cancel or an
+/// error. Needs tokio's multi-threaded runtime.
+async fn fetch_all(cdn: &CdnClient, plan: &Plan, opts: &Options, prog: &mut Prog, rep: Reporter<'_>, mut store: impl FnMut(&Key, &[u8]) -> Result<u64> + Send) -> Result<()> {
     let (jobs, loose) = build_jobs(&plan.locs);
     let works = jobs.into_iter().map(Work::Range).chain(loose.into_iter().map(Work::Loose));
-    let mut s = stream::iter(works).map(|w| fetch_work(w, cdn, &plan.missing, opts)).buffer_unordered(opts.concurrency);
-    // Pieces take a while to finish, so the figures also go out between them.
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        check_cancel(opts)?;
-        let next = tokio::select! {
-            r = s.next() => r,
-            _ = tick.tick() => {
-                prog.report(cdn, rep);
-                continue;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(STORE_QUEUE);
+    let shared = Mutex::new(prog);
+    let prog = &shared;
+    let download = async move {
+        let tx = &tx;
+        let fetch = |w| async move { tx.send(fetch_work(w, cdn, &plan.missing, opts).await?).await.ok().context("nothing more can be stored") };
+        let mut s = stream::iter(works).map(fetch).buffer_unordered(opts.concurrency);
+        // Pieces take a while to finish, so the figures also go out between them.
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            check_cancel(opts)?;
+            tokio::select! {
+                r = s.next() => match r {
+                    Some(sent) => sent?,
+                    None => return Ok(()),
+                },
+                _ = tick.tick() => prog.lock().unwrap().report(cdn, rep),
             }
-        };
-        let Some(fetched) = next.transpose()? else { return Ok(()) };
-        let started = Instant::now();
-        let mut put = |ekey: &Key, blob: &[u8]| -> Result<()> {
-            blte::verify_ekey(blob, ekey).with_context(|| format!("blob {}", hex_key(ekey)))?;
-            prog.flow.written += store(ekey, blob)?;
-            prog.done += 1;
-            prog.bytes_done += blob.len() as u64;
-            Ok(())
-        };
-        match fetched {
-            Fetched::Range(job, data) => {
-                for p in &job.parts {
-                    put(&p.ekey, data.get(p.rel..p.rel + p.len).context("short range response")?)?;
-                }
-            }
-            Fetched::Loose(k, blob) => put(&k, &blob)?,
         }
-        prog.flow.writing += started.elapsed();
-        prog.report(cdn, rep);
-    }
+    };
+    let write = move || -> Result<()> {
+        while let Some(fetched) = rx.blocking_recv() {
+            let started = Instant::now();
+            let mut put = |ekey: &Key, blob: &[u8]| -> Result<()> {
+                blte::verify_ekey(blob, ekey).with_context(|| format!("blob {}", hex_key(ekey)))?;
+                let written = store(ekey, blob)?;
+                let mut prog = prog.lock().unwrap();
+                prog.flow.written += written;
+                prog.done += 1;
+                prog.bytes_done += blob.len() as u64;
+                Ok(())
+            };
+            match fetched {
+                Fetched::Range(job, data) => {
+                    for p in &job.parts {
+                        put(&p.ekey, data.get(p.rel..p.rel + p.len).context("short range response")?)?;
+                    }
+                }
+                Fetched::Loose(k, blob) => put(&k, &blob)?,
+            }
+            let mut prog = prog.lock().unwrap();
+            prog.flow.writing += started.elapsed();
+            prog.report(cdn, rep);
+        }
+        Ok(())
+    };
+    tokio::task::block_in_place(|| {
+        std::thread::scope(|s| {
+            let writer = s.spawn(write);
+            let downloaded = tokio::runtime::Handle::current().block_on(download);
+            // Its error is the reason when the download could not go on.
+            writer.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+            downloaded
+        })
+    })
 }
 
 pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'_>) -> Result<()> {
@@ -710,7 +738,7 @@ pub fn game_running(root: &Path) -> bool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_download_counts_what_it_receives_and_stores() {
         use std::io::{Read, Write};
         let blob = |text: &[u8]| [b"BLTE\0\0\0\0N", text].concat();
@@ -747,6 +775,39 @@ mod tests {
         assert_eq!(stored, [key(&one), key(&two)]);
         let all = body.len() as u64;
         assert_eq!(*last.lock().unwrap(), Some((all, all, all, all)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_next_piece_downloads_while_one_is_stored() {
+        use std::io::{Read, Write};
+        let blob: &[u8] = b"BLTE\0\0\0\0Nsame";
+        let key: Key = Md5::digest(blob).into();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = server.local_addr().unwrap().to_string();
+        let (asked, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for c in server.incoming() {
+                let mut c = c.unwrap();
+                let _ = c.read(&mut [0; 4096]).unwrap();
+                let _ = asked.send(());
+                write!(c, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", blob.len()).unwrap();
+                c.write_all(blob).unwrap();
+            }
+        });
+        // One download at a time, of two pieces too far apart to be fetched as one.
+        let other: Key = [9; 16];
+        let at = |offset| Loc::Archive { archive: [7; 16], offset, size: blob.len() as u32 };
+        let plan = Plan { missing: [(key, 1), (other, 1)].into(), locs: [(key, at(0)), (other, at(1 << 20))].into(), selected: 2 };
+        let opts = Options { dry_run: false, force: false, concurrency: 1, cancel: Arc::default(), limiter: RateLimiter::new(0) };
+        let cdn = CdnClient::new(vec![host], "tpr/x".into());
+        let r = fetch_all(&cdn, &plan, &opts, &mut Prog::new(&plan), &|_| {}, move |_, _| {
+            for _ in 0..2 {
+                requests.recv_timeout(Duration::from_secs(10)).context("the download waits for the disk")?;
+            }
+            bail!("disk full")
+        })
+        .await;
+        assert_eq!(r.unwrap_err().to_string(), "disk full");
     }
 
     #[test]
