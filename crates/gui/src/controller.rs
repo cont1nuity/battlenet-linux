@@ -43,6 +43,7 @@ pub(crate) enum Msg {
     NotInstalled(String),
     /// None if they could not be read.
     InstallSizes(String, Option<bnet_core::fresh::FileSizes>),
+    FreeSpace(PathBuf, Option<u64>),
     InstallInfo(String, Result<(bnet_core::fresh::ProductInfo, Vec<(String, u16)>), String>),
     /// What can be changed about an installed game.
     ModifyInfo(String, Result<Arc<Content>, String>),
@@ -138,6 +139,9 @@ pub(crate) struct AddForm {
     pub(crate) sizes_busy: bool,
     /// The dialog already shows `sizes`.
     pub(crate) sizes_applied: std::cell::Cell<bool>,
+    /// The folder last looked at and the free bytes there.
+    pub(crate) free: (PathBuf, Option<u64>),
+    pub(crate) free_busy: std::cell::Cell<bool>,
     /// The product the dialog was opened for from an installed version of the game, and that version's folder.
     pub(crate) sibling: Option<(String, PathBuf)>,
     /// Gone once another game is picked or the dialog closes.
@@ -1822,6 +1826,13 @@ impl App {
                         f.sizes_applied.set(false);
                     }
                 }
+                Msg::FreeSpace(dir, free) => {
+                    if let Some(f) = self.add.as_mut() {
+                        f.free = (dir, free);
+                        f.free_busy.set(false);
+                        f.sizes_applied.set(false);
+                    }
+                }
                 Msg::InstallInfo(product, r) => {
                     if let Some(f) = self.add.as_mut().filter(|f| f.product == product) {
                         match r {
@@ -2258,6 +2269,22 @@ impl App {
     }
 
     // ---------- installing ----------
+
+    /// The free bytes at `dir` for the install dialog, None until they are known. Looked up on a thread, one at a time: a
+    /// network drive may take long to answer, or never do.
+    pub(crate) fn free_space(&self, f: &AddForm, dir: &Path) -> Option<u64> {
+        if f.free.0 == dir {
+            return f.free.1;
+        }
+        if !f.free_busy.replace(true) {
+            let (send, dir) = (self.sender(), dir.to_path_buf());
+            std::thread::spawn(move || {
+                let free = bnet_core::fresh::free_space(&dir);
+                send(Msg::FreeSpace(dir, free));
+            });
+        }
+        None
+    }
 
     /// Asks the patch server and CDN about a product so the install dialog can offer its languages and options.
     pub(crate) fn fetch_install_info(&mut self, product: &str, region: &str) {

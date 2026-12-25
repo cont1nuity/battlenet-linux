@@ -110,7 +110,7 @@ fn sync_install(app: &App, w: &MainWindow, m: &Models) {
         f.sizes_applied.set(false);
     }
     if !f.sizes_applied.replace(true) {
-        show_install_size(f, w, m);
+        show_install_size(app, f, w, m);
     }
 }
 
@@ -133,7 +133,7 @@ fn install_choice(f: &AddForm, w: &MainWindow, m: &Models) -> (String, Option<St
 }
 
 /// Shows how much space the choice in the install dialog takes.
-fn show_install_size(f: &AddForm, w: &MainWindow, m: &Models) {
+fn show_install_size(app: &App, f: &AddForm, w: &MainWindow, m: &Models) {
     let (text, bad) = match (&f.info, &f.sizes) {
         (None, _) => (String::new(), false),
         (_, None) if f.sizes_busy => ("Working out the install size...".into(), false),
@@ -147,7 +147,7 @@ fn show_install_size(f: &AddForm, w: &MainWindow, m: &Models) {
                     let dir = std::path::Path::new(dir.trim());
                     let (all, missing) = sizes.size(&tags);
                     let bytes = if f.sibling_root() == Some(dir) { missing } else { all };
-                    let free = bnet_core::fresh::free_space(dir);
+                    let free = app.free_space(f, dir);
                     let needed = bnet_core::fresh::space_needed(bytes);
                     let too_large = free.is_some_and(|free| free < needed);
                     let free = free.map(|b| format!(", {} free", human_bytes(b as f64))).unwrap_or_default();
@@ -2106,7 +2106,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let Some(f) = a.add.as_ref() else { return };
             win.set_add_prefix(win.get_inst_faugus());
             win.set_inst_dir(ss(default_install_dir(f, &win)));
-            show_install_size(f, &win, &m);
+            show_install_size(&a, f, &win, &m);
         });
     }
     {
@@ -2236,8 +2236,9 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_inst_changed(move || {
-            if let (Some(win), Some(f)) = (weak.upgrade(), &app.borrow().add) {
-                show_install_size(f, &win, &m);
+            let a = app.borrow();
+            if let (Some(win), Some(f)) = (weak.upgrade(), &a.add) {
+                show_install_size(&a, f, &win, &m);
             }
         });
     }
@@ -2717,6 +2718,26 @@ mod tests {
         w.invoke_settings_changed();
         assert_eq!(app.borrow().cfg.settings.region, "eu");
         assert_eq!(app.borrow().shop_url, None);
+
+        // The free space of the install folder is not waited for, and shown once it is known.
+        app.borrow_mut().add = Some(Default::default());
+        let free = |dir: &std::path::Path| {
+            let a = app.borrow();
+            let f = a.add.as_ref().unwrap();
+            f.sizes_applied.replace(true).then(|| a.free_space(f, dir))
+        };
+        app.borrow().add.as_ref().unwrap().sizes_applied.set(true);
+        assert_eq!(free(&dir), Some(None));
+        assert_eq!(free(std::path::Path::new("/")), Some(None), "typed on while the first is looked up");
+        for _ in 0..200 {
+            app.borrow_mut().drain();
+            if free(std::path::Path::new("/")).is_some_and(|f| f.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(free(std::path::Path::new("/")).unwrap().is_some());
+        app.borrow_mut().add = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

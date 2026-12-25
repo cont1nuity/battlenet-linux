@@ -21,8 +21,16 @@ static int set_str(HKEY k, const char *name, const char *val) {
     return RegSetValueExA(k, name, 0, REG_SZ, (const BYTE *)val, (DWORD)strlen(val) + 1) == ERROR_SUCCESS;
 }
 
-/* write <code> <REGION> <text locale> <speech locale>; token in BNET_CLIENT_TOKEN. */
-static int cmd_write(const char *code, const char *region, const char *text, const char *speech) {
+/* Sets a language, unless the one there may stay: `keep` lists it, or is "any". */
+static int set_locale(HKEY k, const char *name, const char *val, const char *keep) {
+    char cur[64];
+    DWORD n = sizeof cur;
+    if (RegGetValueA(k, NULL, name, RRF_RT_REG_SZ, NULL, cur, &n) == ERROR_SUCCESS && n > 1 && (!strcmp(keep, "any") || strstr(keep, cur))) return 1;
+    return set_str(k, name, val);
+}
+
+/* write <code> <REGION> <text locale> <speech locale> <text to keep> <speech to keep>; token in BNET_CLIENT_TOKEN. */
+static int cmd_write(const char *code, const char *region, char **locales) {
     char token[512], path[256];
     if (read_token(token, sizeof token) < 8) { fputs("BNET_CLIENT_TOKEN not set\n", stderr); return 2; }
     DATA_BLOB in = {(DWORD)strlen(token), (BYTE *)token}, ent = {sizeof ENTROPY, (BYTE *)ENTROPY}, out;
@@ -32,8 +40,8 @@ static int cmd_write(const char *code, const char *region, const char *text, con
     if (RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) != ERROR_SUCCESS) { fputs("registry open failed\n", stderr); return 4; }
     int ok = RegSetValueExA(k, "WEB_TOKEN", 0, REG_BINARY, out.pbData, out.cbData) == ERROR_SUCCESS;
     ok = ok && set_str(k, "REGION", region);
-    ok = ok && set_str(k, "LOCALE", text);
-    ok = ok && set_str(k, "LOCALE_AUDIO", speech);
+    ok = ok && set_locale(k, "LOCALE", locales[0], locales[2]);
+    ok = ok && set_locale(k, "LOCALE_AUDIO", locales[1], locales[3]);
     RegCloseKey(k);
     LocalFree(out.pbData);
     puts(ok ? "ok" : "failed");
@@ -118,12 +126,12 @@ int main(int argc, char **argv) {
     /* Proton drops the console, so results can also go to the file named by BNET_CLIENT_OUT. */
     char outp[512];
     if (GetEnvironmentVariableA("BNET_CLIENT_OUT", outp, sizeof outp) > 0) freopen(outp, "w", stdout);
-    if (argc == 6 && !strcmp(argv[1], "write")) return cmd_write(argv[2], argv[3], argv[4], argv[5]);
+    if (argc == 8 && !strcmp(argv[1], "write")) return cmd_write(argv[2], argv[3], argv + 4);
     if (argc == 3 && !strcmp(argv[1], "clear")) return cmd_clear(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "check")) return cmd_check(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "export")) return cmd_export(argv[2]);
     if (argc == 5 && !strcmp(argv[1], "set")) return cmd_set(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "get")) return cmd_get(argv[2], argv[3]);
-    fputs("usage: bnet-token write <code> <REGION> <LOCALE> | clear <code> | check <code> | set <code> <name> <value> | get <code> <name>\n", stderr);
+    fputs("usage: bnet-token write <code> <REGION> <TEXT> <SPEECH> <KEEP_TEXT> <KEEP_SPEECH> | clear <code> | check <code> | set <code> <name> <value> | get <code> <name>\n", stderr);
     return 1;
 }

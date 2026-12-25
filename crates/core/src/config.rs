@@ -324,7 +324,7 @@ pub struct Game {
     /// Empty in an older config until `Config::fill_update_modes` sets it from the global switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_mode: Option<UpdateMode>,
-    /// The language of the text picked in the settings, else the system's (see `login::locales_of`).
+    /// The language of the text picked in the settings. Else the one set in the prefix stays, or it is the system's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
     /// The same for what is spoken.

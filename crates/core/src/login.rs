@@ -136,8 +136,25 @@ pub fn parse_token(input: &str) -> Result<String> {
 
 /// The languages of the text and the speech the game starts in: the ones picked for it if installed, else the system's.
 pub fn locales_of(game: &Game) -> (String, String) {
-    let tags = Install::open(&game.root).ok().and_then(|i| i.row(&game.product).ok().map(|r| r.tags.clone())).unwrap_or_default();
-    locales_with(game, &tags)
+    locales_with(game, &installed_tags(game))
+}
+
+fn installed_tags(game: &Game) -> String {
+    Install::open(&game.root).ok().and_then(|i| i.row(&game.product).ok().map(|r| r.tags.clone())).unwrap_or_default()
+}
+
+/// The text and speech languages that stay when the prefix has one set already, by the official client or the game: the
+/// installed ones, or any ("any") when those are not known. None ("-") when one was picked here.
+fn locales_to_keep(game: &Game, tags: &str) -> (String, String) {
+    let of = |picked: &Option<String>, kind| {
+        let installed = crate::modify::locales_in(tags, kind);
+        match picked {
+            Some(l) if installed.contains(l) => "-".into(),
+            _ if installed.is_empty() => "any".into(),
+            _ => installed.join(","),
+        }
+    };
+    (of(&game.locale, "text"), of(&game.speech, "speech"))
 }
 
 /// The same if `tags` were installed.
@@ -240,8 +257,9 @@ fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String>
 fn store_game_token(game: &Game, name: &str, token: &str) -> Result<Saved> {
     let key = launch_key(game)?;
     let region = game.region.to_uppercase();
-    let (text, speech) = locales_of(game);
-    let r = run_helper(game, &["write", &key, &region, &text, &speech], Some(token))?;
+    let tags = installed_tags(game);
+    let ((text, speech), (keep_text, keep_speech)) = (locales_with(game, &tags), locales_to_keep(game, &tags));
+    let r = run_helper(game, &["write", &key, &region, &text, &speech, &keep_text, &keep_speech], Some(token))?;
     if r != "ok" {
         bail!("token helper said: {r}");
     }
@@ -922,13 +940,17 @@ mod tests {
         let mut game = Game { product: "fenris".into(), root: d.path().into(), region: "eu".into(), prefix: None, runtime: None, launcher: Default::default(), launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None };
         let default = crate::fresh::default_locale(&crate::modify::locales_in(tags, "text"));
         assert_eq!(locales_of(&game), (default.clone(), "enUS".into()));
+        assert_eq!(locales_to_keep(&game, tags), ("deDE,enUS".into(), "enUS".into()), "one set elsewhere stays");
+        assert_eq!(locales_to_keep(&game, ""), ("any".into(), "any".into()));
         for l in ["deDE", "enUS"] {
             game.locale = Some(l.into());
             assert_eq!(locales_of(&game), (l.into(), "enUS".into()));
+            assert_eq!(locales_to_keep(&game, tags), ("-".into(), "enUS".into()));
         }
         game.locale = Some("frFR".into());
         game.speech = Some("deDE".into());
         assert_eq!(locales_of(&game), (default, "enUS".into()), "neither is installed");
+        assert_eq!(locales_to_keep(&game, tags), ("deDE,enUS".into(), "enUS".into()));
     }
 
     #[test]
