@@ -414,14 +414,8 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
 
     // The library: every game that can be installed, and any other game that is set up here.
     {
-        use bnet_core::catalog::{family_id, family_name, families};
-        let mut fams: Vec<String> = families().into_iter().map(String::from).collect();
-        for g in app.cfg.games.values() {
-            let f = family_id(&g.product);
-            if !fams.iter().any(|x| x == f) {
-                fams.push(f.to_string());
-            }
-        }
+        use bnet_core::catalog::{family_id, family_name};
+        let fams = app.library_families();
         let search = app.lib_search.trim().to_lowercase();
         let (mut n_all, mut n_installed, mut n_fav) = (0, 0, 0);
         let mut rows = Vec::new();
@@ -1797,6 +1791,9 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     on!(on_move_favorite, |a, win, name, to| {
         a.move_favorite(&name, to.max(0) as usize);
     });
+    on!(on_move_in_library, |a, win, product, target| {
+        a.move_in_library(&product, &target);
+    });
     on!(on_dl_start_now, |a, win, name| {
         let kind = a.resume_kind(&name);
         a.start_now(&name, kind);
@@ -2999,6 +2996,109 @@ mod tests {
             a.cfg.games.clear();
             a.cfg.game_settings.clear();
         }
+
+        // A moved game takes the place of the one it was dropped on, with games hidden between them too.
+        let shown = || w.get_library().iter().map(|r| r.product.to_string()).collect::<Vec<_>>();
+        w.invoke_set_lib_filter(0);
+        w.invoke_lib_search_changed("".into());
+        let all = shown();
+        w.invoke_move_in_library(all[3].as_str().into(), all[1].as_str().into());
+        assert_eq!(shown()[..4], [0, 3, 1, 2].map(|i| all[i].clone()));
+        w.invoke_move_in_library(all[3].as_str().into(), all[2].as_str().into());
+        assert_eq!(shown(), all);
+        w.invoke_lib_search_changed("craft".into());
+        let found = shown();
+        let (first, last) = (&found[0], &found[found.len() - 1]);
+        let place = all.iter().position(|p| p == first).unwrap();
+        assert!(all.iter().position(|p| p == last).unwrap() - place >= found.len(), "a hidden game is between them");
+        w.invoke_move_in_library(last.as_str().into(), first.as_str().into());
+        assert_eq!((&shown()[0], &shown()[1]), (last, first));
+        w.invoke_lib_search_changed("".into());
+        assert_eq!((&shown()[place], &shown()[place + 1]), (last, first));
+        // With the mouse: only the left button drags, and letting go of any button ends it.
+        {
+            use slint::platform::{PointerEventButton as B, WindowEvent as E};
+            w.window().set_size(slint::PhysicalSize::new(1280, 900));
+            let at = |x: f32| slint::LogicalPosition::new(300. + x, 400.);
+            let press = |button, x| {
+                w.window().dispatch_event(E::PointerMoved { position: at(x) });
+                w.window().dispatch_event(E::PointerPressed { position: at(x), button });
+            };
+            let release = |button, x| w.window().dispatch_event(E::PointerReleased { position: at(x), button });
+            let drag = |button, to| {
+                press(button, 0.);
+                w.window().dispatch_event(E::PointerMoved { position: at(to / 2.) });
+                w.window().dispatch_event(E::PointerMoved { position: at(to) });
+            };
+            let next = 210.; // the card beside it
+            let moves = |act: &dyn Fn()| {
+                // A click opened the game, or the dialog to install it, over the library; that fades out.
+                w.set_add_open(false);
+                w.set_nav_page(0);
+                w.invoke_select_game("".into());
+                while w.get_overlay_open() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    slint::platform::update_timers_and_animations();
+                }
+                let before = shown();
+                act();
+                shown() != before
+            };
+            assert!(moves(&|| { drag(B::Left, next); release(B::Left, next); }));
+            assert!(!moves(&|| { drag(B::Left, 4.); release(B::Left, 4.); }), "a click with a shaking hand");
+            assert!(!moves(&|| { drag(B::Right, next); release(B::Right, next); press(B::Left, 0.); release(B::Left, 0.); }));
+            assert!(moves(&|| { drag(B::Left, next); press(B::Right, next); release(B::Right, next); }));
+            assert!(!moves(&|| { release(B::Left, next); press(B::Left, 0.); release(B::Left, 0.); }), "it has ended");
+
+            // Down a row and back up.
+            let to = |y: f32| w.window().dispatch_event(E::PointerMoved { position: slint::LogicalPosition::new(300., 400. + y) });
+            let up = |y: f32| w.window().dispatch_event(E::PointerReleased { position: slint::LogicalPosition::new(300., 400. + y), button: B::Left });
+            let before = shown();
+            assert!(moves(&|| { press(B::Left, 0.); to(200.); to(320.); up(320.); }));
+            let first = (0..before.len()).find(|i| shown()[*i] != before[*i]).unwrap();
+            let columns = shown().iter().position(|p| *p == before[first]).unwrap() - first;
+            assert!(columns > 1, "it went to the row below");
+
+            // The same in the strip of the favorites, where the right button has a menu.
+            let game = |product: &str| bnet_core::config::Game { product: product.into(), ..crate::controller::account_game("eu".into()) };
+            app.borrow_mut().cfg.games.extend([("one".to_string(), game("pro")), ("two".to_string(), game("w3"))]);
+            w.invoke_toggle_favorite("one".into());
+            w.invoke_toggle_favorite("two".into());
+            assert!(!moves(&|| {}));
+            let fav = |e: fn(slint::LogicalPosition, B) -> E, button, x: f32, y: f32| w.window().dispatch_event(e(slint::LogicalPosition::new(x, y), button));
+            let (down, up): (fn(_, _) -> _, fn(_, _) -> _) = (|position, button| E::PointerPressed { position, button }, |position, button| E::PointerReleased { position, button });
+            let hover: fn(_, _) -> _ = |position, _| E::PointerMoved { position };
+            let menu = w.global::<crate::Menu>();
+            let menu_at = |x, y| {
+                menu.set_arg("".into());
+                fav(hover, B::Right, x, y);
+                fav(down, B::Right, x, y);
+                fav(up, B::Right, x, y);
+                if menu.get_open() {
+                    menu.set_open(false);
+                    // It covers the window until it has faded out.
+                    for _ in 0..12 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        slint::platform::update_timers_and_animations();
+                    }
+                }
+                menu.get_arg()
+            };
+            let (x, y) = (0..60).flat_map(|x| [60., 80., 100., 120.].map(|y| (x as f32 * 10., y))).find(|(x, y)| menu_at(*x, *y) == "one").expect("the first favorite");
+            let order = || w.get_favorites().iter().map(|f| f.name.to_string()).collect::<Vec<_>>();
+            assert_eq!(order(), ["one", "two"]);
+            fav(hover, B::Left, x, y);
+            fav(down, B::Left, x, y);
+            fav(hover, B::Left, x + 30., y);
+            fav(hover, B::Left, x + 58., y);
+            assert_eq!(menu_at(x + 58., y), "", "no menu for the one that moved in there");
+            assert_eq!(order(), ["two", "one"]);
+        }
+        // A game the stored order does not know comes last.
+        let family = app.borrow().library_families()[0].clone();
+        app.borrow_mut().cfg.settings.library_order.retain(|f| *f != family);
+        assert_eq!(app.borrow().library_families().last(), Some(&family));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

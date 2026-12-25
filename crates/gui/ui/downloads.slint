@@ -125,7 +125,7 @@ component DlCard inherits Rectangle {
         clicked => { if !root.dragging { root.open(); } }
         moved => {
             if root.game.section == 1 {
-                if !root.dragging && abs(self.mouse-y - self.pressed-y) > 8px { root.drag-begin(); }
+                if self.pressed && !root.dragging && abs(self.mouse-y - self.pressed-y) > 8px { root.drag-begin(); }
                 // the pointer is measured from the card, which has itself moved already
                 if root.dragging { root.drag-by(root.y - root.rest-y + self.mouse-y - self.pressed-y); }
             }
@@ -133,7 +133,7 @@ component DlCard inherits Rectangle {
         pointer-event(e) => {
             if e.kind == PointerEventKind.down { FocusCtl.tick += 1; }
             // whatever the model did meanwhile, letting go (or losing the pointer) ends the drag
-            if root.drag-active && (e.kind == PointerEventKind.cancel || (e.button == PointerEventButton.left && e.kind == PointerEventKind.up)) { root.drag-end(); }
+            if root.drag-active && (e.kind == PointerEventKind.cancel || e.kind == PointerEventKind.up) { root.drag-end(); }
         }
     }
     VerticalLayout {

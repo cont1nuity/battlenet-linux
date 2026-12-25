@@ -1420,6 +1420,36 @@ impl App {
         self.save();
     }
 
+    /// The games of the library, all of them, in the order they are shown.
+    pub(crate) fn library_families(&self) -> Vec<String> {
+        use bnet_core::catalog::{families, family_id};
+        let mut fams: Vec<String> = families().into_iter().map(String::from).collect();
+        for g in self.cfg.games.values() {
+            let f = family_id(&g.product);
+            if !fams.iter().any(|x| x == f) {
+                fams.push(f.to_string());
+            }
+        }
+        let order = &self.cfg.settings.library_order;
+        fams.sort_by_key(|f| order.iter().position(|o| o == f).unwrap_or(order.len()));
+        fams
+    }
+
+    /// Puts the game of one product where the game of another is in the library, whatever is hidden between them.
+    pub(crate) fn move_in_library(&mut self, product: &str, target: &str) {
+        use bnet_core::catalog::family_id;
+        let mut fams = self.library_families();
+        let place = |p: &str| fams.iter().position(|f| f == family_id(p));
+        let (Some(from), Some(to)) = (place(product), place(target)) else { return };
+        if from == to {
+            return;
+        }
+        let item = fams.remove(from);
+        fams.insert(to, item);
+        self.cfg.settings.library_order = fams;
+        self.save();
+    }
+
     /// Who is logged in for this game; one login covers every game.
     pub(crate) fn account(&self, name: &str) -> Option<login::Saved> {
         self.cfg.games.get(name).and_then(|g| login::account_login(g, name))
