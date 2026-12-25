@@ -294,6 +294,7 @@ async fn main() -> Result<()> {
             while let Ok(Some(e)) = tokio::time::timeout_at(until, rx.recv()).await {
                 match e {
                     social::Event::Online { battletag, .. } => println!("online as {}", battletag.as_deref().unwrap_or("?")),
+                    social::Event::SavedLogin(t) => login::save_chat_token(&g.region, t.expose()),
                     social::Event::Friends(f) => println!("{} friends, {} favorites", f.len(), f.iter().filter(|x| x.favorite).count()),
                     social::Event::Received(i) => println!("{} received invitations", i.len()),
                     social::Event::Sent(i) => println!("{} sent invitations", i.len()),

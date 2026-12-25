@@ -286,6 +286,7 @@ impl Drop for Social {
 /// Signs in as the app and asks for a game's login token, then disconnects. Blocks; call it off the UI thread.
 pub fn fetch_game_token(creds: Credentials, title: u64) -> Result<Secret> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let region = creds.region.clone();
     let social = Social::start(creds, move |e| {
         let _ = tx.send(e);
     });
@@ -294,6 +295,7 @@ pub fn fetch_game_token(creds: Credentials, title: u64) -> Result<Secret> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         match rx.recv_timeout(left).map_err(|_| anyhow!("the service took too long to answer"))? {
             Event::Online { .. } => social.send(Command::GameToken { title }),
+            Event::SavedLogin(t) => crate::login::save_chat_token(&region, t.expose()),
             Event::GameToken { title: t, token } if t == title => return token.map_err(|e| anyhow!(e)),
             Event::Offline { reason, retrying: false } => bail!(reason),
             _ => {}
