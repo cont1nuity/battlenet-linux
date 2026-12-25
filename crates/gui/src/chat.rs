@@ -207,7 +207,7 @@ impl Chats {
                 }
             }
             Event::Verifying => self.link = Link::Verifying,
-            Event::Failed(_) | Event::Diag(_) | Event::GameToken { .. } | Event::AccountStatus { .. } => self.dirty = false,
+            Event::Failed(_) | Event::Diag(_) | Event::SavedLogin(_) | Event::GameToken { .. } | Event::AccountStatus { .. } => self.dirty = false,
             Event::Offline { reason, retrying } => {
                 self.link = Link::Offline { reason, retrying };
                 self.presence.clear();
