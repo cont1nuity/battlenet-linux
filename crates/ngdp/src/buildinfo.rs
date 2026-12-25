@@ -6,6 +6,11 @@ use crate::{Error, bpsv::Bpsv, empty_to_none};
 // modelled but kept as empty cells so render() stays a valid table.
 const HEADER: &str = "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0";
 
+/// The tokens of each `:` group of a row's tags, with a trailing `?` stripped. A group is one language's speech or text.
+pub fn tag_groups(tags: &str) -> Vec<Vec<String>> {
+    tags.split(':').map(|g| g.split_whitespace().map(|t| t.strip_suffix('?').unwrap_or(t).to_string()).collect()).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildInfoRow {
     pub branch: String,
@@ -20,22 +25,6 @@ pub struct BuildInfoRow {
     pub version: String,
     pub key_ring: Option<String>,
     pub product: String,
-}
-
-impl BuildInfoRow {
-    /// De-duplicated whitespace tokens across `:` groups, with a trailing `?` stripped.
-    pub fn tag_set(&self) -> Vec<String> {
-        let mut seen: Vec<String> = Vec::new();
-        for group in self.tags.split(':') {
-            for token in group.split_whitespace() {
-                let token = token.strip_suffix('?').unwrap_or(token);
-                if !token.is_empty() && !seen.iter().any(|t| t == token) {
-                    seen.push(token.to_string());
-                }
-            }
-        }
-        seen
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -168,20 +157,9 @@ wow_live_ptr|0|eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee|ffffffffffffffffffffffffffffffff
     }
 
     #[test]
-    fn tag_set_strips_question_marks_and_dedups() {
+    fn tag_groups_are_split_and_lose_their_question_marks() {
         let info = BuildInfo::parse(SAMPLE).unwrap();
-        assert_eq!(
-            info.rows[0].tag_set(),
-            vec![
-                "Windows",
-                "x86_64",
-                "EU",
-                "acct-DEU",
-                "geoip-DE",
-                "enUS",
-                "speech",
-                "text"
-            ]
-        );
+        let group = |kind| ["Windows", "x86_64", "EU", "acct-DEU", "geoip-DE", "enUS", kind].map(String::from).to_vec();
+        assert_eq!(tag_groups(&info.rows[0].tags), [group("speech"), group("text")]);
     }
 }

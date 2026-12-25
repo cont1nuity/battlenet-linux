@@ -125,6 +125,11 @@ impl DownloadManifest {
         })
     }
 
+    /// For every tag of `tags`, whether `e` has it.
+    pub fn tags_of(&self, e: &DownloadEntry) -> Vec<bool> {
+        self.tag_masks.iter().map(|m| bit_is_set(m, e.index)).collect()
+    }
+
     /// Whether `entry` belongs to the named tag.
     pub fn entry_has_tag(&self, entry: &DownloadEntry, tag: &str) -> bool {
         let Some(i) = self.tags.iter().position(|t| t.name == tag) else {

@@ -51,6 +51,8 @@ struct Models {
     inst_games: Rc<VecModel<SharedString>>,
     inst_locales: Rc<VecModel<SharedString>>,
     inst_packages: Rc<VecModel<PackageRow>>,
+    mod_languages: Rc<VecModel<PackageRow>>,
+    mod_packages: Rc<VecModel<PackageRow>>,
     dl_rows: Rc<VecModel<DlRow>>,
 }
 
@@ -103,18 +105,126 @@ fn ss(s: impl Into<SharedString>) -> SharedString {
 fn sync_install(app: &App, w: &MainWindow, m: &Models) {
     let Some(f) = app.add.as_ref() else { return };
     w.set_inst_busy(f.info_busy);
-    let Some(info) = f.info.as_ref().filter(|_| !f.info_applied.get()) else { return };
-    f.info_applied.set(true);
-    m.inst_locales.set_vec(info.locales.iter().map(|l| SharedString::from(l.as_str())).collect::<Vec<_>>());
-    w.set_inst_locale_index(info.locales.iter().position(|l| l == "enUS").unwrap_or(0) as i32);
+    if let Some(info) = f.info.as_ref().filter(|_| !f.info_applied.replace(true)) {
+        apply_install_info(f, info, w, m);
+        f.sizes_applied.set(false);
+    }
+    if !f.sizes_applied.replace(true) {
+        show_install_size(app, f, w, m);
+    }
+}
+
+fn apply_install_info(f: &AddForm, info: &bnet_core::fresh::ProductInfo, w: &MainWindow, m: &Models) {
+    m.inst_locales.set_vec(info.locales.iter().map(|l| ss(language_name(l))).collect::<Vec<_>>());
+    let locale = bnet_core::fresh::default_locale(&info.locales);
+    let index = info.locales.iter().position(|l| *l == locale).unwrap_or(0) as i32;
+    w.set_inst_locale_index(index);
+    w.set_inst_speech_index(index);
+    w.set_inst_own_speech(bnet_core::fresh::has_own_speech(&f.tags, &info.locales));
     m.inst_packages.set_vec(info.packages.iter().map(|p| PackageRow { id: ss(p.id.as_str()), title: ss(p.title.as_str()), checked: p.default_checked }).collect::<Vec<_>>());
     w.set_inst_dir(ss(default_install_dir(f, w)));
+}
+
+/// The text and spoken language and the parts left out, as chosen in the install dialog. No spoken one if it is the same.
+fn install_choice(f: &AddForm, w: &MainWindow, m: &Models) -> (String, Option<String>, Vec<String>) {
+    let picked = |i: i32| f.info.as_ref().and_then(|info| info.locales.get(i.max(0) as usize)).cloned().unwrap_or_default();
+    let speech = w.get_inst_own_speech().then(|| picked(w.get_inst_speech_index()));
+    (picked(w.get_inst_locale_index()), speech, m.inst_packages.iter().filter(|p| !p.checked).map(|p| p.id.to_string()).collect())
+}
+
+/// Shows how much space the choice in the install dialog takes.
+fn show_install_size(app: &App, f: &AddForm, w: &MainWindow, m: &Models) {
+    let (text, bad) = match (&f.info, &f.sizes) {
+        (None, _) => (String::new(), false),
+        (_, None) if f.sizes_busy => ("Working out the install size...".into(), false),
+        (_, None) => ("The space needed is checked before the download starts.".into(), false),
+        (Some(info), Some(sizes)) => {
+            let (locale, speech, skip) = install_choice(f, w, m);
+            match bnet_core::fresh::pick_tags(&sizes.tags, info, &region_code(w.get_add_region_index()), &locale, speech.as_deref(), &skip) {
+                Err(e) => (e.to_string(), true),
+                Ok(tags) => {
+                    let dir = w.get_inst_dir();
+                    let dir = std::path::Path::new(dir.trim());
+                    let (all, missing) = sizes.size(&tags);
+                    let bytes = if f.sibling_root() == Some(dir) { missing } else { all };
+                    let free = app.free_space(f, dir);
+                    let needed = bnet_core::fresh::space_needed(bytes);
+                    let too_large = free.is_some_and(|free| free < needed);
+                    let free = free.map(|b| format!(", {} free", human_bytes(b as f64))).unwrap_or_default();
+                    let text = if too_large { format!("Not enough space: {} needed", human_bytes(needed as f64)) } else { format!("Install size: {}", human_bytes(bytes as f64)) };
+                    (text + &free, too_large)
+                }
+            }
+        }
+    };
+    w.set_inst_size(ss(text));
+    w.set_inst_size_bad(bad);
+}
+
+/// Shows what is ticked in the Modify Install window and what that downloads.
+fn sync_modify(app: &App, w: &MainWindow, m: &Models) {
+    w.set_mod_open(app.modify.is_some());
+    // What it showed stays while it fades out.
+    let Some(f) = &app.modify else { return };
+    if let Some(g) = app.cfg.games.get(&f.name) {
+        w.set_mod_title(ss(game_title(app, &f.name, &g.product)));
+    }
+    w.set_mod_error(ss(f.error.as_deref().unwrap_or_default()));
+    w.set_mod_ready(f.content.is_some());
+    let Some(c) = &f.content else { return };
+    set_vec(&m.mod_languages, c.locales.iter().map(|l| PackageRow { id: ss(l), title: ss(language_name(l)), checked: f.languages.contains(l) }).collect());
+    let ticked: Vec<_> = f.languages.iter().map(|l| ss(language_name(l))).collect();
+    // A new list makes the drop-downs read their text again.
+    if !w.get_mod_ticked().iter().eq(ticked.iter().cloned()) {
+        w.set_mod_ticked(ModelRc::new(VecModel::from(ticked)));
+    }
+    let index = |l: &String| f.languages.iter().position(|x| x == l).map_or(-1, |i| i as i32);
+    w.set_mod_text_index(index(&f.text));
+    w.set_mod_speech_index(index(&f.speech));
+    let packages = c.packages.iter().map(|p| {
+        let total = |on: bool| {
+            let ids: Vec<String> = f.packages.iter().filter(|i| **i != p.id).chain(on.then_some(&p.id)).cloned().collect();
+            f.tags(&ids).map(|t| c.files.size(&t).0)
+        };
+        let size = total(true).zip(total(false)).map(|(with, without)| format!(" ({})", human_bytes(with.saturating_sub(without) as f64)));
+        PackageRow { id: ss(&p.id), title: ss(format!("{}{}", p.title, size.unwrap_or_default())), checked: f.packages.contains(&p.id) }
+    });
+    set_vec(&m.mod_packages, packages.collect());
+
+    let state = app.states.get(&f.name);
+    let tags = f.tags(&f.packages);
+    let changed = tags.as_ref().is_some_and(|t| *t != c.tags);
+    let missing = tags.as_ref().map_or(0, |t| c.files.size(t).1);
+    let too_large = changed && !f.counting && f.free.is_some_and(|free| missing > free);
+    let text = if state.is_some_and(|s| s.updating.is_some()) {
+        "The game is downloading already. Wait until that is done.".into()
+    } else if tags.is_none() {
+        "One part of the game has to stay.".into()
+    } else if !changed {
+        String::new()
+    } else if f.counting {
+        if f.error.is_some() { "The download size could not be read." } else { "Counting what is to be downloaded..." }.into()
+    } else if missing == 0 {
+        "Nothing to download.".into()
+    } else {
+        let newer = match state.map(|s| &s.check) {
+            Some(Check::Done(s)) if s.local_version != s.remote_version => format!(" with the update to {}", s.remote_version),
+            _ => String::new(),
+        };
+        let free = f.free.map(|b| format!(", {} free", human_bytes(b as f64))).unwrap_or_default();
+        format!("{}: {}{newer}{free}", if too_large { "Not enough space" } else { "Download" }, human_bytes(missing as f64))
+    };
+    w.set_mod_size(ss(text));
+    w.set_mod_changed(changed);
+    // Whether there is room for it is not known before that.
+    let unknown = changed && f.counting && f.error.is_none();
+    w.set_mod_can_start(tags.is_some() && !too_large && !unknown && state.is_none_or(|s| s.updating.is_none()));
 }
 
 /// Where a game goes by default: inside Faugus's Battle.net prefix when that is the chosen wine prefix, else ~/Games.
 fn default_install_dir(f: &AddForm, w: &MainWindow) -> String {
     // The other versions of the game are there already: this one goes in the same folder.
-    if let Some(root) = &f.sibling_root {
+    if let Some(root) = f.sibling_root() {
         return root.display().to_string();
     }
     let name = match f.info.as_ref().map(|i| i.dirname.as_str()) {
@@ -215,6 +325,7 @@ fn give_popout_icon(app: &App, m: &Models) {
 
 fn sync(app: &App, w: &MainWindow, m: &Models) {
     sync_install(app, w, m);
+    sync_modify(app, w, m);
     sync_downloads(app, w, m);
     sync_about(app, w);
     w.set_tray_available(app.tray.is_some());
@@ -385,7 +496,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             Some(Check::NotInstalled) => ("Not installed".into(), false, false),
             Some(Check::Checking) => ("Checking for updates...".into(), false, true),
             Some(Check::Done(s)) if s.up_to_date => (format!("Version {}", s.local_version), false, false),
-            Some(Check::Done(s)) => (format!("Version {} - {} available", s.local_version, s.remote_version), true, false),
+            Some(Check::Done(s)) => (update_text(s), true, false),
             Some(Check::Failed(e)) => (format!("Could not check for updates: {e}"), false, false),
         };
         let failed = download_error(app, name);
@@ -683,7 +794,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
     let (version, warn, installed, can_update) = match (game, st.map(|s| &s.check)) {
         (None, _) | (_, Some(Check::NotInstalled)) => ("Not installed".to_string(), false, false, false),
         (_, Some(Check::Done(s))) if s.up_to_date => (format!("Version {}", s.local_version), false, true, false),
-        (_, Some(Check::Done(s))) => (format!("Version {} - {} available", s.local_version, s.remote_version), true, true, true),
+        (_, Some(Check::Done(s))) => (update_text(s), true, true, true),
         (_, Some(Check::Checking)) => ("Checking for updates...".to_string(), false, true, false),
         _ => (String::new(), false, true, false),
     };
@@ -1271,11 +1382,48 @@ fn load_family(app: &App, w: &MainWindow) {
     w.set_gs_show_login(family == "wow");
     let versions = app.version_entries(family).into_iter().filter_map(|(title, name, _)| {
         let name = name?;
-        Some(GsVersion { keep: app.cfg.update_mode(&name) == UpdateMode::Keep, name: ss(name), title: ss(title) })
+        Some(GsVersion {
+            keep: app.cfg.update_mode(&name) == UpdateMode::Keep,
+            installed: !matches!(app.states.get(&name).map(|s| &s.check), Some(Check::NotInstalled)),
+            name: ss(name),
+            title: ss(title),
+        })
     });
     w.set_gs_versions(ModelRc::new(VecModel::from(versions.collect::<Vec<_>>())));
     w.set_gs_args_help(help_items(crate::help::args(family)));
     w.set_gs_env_help(help_items(crate::help::ENV));
+}
+
+/// A language as people know it; one not listed keeps its code.
+fn language_name(locale: &str) -> &str {
+    match locale {
+        "enUS" => "English",
+        "enGB" => "English (UK)",
+        "deDE" => "German",
+        "frFR" => "French",
+        "esES" => "Spanish (Spain)",
+        "esMX" => "Spanish (Latin America)",
+        "itIT" => "Italian",
+        "ptBR" => "Portuguese (Brazil)",
+        "ptPT" => "Portuguese (Portugal)",
+        "plPL" => "Polish",
+        "ruRU" => "Russian",
+        "trTR" => "Turkish",
+        "jaJP" => "Japanese",
+        "koKR" => "Korean",
+        "thTH" => "Thai",
+        "zhCN" => "Chinese (Simplified)",
+        "zhTW" => "Chinese (Traditional)",
+        other => other,
+    }
+}
+
+/// What a game with an update shows: the newer version, or that only a picked language is missing.
+fn update_text(s: &bnet_core::update::Status) -> String {
+    if s.local_version == s.remote_version {
+        return format!("Version {} - download needed", s.local_version);
+    }
+    format!("Version {} - {} available", s.local_version, s.remote_version)
 }
 
 /// Writes the settings forms back to the config.
@@ -1340,7 +1488,7 @@ fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str,
     let product = CATALOG[index].product;
     app.borrow_mut().add_open();
     if let (Some((root, _)), Some(form)) = (&near, app.borrow_mut().add.as_mut()) {
-        form.sibling_root = Some(root.clone());
+        form.sibling = Some((product.to_string(), root.clone()));
     }
     let a = app.borrow();
     let form = a.add.as_ref().expect("just opened");
@@ -1459,6 +1607,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         inst_games: Rc::new(VecModel::default()),
         inst_locales: Rc::new(VecModel::default()),
         inst_packages: Rc::new(VecModel::default()),
+        mod_languages: Rc::new(VecModel::default()),
+        mod_packages: Rc::new(VecModel::default()),
         dl_rows: Rc::new(VecModel::default()),
     });
     w.set_regions(ModelRc::new(VecModel::from(bnet_core::catalog::REGIONS.iter().map(|r| ss(r.1)).collect::<Vec<_>>())));
@@ -1503,6 +1653,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     w.set_inst_games(ModelRc::from(m.inst_games.clone()));
     w.set_inst_locales(ModelRc::from(m.inst_locales.clone()));
     w.set_inst_packages(ModelRc::from(m.inst_packages.clone()));
+    w.set_mod_languages(ModelRc::from(m.mod_languages.clone()));
+    w.set_mod_packages(ModelRc::from(m.mod_packages.clone()));
     w.set_dl_rows(ModelRc::from(m.dl_rows.clone()));
 
     // Runs `$body` with the app and window, then refreshes the view.
@@ -1791,6 +1943,33 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             }
         });
     }
+    on!(on_modify_install, |a, win, name| {
+        // The menu of the game's page names none.
+        if let Some(n) = Some(name.to_string()).filter(|n| !n.is_empty()).or_else(|| a.selected.clone()) {
+            a.open_modify(&n);
+        }
+    });
+    on!(on_mod_language_toggled, |a, win, locale| {
+        if let Some(f) = &mut a.modify {
+            f.toggle_language(&locale);
+        }
+    });
+    on!(on_mod_package_toggled, |a, win, id| {
+        if let Some(f) = &mut a.modify {
+            f.toggle_package(&id);
+        }
+    });
+    on!(on_mod_first_picked, |a, win, speech, i| {
+        if let Some(f) = &mut a.modify {
+            f.pick_language(speech, i.max(0) as usize);
+        }
+    });
+    on!(on_mod_confirm, |a, win| {
+        a.modify_confirm();
+    });
+    on!(on_mod_close, |a, win| {
+        a.modify = None;
+    });
     {
         let app = app.clone();
         w.on_gs_update_mode(move |name, keep| {
@@ -1918,13 +2097,14 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         });
     }
     {
-        let (app, weak) = (app.clone(), w.as_weak());
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_inst_use_faugus(move || {
             let Some(win) = weak.upgrade() else { return };
             let a = app.borrow();
             let Some(f) = a.add.as_ref() else { return };
             win.set_add_prefix(win.get_inst_faugus());
             win.set_inst_dir(ss(default_install_dir(f, &win)));
+            show_install_size(&a, f, &win, &m);
         });
     }
     {
@@ -1948,7 +2128,10 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 let (Ok(Some(dir)), Some(win)) = (rx.await, weak.upgrade()) else { return };
                 let text = ss(dir.display().to_string());
                 match kind {
-                    0 => win.set_inst_dir(text),
+                    0 => {
+                        win.set_inst_dir(text);
+                        win.invoke_inst_changed();
+                    }
                     1 => fill_existing(&win, &m, &dir),
                     2 => win.set_add_prefix(text),
                     _ => {
@@ -2045,14 +2228,27 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let region = region_code(win.get_add_region_index());
             app.borrow_mut().fetch_install_info(e.product, &region);
             win.set_inst_busy(true);
+            win.invoke_inst_changed();
         });
     }
     {
-        let m = m.clone();
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_inst_changed(move || {
+            let a = app.borrow();
+            if let (Some(win), Some(f)) = (weak.upgrade(), &a.add) {
+                show_install_size(&a, f, &win, &m);
+            }
+        });
+    }
+    {
+        let (weak, m) = (w.as_weak(), m.clone());
         w.on_inst_package_toggled(move |i| {
             if let Some(mut row) = m.inst_packages.row_data(i as usize) {
                 row.checked = !row.checked;
                 m.inst_packages.set_row_data(i as usize, row);
+            }
+            if let Some(win) = weak.upgrade() {
+                win.invoke_inst_changed();
             }
         });
     }
@@ -2061,9 +2257,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         w.on_inst_confirm(move || {
             let Some(win) = weak.upgrade() else { return };
             let Some(e) = bnet_core::catalog::CATALOG.get(win.get_inst_game_index().max(0) as usize) else { return };
-            let locale = m.inst_locales.row_data(win.get_inst_locale_index().max(0) as usize).map(|s| s.to_string()).unwrap_or_default();
-            let skip = m.inst_packages.iter().filter(|p| !p.checked).map(|p| p.id.to_string()).collect();
-            let req = InstallRequest { product: e.product.to_string(), locale, root: win.get_inst_dir().to_string(), region: region_code(win.get_add_region_index()), prefix: win.get_add_prefix().to_string(), skip };
+            let Some((locale, speech, skip)) = app.borrow().add.as_ref().map(|f| install_choice(f, &win, &m)) else { return };
+            let req = InstallRequest { product: e.product.to_string(), locale, speech, root: win.get_inst_dir().to_string(), region: region_code(win.get_add_region_index()), prefix: win.get_add_prefix().to_string(), skip };
             let ok = app.borrow_mut().install_confirm(req);
             if ok {
                 app.borrow_mut().add = None;
@@ -2521,6 +2716,26 @@ mod tests {
         w.invoke_settings_changed();
         assert_eq!(app.borrow().cfg.settings.region, "eu");
         assert_eq!(app.borrow().shop_url, None);
+
+        // The free space of the install folder is not waited for, and shown once it is known.
+        app.borrow_mut().add = Some(Default::default());
+        let free = |dir: &std::path::Path| {
+            let a = app.borrow();
+            let f = a.add.as_ref().unwrap();
+            f.sizes_applied.replace(true).then(|| a.free_space(f, dir))
+        };
+        app.borrow().add.as_ref().unwrap().sizes_applied.set(true);
+        assert_eq!(free(&dir), Some(None));
+        assert_eq!(free(std::path::Path::new("/")), Some(None), "typed on while the first is looked up");
+        for _ in 0..200 {
+            app.borrow_mut().drain();
+            if free(std::path::Path::new("/")).is_some_and(|f| f.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(free(std::path::Path::new("/")).unwrap().is_some());
+        app.borrow_mut().add = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

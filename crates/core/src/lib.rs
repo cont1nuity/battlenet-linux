@@ -8,6 +8,7 @@ pub mod import;
 pub mod install;
 pub mod launch;
 pub mod login;
+pub mod modify;
 pub mod report;
 pub mod select;
 pub mod throttle;

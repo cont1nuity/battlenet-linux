@@ -134,13 +134,36 @@ pub fn parse_token(input: &str) -> Result<String> {
     Ok(raw.to_string())
 }
 
-pub(crate) fn locale_of(game: &Game) -> String {
-    let from_tags = Install::open(&game.root).ok().and_then(|i| {
-        i.row(&game.product).ok().and_then(|r| {
-            r.tag_set().into_iter().find(|t| t.len() == 4 && t[..2].chars().all(|c| c.is_ascii_lowercase()) && t[2..].chars().all(|c| c.is_ascii_uppercase()))
-        })
-    });
-    from_tags.unwrap_or_else(|| "enUS".into())
+/// The languages of the text and the speech the game starts in: the ones picked for it if installed, else the system's.
+pub fn locales_of(game: &Game) -> (String, String) {
+    locales_with(game, &installed_tags(game))
+}
+
+fn installed_tags(game: &Game) -> String {
+    Install::open(&game.root).ok().and_then(|i| i.row(&game.product).ok().map(|r| r.tags.clone())).unwrap_or_default()
+}
+
+/// The text and speech languages that stay when the prefix has one set already, by the official client or the game: the
+/// installed ones, or any ("any") when those are not known. None ("-") when one was picked here.
+fn locales_to_keep(game: &Game, tags: &str) -> (String, String) {
+    let of = |picked: &Option<String>, kind| {
+        let installed = crate::modify::locales_in(tags, kind);
+        match picked {
+            Some(l) if installed.contains(l) => "-".into(),
+            _ if installed.is_empty() => "any".into(),
+            _ => installed.join(","),
+        }
+    };
+    (of(&game.locale, "text"), of(&game.speech, "speech"))
+}
+
+/// The same if `tags` were installed.
+pub fn locales_with(game: &Game, tags: &str) -> (String, String) {
+    let of = |picked: &Option<String>, kind| {
+        let installed = crate::modify::locales_in(tags, kind);
+        picked.clone().filter(|l| installed.contains(l)).unwrap_or_else(|| crate::fresh::default_locale(&installed))
+    };
+    (of(&game.locale, "text"), of(&game.speech, "speech"))
 }
 
 /// Where the log files go, apart from the saved logins and tokens: this folder is safe to share when reporting a problem.
@@ -234,7 +257,9 @@ fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String>
 fn store_game_token(game: &Game, name: &str, token: &str) -> Result<Saved> {
     let key = launch_key(game)?;
     let region = game.region.to_uppercase();
-    let r = run_helper(game, &["write", &key, &region, &locale_of(game)], Some(token))?;
+    let tags = installed_tags(game);
+    let ((text, speech), (keep_text, keep_speech)) = (locales_with(game, &tags), locales_to_keep(game, &tags));
+    let r = run_helper(game, &["write", &key, &region, &text, &speech, &keep_text, &keep_speech], Some(token))?;
     if r != "ok" {
         bail!("token helper said: {r}");
     }
@@ -513,7 +538,7 @@ pub fn chat_credentials(game: &Game) -> Result<crate::social::Credentials> {
         write_chat_token(&region, &fresh)?;
         Ok(fresh)
     });
-    Ok(crate::social::Credentials { token, region: game.region.clone(), build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locale_of(game), challenge: Some(challenge), device_id: device_id()?, token_source: Some(source) })
+    Ok(crate::social::Credentials { token, region: game.region.clone(), build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locales_of(game).0, challenge: Some(challenge), device_id: device_id()?, token_source: Some(source) })
 }
 
 /// Asks the game service who the saved login belongs to and which WoW licenses the account has, and remembers the answer.
@@ -536,7 +561,7 @@ pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
     let key = launch_key(game)?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let build = rt.block_on(crate::update::remote_version(&game.region, &game.product))?.build_id;
-    let locale = locale_of(game);
+    let (locale, _) = locales_of(game);
     let ask = |token: &str| {
         rt.block_on(crate::bgs::lookup(
             &game.region,
@@ -917,6 +942,27 @@ mod tests {
         for bad in ["", "hello", "EU-short-1", "EU-0123456789abcdef0123456789abcdeg-1", "http://localhost:0/?nothing=1", "EU-0123456789abcdef0123456789abcdef-"] {
             assert!(parse_token(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_game_starts_in_the_language_picked_for_it_if_installed() {
+        let d = tempfile::tempdir().unwrap();
+        let tags = "Windows EU? deDE text?:Windows EU? enUS speech?:Windows EU? enUS text?";
+        std::fs::write(d.path().join(".build.info"), format!("Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0\neu|1|aa|bb||||||{tags}|||1.0||fenris\n")).unwrap();
+        let mut game = Game { product: "fenris".into(), root: d.path().into(), region: "eu".into(), prefix: None, runtime: None, launcher: Default::default(), launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None };
+        let default = crate::fresh::default_locale(&crate::modify::locales_in(tags, "text"));
+        assert_eq!(locales_of(&game), (default.clone(), "enUS".into()));
+        assert_eq!(locales_to_keep(&game, tags), ("deDE,enUS".into(), "enUS".into()), "one set elsewhere stays");
+        assert_eq!(locales_to_keep(&game, ""), ("any".into(), "any".into()));
+        for l in ["deDE", "enUS"] {
+            game.locale = Some(l.into());
+            assert_eq!(locales_of(&game), (l.into(), "enUS".into()));
+            assert_eq!(locales_to_keep(&game, tags), ("-".into(), "enUS".into()));
+        }
+        game.locale = Some("frFR".into());
+        game.speech = Some("deDE".into());
+        assert_eq!(locales_of(&game), (default, "enUS".into()), "neither is installed");
+        assert_eq!(locales_to_keep(&game, tags), ("deDE,enUS".into(), "enUS".into()));
     }
 
     #[test]

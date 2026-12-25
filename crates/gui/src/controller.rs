@@ -1,6 +1,7 @@
 use slint::ComponentHandle;
 use bnet_core::config::{AfterLaunch, Config, DownloadKind, Game, Launcher, UpdateMode, config_path};
 use bnet_core::install::{Install, find_installs_with};
+use bnet_core::modify::{Content, locales_in};
 use bnet_core::throttle::RateLimiter;
 use bnet_core::update::{self, Event, Flow, Options};
 use bnet_core::social::{self, Social};
@@ -40,7 +41,12 @@ pub(crate) enum Msg {
     Gifts(Result<usize, String>),
     Lookup(String, Result<(), String>),
     NotInstalled(String),
-    InstallInfo(String, Result<bnet_core::fresh::ProductInfo, String>),
+    /// None if they could not be read.
+    InstallSizes(String, Option<bnet_core::fresh::FileSizes>),
+    FreeSpace(PathBuf, Option<u64>),
+    InstallInfo(String, Result<(bnet_core::fresh::ProductInfo, Vec<(String, u16)>), String>),
+    /// What can be changed about an installed game.
+    ModifyInfo(String, Result<Arc<Content>, String>),
     /// With the number of the connection they belong to (`social_run`).
     SocialCreds(u32, Result<social::Credentials, String>),
     Social(u32, social::Event),
@@ -123,16 +129,129 @@ pub(crate) struct AddForm {
     pub(crate) imports: Vec<bnet_core::import::Imported>,
     /// The product's own configuration, once fetched (install mode).
     pub(crate) info: Option<bnet_core::fresh::ProductInfo>,
+    /// The tags of its files, fetched with `info`.
+    pub(crate) tags: Vec<(String, u16)>,
     pub(crate) info_busy: bool,
     /// The dialog's locale/package/folder fields already show `info`.
     pub(crate) info_applied: std::cell::Cell<bool>,
-    /// Where the other versions of the game are: the new one goes next to them.
-    pub(crate) sibling_root: Option<PathBuf>,
+    /// How large its files are, fetched after `info`.
+    pub(crate) sizes: Option<bnet_core::fresh::FileSizes>,
+    pub(crate) sizes_busy: bool,
+    /// The dialog already shows `sizes`.
+    pub(crate) sizes_applied: std::cell::Cell<bool>,
+    /// The folder last looked at and the free bytes there.
+    pub(crate) free: (PathBuf, Option<u64>),
+    pub(crate) free_busy: std::cell::Cell<bool>,
+    /// The product the dialog was opened for from an installed version of the game, and that version's folder.
+    pub(crate) sibling: Option<(String, PathBuf)>,
+    /// Gone once another game is picked or the dialog closes.
+    pub(crate) picked: Arc<()>,
+}
+
+impl AddForm {
+    /// Where the other versions of the picked game are: the new one goes next to them.
+    pub(crate) fn sibling_root(&self) -> Option<&Path> {
+        let family = bnet_core::catalog::family_id;
+        self.sibling.as_ref().filter(|(p, _)| family(p) == family(&self.product)).map(|(_, root)| root.as_path())
+    }
+}
+
+/// What is ticked in the Modify Install window.
+#[derive(Default)]
+pub(crate) struct ModifyForm {
+    pub(crate) name: String,
+    pub(crate) content: Option<Arc<Content>>,
+    /// Free bytes where the game is.
+    pub(crate) free: Option<u64>,
+    /// No download has changed what is on the disk since the window was opened.
+    unchanged: bool,
+    /// `content` is from an earlier time, and what is on the disk is being counted again.
+    pub(crate) counting: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) languages: Vec<String>,
+    /// The languages the game starts in; empty if it has none, `speech` also if it speaks the one of the text.
+    pub(crate) text: String,
+    pub(crate) speech: String,
+    /// The user picked the text or speech language, now or earlier. One that is only shown is not saved: the game may be
+    /// set to another one by the official client.
+    text_picked: bool,
+    speech_picked: bool,
+    /// Ids of the optional packages.
+    pub(crate) packages: Vec<String>,
+}
+
+impl ModifyForm {
+    /// Shows what is installed, or what was picked before and is still to be downloaded.
+    fn fill(&mut self, content: Arc<Content>, game: &Game) {
+        self.free = bnet_core::fresh::free_space(&game.root);
+        let tags = game.modify.as_ref().unwrap_or(&content.tags);
+        let of = |kind| locales_in(tags, kind);
+        let (texts, speeches) = (of("text"), of("speech"));
+        let (text, speech) = login::locales_with(game, tags);
+        self.text = if texts.is_empty() { String::new() } else { text };
+        let own_speech = bnet_core::fresh::has_own_speech(&content.files.tags, &content.locales);
+        self.speech = if speeches.is_empty() || !own_speech { String::new() } else { speech };
+        (self.text_picked, self.speech_picked) = (game.locale.is_some(), game.speech.is_some());
+        self.languages = content.locales.iter().filter(|l| texts.contains(l) || speeches.contains(l)).cloned().collect();
+        self.packages = content.packages.iter().filter(|p| content.has(tags, p)).map(|p| p.id.clone()).collect();
+        self.content = Some(content);
+    }
+
+    /// Ticks or unticks a language. The last one stays, and the game never starts in one that is not ticked.
+    pub(crate) fn toggle_language(&mut self, locale: &str) {
+        let Some(c) = &self.content else { return };
+        let on = !self.languages.iter().any(|l| l == locale);
+        if !on && self.languages.len() == 1 {
+            return;
+        }
+        self.languages = c.locales.iter().filter(|l| if *l == locale { on } else { self.languages.contains(l) }).cloned().collect();
+        for first in [&mut self.text, &mut self.speech] {
+            if !first.is_empty() && !self.languages.contains(first) {
+                first.clone_from(&self.languages[0]);
+            }
+        }
+    }
+
+    /// The game is to start in the ticked language at `i`.
+    pub(crate) fn pick_language(&mut self, speech: bool, i: usize) {
+        let Some(l) = self.languages.get(i).cloned() else { return };
+        if speech {
+            (self.speech, self.speech_picked) = (l, true);
+        } else {
+            (self.text, self.text_picked) = (l, true);
+        }
+    }
+
+    fn save_languages(&self, game: &mut Game) {
+        if self.text_picked && !self.text.is_empty() {
+            game.locale = Some(self.text.clone());
+        }
+        // Without a speech language of its own the game speaks the one of the text.
+        let (speech, picked) = if self.speech.is_empty() { (&self.text, self.text_picked) } else { (&self.speech, self.speech_picked) };
+        if picked && !speech.is_empty() {
+            game.speech = Some(speech.clone());
+        }
+    }
+
+    pub(crate) fn toggle_package(&mut self, id: &str) {
+        if self.packages.iter().any(|p| p == id) {
+            self.packages.retain(|p| p != id);
+        } else {
+            self.packages.push(id.to_string());
+        }
+    }
+
+    /// The `.build.info` tags for `packages` and the ticked languages (see `Content::tags_for`).
+    pub(crate) fn tags(&self, packages: &[String]) -> Option<String> {
+        self.content.as_ref()?.tags_for(&self.languages, &self.text, &self.speech, packages)
+    }
 }
 
 pub(crate) struct InstallRequest {
     pub(crate) product: String,
     pub(crate) locale: String,
+    /// None if the game speaks the language of the text.
+    pub(crate) speech: Option<String>,
     pub(crate) root: String,
     pub(crate) region: String,
     pub(crate) prefix: String,
@@ -197,6 +316,12 @@ pub(crate) struct App {
     account_asked: HashMap<u64, Instant>,
     /// The game whose settings are open in the settings dialog.
     pub(crate) gs_open: Option<String>,
+    /// The open Modify Install window.
+    pub(crate) modify: Option<ModifyForm>,
+    /// What that window found out about a game (folder, product, region), until a download changes what is on the disk.
+    modify_known: HashMap<(PathBuf, String, String), Arc<Content>>,
+    /// Held while games are looked up for that window ahead of time.
+    modify_ahead: Arc<Mutex<()>>,
     pub(crate) tray: Option<crate::tray::TrayHandle>,
     tray_rx: Receiver<crate::tray::TrayEvent>,
     tray_favorites: Vec<(String, String)>,
@@ -290,6 +415,16 @@ pub(crate) enum WebCtx {
     Gifts,
 }
 
+pub(crate) fn cache_dir(name: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("bnet-client").join(name))
+}
+
+/// Where the Modify Install window keeps what it found out about a game.
+fn modify_file(product: &str) -> Option<PathBuf> {
+    Some(cache_dir("modify")?.join(format!("{product}.json")))
+}
+
 pub(crate) fn state_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -380,7 +515,7 @@ fn chat_log(e: &social::Event) {
 
 /// Stands in for a game when there is none: chat and the shop need only the region of the account.
 fn account_game(region: String) -> Game {
-    Game { product: "wow".into(), root: PathBuf::new(), region, prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None }
+    Game { product: "wow".into(), root: PathBuf::new(), region, prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None }
 }
 
 /// Finishes a login with the token: the game's login when there is a game, else the account's alone.
@@ -393,7 +528,7 @@ fn finish_login(game: Option<&Game>, name: &str, token: &str) -> Result<(), Stri
 }
 
 /// Runs background work, turning a panic into an error the window can show instead of a silently dead job.
-fn guarded(f: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+fn guarded<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow::anyhow!("internal error, details are in {}", login::logs_dir().join("crash.log").display())))
 }
 
@@ -484,6 +619,9 @@ impl App {
             account_status: HashMap::new(),
             account_asked: HashMap::new(),
             gs_open: None,
+            modify: None,
+            modify_known: HashMap::new(),
+            modify_ahead: Arc::default(),
             tray,
             tray_rx,
             tray_favorites: vec![],
@@ -547,6 +685,9 @@ impl App {
         app.avatar_tx = Some(crate::avatars::spawn(move |id, icon| send(Msg::Avatar(id, icon))));
         for name in app.cfg.games.keys().cloned().collect::<Vec<_>>() {
             app.check(&name);
+        }
+        if live {
+            app.prepare_modify();
         }
         // The queue goes on where it was.
         app.pump();
@@ -1427,6 +1568,7 @@ impl App {
                 }
                 Msg::ClearFailed(e) => self.error = Some(e),
                 Msg::UpdateDone(n, r) => {
+                    self.forget_modify();
                     let st = self.states.entry(n.clone()).or_default();
                     // The install was cancelled for good. It counts as stopping until its folder is gone.
                     if let Some((root, prefix)) = st.clear.take() {
@@ -1456,6 +1598,11 @@ impl App {
                     if !matches!(&r, Err(e) if e == "cancelled") {
                         self.forced.retain(|f| *f != n);
                     }
+                    if r.is_ok()
+                        && let Some(g) = self.cfg.games.get_mut(&n)
+                    {
+                        g.modify = None;
+                    }
                     let (q, d) = (&mut self.cfg.queue, &mut self.cfg.downloads);
                     match r {
                         Ok(()) => dl::finished(q, d, &n),
@@ -1465,6 +1612,7 @@ impl App {
                     }
                     self.save();
                     self.check(&n);
+                    self.prepare_modify();
                     self.pump();
                 }
                 Msg::Started => match self.cfg.settings.after_launch {
@@ -1678,10 +1826,43 @@ impl App {
                     }
                 }
                 Msg::NotInstalled(n) => self.states.entry(n).or_default().check = Check::NotInstalled,
+                Msg::ModifyInfo(name, r) => {
+                    if let Some(f) = self.modify.as_mut().filter(|f| f.name == name && (f.content.is_none() || f.counting))
+                        && let Some(g) = self.cfg.games.get(&name)
+                    {
+                        match r {
+                            Ok(content) => {
+                                if f.unchanged {
+                                    self.modify_known.insert((g.root.clone(), g.product.clone(), g.region.clone()), content.clone());
+                                }
+                                // What was ticked meanwhile stays.
+                                if std::mem::take(&mut f.counting) {
+                                    f.content = Some(content);
+                                } else {
+                                    f.fill(content, g);
+                                }
+                            }
+                            Err(e) => f.error = Some(e),
+                        }
+                    }
+                }
+                Msg::InstallSizes(product, r) => {
+                    if let Some(f) = self.add.as_mut().filter(|f| f.product == product) {
+                        (f.sizes, f.sizes_busy) = (r, false);
+                        f.sizes_applied.set(false);
+                    }
+                }
+                Msg::FreeSpace(dir, free) => {
+                    if let Some(f) = self.add.as_mut() {
+                        f.free = (dir, free);
+                        f.free_busy.set(false);
+                        f.sizes_applied.set(false);
+                    }
+                }
                 Msg::InstallInfo(product, r) => {
                     if let Some(f) = self.add.as_mut().filter(|f| f.product == product) {
                         match r {
-                            Ok(info) => f.info = Some(info),
+                            Ok((info, tags)) => (f.info, f.tags) = (Some(info), tags),
                             Err(e) => self.error = Some(e),
                         }
                         f.info_busy = false;
@@ -1882,7 +2063,7 @@ impl App {
                 let name = self.free_name(&Self::game_name(product));
                 self.cfg.games.insert(
                     name.clone(),
-                    Game { product: product.clone(), root: root.clone(), region: region.into(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None },
+                    Game { product: product.clone(), root: root.clone(), region: region.into(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None },
                 );
                 self.cfg.apply_settings();
                 login::note_import(&format!(
@@ -2017,6 +2198,9 @@ impl App {
                     env: Default::default(),
                     install: None,
                     update_mode: None,
+                    locale: None,
+                    speech: None,
+                    modify: None,
                 };
                 self.cfg.games.insert(f.name.clone(), game);
                 self.cfg.apply_settings();
@@ -2034,7 +2218,94 @@ impl App {
         }
     }
 
+    // ---------- modify install ----------
+
+    /// Opens the Modify Install window of a game and looks up what there is to choose.
+    pub(crate) fn open_modify(&mut self, name: &str) {
+        let Some(game) = self.cfg.games.get(name).cloned() else { return };
+        let mut form = ModifyForm { name: name.to_string(), unchanged: self.states.values().all(|s| s.updating.is_none()), ..Default::default() };
+        let newest = match self.states.get(name).map(|s| &s.check) {
+            Some(Check::Done(s)) => Some(s.remote_version.as_str()),
+            _ => None,
+        };
+        let known = self.modify_known.get(&(game.root.clone(), game.product.clone(), game.region.clone())).filter(|c| c.is_current(&game, newest));
+        if let Some(content) = known {
+            form.fill(content.clone(), &game);
+            self.modify = Some(form);
+            return;
+        }
+        // It opens at once with what was found the last time.
+        let file = modify_file(&game.product);
+        if let Some(content) = file.as_deref().and_then(|f| Content::saved(f, &game)) {
+            form.fill(Arc::new(content), &game);
+            form.counting = true;
+        }
+        self.modify = Some(form);
+        let send = self.sender();
+        let name = name.to_string();
+        std::thread::spawn(move || {
+            let r = guarded(|| tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(Content::fetch(&game, false)));
+            if let (Ok(content), Some(file)) = (&r, &file) {
+                let _ = content.save(file);
+            }
+            send(Msg::ModifyInfo(name, r.map(Arc::new).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// Looks up the installed games that window knows nothing about yet, so that it opens at once the first time too.
+    fn prepare_modify(&self) {
+        let games: Vec<Game> = self.cfg.games.values().cloned().collect();
+        let ahead = self.modify_ahead.clone();
+        std::thread::spawn(move || {
+            let _one_at_a_time = ahead.lock();
+            for game in games {
+                let Some(file) = modify_file(&game.product).filter(|f| Content::saved(f, &game).is_none()) else { continue };
+                // The window itself says what is wrong when it is opened.
+                let _ = guarded(|| tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(Content::fetch(&game, true))?.save(&file));
+            }
+        });
+    }
+
+    /// A download starts or ends. Versions of a game share their files, so this is about all games.
+    fn forget_modify(&mut self) {
+        self.modify_known.clear();
+        if let Some(f) = &mut self.modify {
+            f.unchanged = false;
+        }
+    }
+
+    /// Saves what the window says and downloads what is missing.
+    pub(crate) fn modify_confirm(&mut self) {
+        // A running download would end with the old choice.
+        let Some(f) = self.modify.take_if(|f| self.states.get(&f.name).is_none_or(|s| s.updating.is_none())) else { return };
+        let (Some(tags), Some(content), Some(g)) = (f.tags(&f.packages), &f.content, self.cfg.games.get_mut(&f.name)) else { return };
+        f.save_languages(g);
+        let changed = tags != content.tags;
+        g.modify = changed.then_some(tags);
+        self.save();
+        if changed {
+            self.start_now(&f.name, DownloadKind::Update);
+        }
+        self.check(&f.name);
+    }
+
     // ---------- installing ----------
+
+    /// The free bytes at `dir` for the install dialog, None until they are known. Looked up on a thread, one at a time: a
+    /// network drive may take long to answer, or never do.
+    pub(crate) fn free_space(&self, f: &AddForm, dir: &Path) -> Option<u64> {
+        if f.free.0 == dir {
+            return f.free.1;
+        }
+        if !f.free_busy.replace(true) {
+            let (send, dir) = (self.sender(), dir.to_path_buf());
+            std::thread::spawn(move || {
+                let free = bnet_core::fresh::free_space(&dir);
+                send(Msg::FreeSpace(dir, free));
+            });
+        }
+        None
+    }
 
     /// Asks the patch server and CDN about a product so the install dialog can offer its languages and options.
     pub(crate) fn fetch_install_info(&mut self, product: &str, region: &str) {
@@ -2044,27 +2315,45 @@ impl App {
         f.info = None;
         f.info_busy = true;
         f.info_applied.set(false);
+        (f.sizes, f.sizes_busy) = (None, true);
+        f.sizes_applied.set(false);
+        f.picked = Arc::new(());
+        let picked = Arc::downgrade(&f.picked);
+        let sibling = f.sibling_root().map(Path::to_path_buf);
         let send = self.sender();
         let (product, region) = (product.to_string(), region.to_string());
         std::thread::spawn(move || {
-            let r = (|| -> anyhow::Result<bnet_core::fresh::ProductInfo> {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-                rt.block_on(async {
+            let r = guarded(|| {
+                tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
                     let remote = bnet_core::fresh::fetch_remote(&region, &product).await?;
-                    bnet_core::fresh::check_installable(&remote).await?;
-                    bnet_core::fresh::product_info(&remote).await
+                    let (info, tags) = bnet_core::fresh::installable(&remote).await?;
+                    send(Msg::InstallInfo(product.clone(), Ok((info.clone(), tags))));
+                    // The list of files is up to 64 MB, too much for every game passed on the way through the drop-down.
+                    if picked.strong_count() == 0 {
+                        return Ok(());
+                    }
+                    // The other versions of a game in the same folder share their files with this one.
+                    let sizes = bnet_core::fresh::FileSizes::fetch(&remote, &info, sibling.as_deref(), None).await;
+                    send(Msg::InstallSizes(product.clone(), sizes.ok()));
+                    Ok(())
                 })
-            })();
-            send(Msg::InstallInfo(product, r.map_err(|e| format!("{e:#}"))));
+            });
+            if let Err(e) = r {
+                send(Msg::InstallInfo(product, Err(format!("{e:#}"))));
+            }
         });
     }
 
     /// Registers the game from the install dialog and starts downloading it.
     pub(crate) fn install_confirm(&mut self, req: InstallRequest) -> bool {
-        let Some(info) = self.add.as_ref().and_then(|f| f.info.clone()).filter(|_| self.add.as_ref().is_some_and(|f| f.product == req.product)) else {
+        let Some((info, tags)) = self.add.as_ref().filter(|f| f.product == req.product).and_then(|f| Some((f.info.clone()?, &f.tags))) else {
             self.error = Some("still reading the game's details, try again in a moment".into());
             return false;
         };
+        if let Err(e) = bnet_core::fresh::check_choice(tags, &info.packages, &req.skip) {
+            self.error = Some(e.to_string());
+            return false;
+        }
         let Some(entry) = bnet_core::catalog::find(&req.product) else { return false };
         if req.root.trim().is_empty() {
             self.error = Some("choose an install folder".into());
@@ -2087,7 +2376,7 @@ impl App {
             n += 1;
         }
         // Whose folder it is shows when the download starts.
-        let choice = bnet_core::config::InstallChoice { locale: req.locale, skip: req.skip, own_folder: false, own_prefix };
+        let choice = bnet_core::config::InstallChoice { locale: req.locale, speech: req.speech, skip: req.skip, own_folder: false, own_prefix };
         let game = bnet_core::fresh::new_game(&req.product, &root, &req.region, Some(prefix), &info, choice);
         self.cfg.games.insert(name.clone(), game);
         self.selected = Some(name.clone());
@@ -2393,7 +2682,8 @@ impl App {
             self.save();
         }
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
-        let choice = game.install.clone().unwrap_or(bnet_core::config::InstallChoice { locale: "enUS".into(), skip: vec![], own_folder: false, own_prefix: false });
+        self.forget_modify();
+        let choice = game.install.clone().unwrap_or(bnet_core::config::InstallChoice { locale: "enUS".into(), speech: None, skip: vec![], own_folder: false, own_prefix: false });
         let limiter = self.limiter.clone();
         let send = Arc::new(self.sender());
         let st = self.states.entry(name.into()).or_default();
@@ -2422,7 +2712,7 @@ impl App {
                     Event::Progress { done, total, bytes_done, bytes_total, flow } => s(Msg::Progress(n.clone(), done, total, bytes_done, bytes_total, flow)),
                 };
                 if kind == DownloadKind::Install {
-                    rt.block_on(bnet_core::fresh::install(&game, &choice.locale, &choice.skip, &opts, &rep))
+                    rt.block_on(bnet_core::fresh::install(&game, &choice, &opts, &rep))
                 } else {
                     let inst = Install::open(&game.root)?;
                     rt.block_on(update::update(&inst, &game, &opts, &rep))
@@ -2601,6 +2891,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modify_install_shows_what_is_pending_and_starts_in_a_ticked_language() {
+        let content = || {
+            let tags = "Windows enUS text:Windows enUS speech:Windows deDE text:Windows deDE speech".to_string();
+            let locales = ["enUS", "frFR", "deDE"].map(String::from).to_vec();
+            Arc::new(Content { locales, packages: vec![], tags, version: String::new(), files: bnet_core::fresh::FileSizes { tags: vec![("speech".into(), 5)], sizes: vec![] } })
+        };
+        let mut game = Game { locale: Some("deDE".into()), speech: Some("enUS".into()), ..account_game("eu".into()) };
+        let mut f = ModifyForm::default();
+        f.fill(content(), &game);
+        assert_eq!((f.languages.join(" ").as_str(), f.text.as_str(), f.speech.as_str()), ("enUS deDE", "deDE", "enUS"));
+        assert_eq!(f.tags(&[]).unwrap(), content().tags, "nothing changed yet");
+        f.toggle_language("frFR");
+        f.toggle_language("deDE");
+        assert_eq!((f.languages.join(" ").as_str(), f.text.as_str()), ("enUS frFR", "enUS"));
+        f.toggle_language("enUS");
+        f.toggle_language("frFR");
+        assert_eq!((f.languages.join(" ").as_str(), f.speech.as_str()), ("frFR", "frFR"), "the last one stays");
+
+        game.modify = f.tags(&[]);
+        let mut again = ModifyForm::default();
+        again.fill(content(), &game);
+        assert_eq!(again.languages, ["frFR"], "picked before and not downloaded yet");
+
+        let mut one = ModifyForm::default();
+        one.fill(Arc::new(Content { files: bnet_core::fresh::FileSizes { tags: vec![], sizes: vec![] }, tags: "Windows enUS deDE".into(), locales: content().locales.clone(), packages: vec![], version: String::new() }), &game);
+        assert_eq!((one.text.is_empty(), one.speech.as_str()), (false, ""), "text and speech are one, so there is one choice");
+
+        // Only a language the user picked is saved, not the system's the window shows without one.
+        let unset = account_game("eu".into());
+        let saved = |game: &Game, pick: &dyn Fn(&mut ModifyForm)| {
+            let (mut f, mut game) = (ModifyForm::default(), game.clone());
+            f.fill(content(), &game);
+            pick(&mut f);
+            f.save_languages(&mut game);
+            (game.locale, game.speech)
+        };
+        let some = |l: &str| Some(l.to_string());
+        assert_eq!(saved(&unset, &|f| f.toggle_language("frFR")), (None, None));
+        assert_eq!(saved(&unset, &|f| f.pick_language(false, 1)), (some("deDE"), None));
+        assert_eq!(saved(&unset, &|f| f.pick_language(true, 1)), (None, some("deDE")));
+        let picked = Game { locale: some("deDE"), speech: some("deDE"), ..unset.clone() };
+        assert_eq!(saved(&picked, &|f| f.toggle_language("deDE")), (some("enUS"), some("enUS")), "the picked one is gone");
+        let mut game = unset;
+        one.fill(one.content.clone().unwrap(), &game);
+        one.pick_language(false, 1);
+        one.save_languages(&mut game);
+        assert_eq!((game.locale, game.speech), (some("deDE"), some("deDE")), "one choice is for both");
+    }
+
+    #[test]
     fn the_order_of_versions_survives_switching_the_page() {
         let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let known = |p: &str| p != "gone";
@@ -2641,6 +2981,16 @@ mod tests {
         assert_eq!(speeds(&[(at(0), 0, 0), (at(1), 500, 500)].into()), None, "too short to tell");
         // Nothing arrived in the last five seconds.
         assert_eq!(speeds(&[(at(0), 100, 0), (at(5), 1100, 900), (at(10), 1100, 1000)].into()), Some((100.0, 100.0)));
+    }
+
+    #[test]
+    fn only_a_version_of_the_same_game_goes_next_to_it() {
+        let mut f = AddForm { sibling: Some(("wow_classic".into(), "/games/wow".into())), product: "wow_classic".into(), ..Default::default() };
+        assert_eq!(f.sibling_root(), Some(Path::new("/games/wow")));
+        f.product = "fenris".into();
+        assert_eq!(f.sibling_root(), None, "another game was picked");
+        f.product = "wow".into();
+        assert_eq!(f.sibling_root(), Some(Path::new("/games/wow")));
     }
 
     #[test]

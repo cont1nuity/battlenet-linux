@@ -70,6 +70,7 @@ export struct GsVersion {
     name: string,
     title: string,
     keep: bool,
+    installed: bool,
 }
 
 export struct GameRow {
@@ -656,6 +657,29 @@ export component MainWindow inherits Window {
     in-out property <int> pause-while-playing;
     in property <[GsVersion]> gs-versions;
     callback gs-update-mode(string, bool);
+    // ---- the Modify Install window: of the named game, or the page's if it is empty
+    callback modify-install(string);
+    in property <bool> mod-open;
+    in property <string> mod-title;
+    in property <string> mod-error;
+    in property <bool> mod-ready;
+    in property <[PackageRow]> mod-languages;
+    in property <[PackageRow]> mod-packages;
+    // the names of the ticked languages
+    in property <[string]> mod-ticked;
+    in-out property <int> mod-text-index;
+    // -1 if the game speaks the language of the text
+    in-out property <int> mod-speech-index;
+    in property <string> mod-size;
+    in property <bool> mod-changed;
+    in property <bool> mod-can-start;
+    property <bool> mod-live;
+    changed mod-open => { if root.mod-open { root.mod-live = true; } }
+    callback mod-language-toggled(string);
+    callback mod-package-toggled(string);
+    callback mod-first-picked(speech: bool, index: int);
+    callback mod-confirm();
+    callback mod-close();
     in property <[FamilyRow]> gs-families;
     // index of the game whose settings are open, -1 for none
     in-out property <int> gs-open: -1;
@@ -772,12 +796,19 @@ export component MainWindow inherits Window {
     in-out property <int> inst-game-index;
     in property <[string]> inst-locales;
     in-out property <int> inst-locale-index;
+    in-out property <int> inst-speech-index;
+    // whether another language can be spoken than written
+    in property <bool> inst-own-speech;
     in-out property <string> inst-dir;
     in-out property <string> inst-faugus;
     in property <[PackageRow]> inst-packages;
     in property <bool> inst-busy;
     callback inst-game-picked(int);
     callback inst-package-toggled(int);
+    in property <string> inst-size;
+    in property <bool> inst-size-bad;
+    // a language, the region or the folder
+    callback inst-changed();
     callback inst-confirm();
     callback inst-use-faugus();
     in property <[string]> add-detected;
@@ -819,7 +850,7 @@ export component MainWindow inherits Window {
     changed login-open => { if root.login-open { root.login-live = true; } }
     changed update-popup-open => { if root.update-popup-open { root.update-popup-live = true; } }
     changed changes-open => { if root.changes-open { root.changes-live = true; } }
-    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live || root.cancel-live || root.changes-live || root.update-popup-live || dl-panel.live;
+    out property <bool> overlay-open: root.settings-live || root.avatar-live || root.add-live || root.login-live || root.cancel-live || root.mod-live || root.changes-live || root.update-popup-live || dl-panel.live;
     in property <bool> login-window-mode;
     in property <string> login-url;
     in-out property <string> login-paste;
@@ -1285,16 +1316,11 @@ export component MainWindow inherits Window {
                                         HelpTip { y: 6px; heading: "Environment variables (click one to add it)"; items: root.gs-env-help; use(i) => { root.gs-use-help(1, i); } }
                                     }
                                     if root.gs-show-login: Field { label: "Saved login"; CheckBox { text: "Start with -launcherlogin"; checked <=> root.gs-launcher-login; toggled => { root.settings-changed(); } } }
-                                    Field {
-                                        label: "Updates";
-                                        VerticalLayout {
-                                            spacing: 6px;
-                                            for v in root.gs-versions: HorizontalLayout {
-                                                spacing: 10px;
-                                                Text { text: v.title; color: P.text; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                                ComboBox { width: 180px; model: ["Keep up to date", "On demand"]; current-index: v.keep ? 0 : 1; selected(i) => { root.gs-update-mode(v.name, i == 0); } }
-                                            }
-                                        }
+                                    for v in root.gs-versions: HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: v.title; color: P.weak; font-size: 14px * Fonts.scale; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                        Btn { text: "Modify Install"; width: 120px * Fonts.scale; font-size: 13px * Fonts.scale; enabled: v.installed; clicked => { root.modify-install(v.name); } }
+                                        ComboBox { width: 170px; model: ["Keep up to date", "On demand"]; current-index: v.keep ? 0 : 1; selected(t) => { root.gs-update-mode(v.name, self.current-index == 0); } }
                                     }
                                 }
                             }
@@ -1439,10 +1465,10 @@ export component MainWindow inherits Window {
     // ===== add-game dialog =====
     if root.add-live: Dialog {
         open: root.add-open; faded-out => { root.add-live = false; }
-        heading: root.add-mode == 0 ? "Install a game" : root.add-mode == 1 ? "Add an existing install" : "Import from Faugus or Lutris"; dialog-width: 640px; dialog-height: 580px; close-outside: true;
+        heading: root.add-mode == 0 ? "Install a game" : root.add-mode == 1 ? "Add an existing install" : "Import from Faugus or Lutris"; dialog-width: 640px; dialog-height: root.add-mode == 0 ? min(660px, root.height - 40px) : 580px; close-outside: true;
         closed => { root.add-cancel(); }
         VerticalLayout {
-            padding: 22px; spacing: 10px; alignment: start;
+            padding: 22px; spacing: 10px; alignment: root.add-mode == 0 ? LayoutAlignment.stretch : LayoutAlignment.start;
             HorizontalLayout {
                 spacing: 8px; height: 34px;
                 Btn { text: "Install a game"; primary: root.add-mode == 0; flat: root.add-mode != 0; font-size: 14px * Fonts.scale; clicked => { root.add-mode = 0; } }
@@ -1450,20 +1476,29 @@ export component MainWindow inherits Window {
                 Btn { text: "Import"; primary: root.add-mode == 2; flat: root.add-mode != 2; font-size: 14px * Fonts.scale; clicked => { root.add-mode = 2; } }
             }
             if root.add-mode == 0: VerticalLayout {
-                spacing: 10px;
-                if root.inst-faugus != "": Text { text: "Faugus has a Battle.net folder"; color: P.weak; font-size: 13px * Fonts.scale; }
-                if root.inst-faugus != "": Btn { text: root.inst-faugus; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.inst-use-faugus(); } }
-                Field { label: "Game"; ComboBox { model: root.inst-games; current-index <=> root.inst-game-index; selected(v) => { root.inst-game-picked(self.current-index); } } }
-                Field { label: "Language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-locale-index; enabled: root.inst-locales.length > 0; } }
-                Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; } }
-                Field { label: "Install folder"; Input { text <=> root.inst-dir; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(0); } } }
-                Field { label: "Wine prefix"; Input { text <=> root.add-prefix; placeholder-text: "same as your other games"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
-                for p[i] in root.inst-packages: Field {
-                    label: i == 0 ? "Optional content" : "";
-                    CheckBox { text: p.title; checked: p.checked; toggled => { root.inst-package-toggled(i); } }
+                vertical-stretch: 1; spacing: 10px;
+                // the parts of Black Ops Cold War do not fit
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 10px; padding-right: 14px; alignment: start;
+                        if root.inst-faugus != "": Text { text: "Faugus has a Battle.net folder"; color: P.weak; font-size: 13px * Fonts.scale; }
+                        if root.inst-faugus != "": Btn { text: root.inst-faugus; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.inst-use-faugus(); } }
+                        Field { label: "Game"; ComboBox { model: root.inst-games; current-index <=> root.inst-game-index; selected(v) => { root.inst-game-picked(self.current-index); } } }
+                        Field { label: root.inst-own-speech ? "Text language" : "Language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-locale-index; enabled: root.inst-locales.length > 0; selected(v) => { root.inst-changed(); } } }
+                        if root.inst-own-speech: Field { label: "Spoken language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-speech-index; enabled: root.inst-locales.length > 0; selected(v) => { root.inst-changed(); } } }
+                        Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; selected(v) => { root.inst-changed(); } } }
+                        Field { label: "Install folder"; Input { text <=> root.inst-dir; edited(t) => { root.inst-changed(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(0); } } }
+                        Field { label: "Wine prefix"; Input { text <=> root.add-prefix; placeholder-text: "same as your other games"; } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(2); } } }
+                        for p[i] in root.inst-packages: Field {
+                            label: i == 0 ? "Optional content" : "";
+                            CheckBox { text: p.title; checked: p.checked; toggled => { root.inst-package-toggled(i); } }
+                        }
+                    }
                 }
                 if root.inst-busy: Text { text: "Reading the game's details..."; color: P.weak; font-size: 13px * Fonts.scale; }
-                Text { text: "The space needed is checked before the download starts."; color: P.weak; font-size: 12px * Fonts.scale; }
+                if root.inst-size != "": Text { text: root.inst-size; color: root.inst-size-bad ? P.bad : P.text; font-size: 14px * Fonts.scale; }
+                if root.error-text != "": Text { text: root.error-text; color: P.bad; font-size: 13px * Fonts.scale; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 10px; alignment: end;
                     Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.add-cancel(); } }
@@ -1525,6 +1560,46 @@ export component MainWindow inherits Window {
         }
     }
 
+    // ===== modify install =====
+    if root.mod-live: Dialog {
+        open: root.mod-open; faded-out => { root.mod-live = false; }
+        heading: "Modify Install – " + root.mod-title; dialog-width: 600px; dialog-height: min(620px, root.height - 40px);
+        closed => { root.mod-close(); }
+        VerticalLayout {
+            padding: 22px; spacing: 12px;
+            if !root.mod-ready: Text { vertical-stretch: 1; text: root.mod-error != "" ? root.mod-error : "Reading the game's details..."; color: root.mod-error != "" ? P.bad : P.weak; font-size: 14px * Fonts.scale; wrap: word-wrap; }
+            if root.mod-ready: ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 10px; padding-right: 14px; alignment: start;
+                    if root.mod-languages.length + root.mod-packages.length == 0: Text { text: "This game has no languages or parts to choose from."; color: P.weak; font-size: 14px * Fonts.scale; }
+                    if root.mod-languages.length > 0: Text { text: "Install languages"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                    if root.mod-languages.length > 0: Rectangle {
+                        height: ceil(root.mod-languages.length / 2) * 30px;
+                        for l[i] in root.mod-languages: CheckBox {
+                            x: mod(i, 2) * parent.width / 2; y: floor(i / 2) * 30px; width: parent.width / 2; height: 30px;
+                            text: l.title; checked: l.checked;
+                            // one language has to stay
+                            enabled: !l.checked || root.mod-ticked.length > 1;
+                            toggled => { root.mod-language-toggled(l.id); }
+                        }
+                    }
+                    if root.mod-languages.length > 0: Text { text: root.mod-speech-index >= 0 ? "Default languages" : "Default language"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                    if root.mod-text-index >= 0 && root.mod-languages.length > 0: Field { label: root.mod-speech-index >= 0 ? "Text language" : "Language"; ComboBox { width: 240px; model: root.mod-ticked; current-index <=> root.mod-text-index; selected(v) => { root.mod-first-picked(false, self.current-index); } } }
+                    if root.mod-speech-index >= 0 && root.mod-languages.length > 0: Field { label: "Spoken language"; ComboBox { width: 240px; model: root.mod-ticked; current-index <=> root.mod-speech-index; selected(v) => { root.mod-first-picked(true, self.current-index); } } }
+                    if root.mod-packages.length > 0: Text { text: "Optional content"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                    for p in root.mod-packages: CheckBox { text: p.title; checked: p.checked; toggled => { root.mod-package-toggled(p.id); } }
+                }
+            }
+            if root.mod-ready: Text { text: "Files of what you untick stay on the disk. They are only no longer updated."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+            if root.mod-size != "" && root.mod-ready: Text { text: root.mod-size; color: root.mod-can-start ? P.text : P.bad; font-size: 14px * Fonts.scale; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 10px; alignment: end;
+                Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.mod-close(); } }
+                Btn { text: root.mod-changed ? "Start Update" : "Save"; primary: true; width: 140px * Fonts.scale; enabled: root.mod-ready && root.mod-can-start; clicked => { root.mod-confirm(); } }
+            }
+        }
+    }
     // ===== cancelling an install =====
     if root.cancel-live: Dialog {
         open: root.cancel-open; faded-out => { root.cancel-live = false; }
@@ -1684,6 +1759,7 @@ export component MainWindow inherits Window {
         if Menu.kind == "licenses": VerticalLayout { spacing: 2px; for l in root.licenses: MenuItem { text: l; text-color: l == root.license-current ? P.accent-hover : P.text; clicked => { Menu.open = false; root.pick-license(l); } } }
         if Menu.kind == "game": MenuItem { text: Menu.flag-a ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.open = false; root.toggle-favorite(Menu.arg); } }
         if Menu.kind == "options": MenuItem { text: "Scan and Repair"; enabled: root.repair-enabled; clicked => { Menu.open = false; root.scan-repair(); } }
+        if Menu.kind == "options": MenuItem { text: "Modify Install"; enabled: root.repair-enabled; clicked => { Menu.open = false; root.modify-install(""); } }
         if Menu.kind == "options": MenuItem { text: "Check for Updates"; enabled: root.check-enabled; clicked => { Menu.open = false; root.check-updates(); } }
         if Menu.kind == "options": MenuItem { text: "Show in File Manager"; clicked => { Menu.open = false; root.show-files(); } }
         if Menu.kind == "options": MenuItem { text: "Game Settings"; clicked => { Menu.open = false; root.open-settings(2); } }

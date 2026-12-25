@@ -96,6 +96,11 @@ impl InstallManifest {
         })
     }
 
+    /// For every tag of `tags`, whether `e` has it.
+    pub fn tags_of(&self, e: &InstallEntry) -> Vec<bool> {
+        self.tag_masks.iter().map(|m| bit_is_set(m, e.index)).collect()
+    }
+
     /// Whether `e` belongs to the named tag.
     pub fn entry_has_tag(&self, e: &InstallEntry, tag: &str) -> bool {
         let Some(i) = self.tags.iter().position(|t| t.name == tag) else {

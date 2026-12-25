@@ -67,8 +67,9 @@ enum Cmd {
         /// Where to put it (default: ~/Games/<game name>)
         #[arg(long)]
         dir: Option<PathBuf>,
-        #[arg(long, default_value = "enUS")]
-        locale: String,
+        /// Default: the system's language or the closest one the game has
+        #[arg(long)]
+        locale: Option<String>,
         /// Default: the region in the settings
         #[arg(long)]
         region: Option<String>,
@@ -159,7 +160,7 @@ async fn main() -> Result<()> {
             let launcher_login = product.starts_with("wow");
             cfg.games.insert(
                 name.clone(),
-                Game { product, root, region, prefix, runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None, update_mode: None },
+                Game { product, root, region, prefix, runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None, update_mode: None, locale: None, speech: None, modify: None },
             );
             cfg.apply_settings();
             cfg.save(&path)?;
@@ -202,16 +203,18 @@ async fn main() -> Result<()> {
             }
             let entry = bnet_core::catalog::find(&product).with_context(|| format!("'{product}' is not in the catalog, see `bnet-client games`"))?;
             let remote = bnet_core::fresh::fetch_remote(&region, &product).await?;
-            let info = bnet_core::fresh::product_info(&remote).await?;
+            let (info, _) = bnet_core::fresh::installable(&remote).await?;
+            let locale = locale.unwrap_or_else(|| bnet_core::fresh::default_locale(&info.locales));
             let root = dir.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Games").join(if info.dirname.is_empty() { entry.name } else { &info.dirname }));
             let prefix = prefix.or_else(|| cfg.games.values().find_map(|g| g.prefix.clone())).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/bnet-client/prefix"));
             if !dry_run {
                 std::fs::create_dir_all(&prefix)?;
             }
             let prefix = Some(prefix);
-            let game = bnet_core::fresh::new_game(&product, &root, &region, prefix, &info, bnet_core::config::InstallChoice { locale: locale.clone(), skip: skip.clone(), own_folder: false, own_prefix: false });
+            let choice = bnet_core::config::InstallChoice { locale, speech: None, skip, own_folder: false, own_prefix: false };
+            let game = bnet_core::fresh::new_game(&product, &root, &region, prefix, &info, choice.clone());
             let opts = update::Options { dry_run, force: true, concurrency: jobs, cancel: Default::default(), limiter: bnet_core::throttle::RateLimiter::new(limit_kbps * 1024) };
-            bnet_core::fresh::install(&game, &locale, &skip, &opts, &update::stderr_reporter).await?;
+            bnet_core::fresh::install(&game, &choice, &opts, &update::stderr_reporter).await?;
             if !dry_run {
                 let name = name.unwrap_or_else(|| bnet_core::catalog::slug(entry.name));
                 cfg.games.insert(name.clone(), game);
