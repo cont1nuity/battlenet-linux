@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+Maintenance release.
+
 ## 0.2.1
 
 - Shrink the progress bar text to fit inside the bar
