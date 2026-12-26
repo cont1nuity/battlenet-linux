@@ -61,8 +61,8 @@ pub(crate) const ENV: &[Entry] = &[
     Entry { text: "WINE_SIMULATE_WRITECOPY=1", desc: "Copy-on-write for loaded files, needed by some anti-cheat and launchers (Wine staging, Proton-GE)" },
     Entry { text: "STAGING_SHARED_MEMORY=1", desc: "Faster shared memory in Wine staging builds" },
     Entry { text: "__GL_SHADER_DISK_CACHE=1", desc: "Keep NVIDIA's compiled shaders on disk" },
-    Entry { text: "__GL_SHADER_DISK_CACHE_SIZE=1073741824", desc: "Size limit of NVIDIA's shader cache, in bytes (1 GB)" },
-    Entry { text: "__GL_SHADER_DISK_CACHE_PATH=/tmp", desc: "Folder for NVIDIA's shader cache" },
+    Entry { text: "__GL_SHADER_DISK_CACHE_SIZE=21474836480", desc: "Size limit of NVIDIA's shader cache, in bytes (20 GB; 10 GB for the one in the Wine prefix)" },
+    Entry { text: "__GL_SHADER_DISK_CACHE_PATH=/tmp", desc: "Folder for NVIDIA's shader cache (default: the game's Wine prefix)" },
     Entry { text: "DXVK_STATE_CACHE_PATH=/tmp", desc: "Folder for DXVK's shader state cache" },
     // Overlays and capture
     Entry { text: "OBS_VKCAPTURE=1", desc: "Let OBS capture the game through obs-vkcapture, if it is installed" },
