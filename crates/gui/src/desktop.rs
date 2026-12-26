@@ -29,10 +29,35 @@ pub fn install(icon: &RawIcon) {
     // Inside an AppImage the running binary sits in a mount that is gone after exit; the image file is what to start.
     let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok());
     let (Some(base), Some(exe)) = (data_home(), exe) else { return };
-    install_in(&base, &exe, icon);
+    let system = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let hidden = std::iter::once(base.clone()).chain(std::env::split_paths(&system)).any(|d| has_other_entry(&d));
+    install_in(&base, &exe, icon, hidden);
 }
 
-fn install_in(base: &Path, exe: &Path, icon: &RawIcon) {
+/// Whether something else, such as an AppImage installer, has put the launcher in the menu. One with our own file name
+/// is no second entry: the desktop shows only one of them.
+fn has_other_entry(data_dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(data_dir.join("applications")) else { return false };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "desktop") && p.file_name().is_some_and(|n| n != "bnet-client.desktop"))
+        .any(|p| std::fs::read_to_string(p).is_ok_and(|t| is_launcher_entry(&t)))
+}
+
+/// An entry for the launcher's window that shows in the menu and starts a program that is still there.
+fn is_launcher_entry(text: &str) -> bool {
+    let has = |line: &str| text.lines().any(|l| l.trim_end() == line);
+    let exec = text.lines().find_map(|l| l.strip_prefix("Exec=")).unwrap_or_default();
+    let program = match exec.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => exec.split_whitespace().next(),
+    };
+    let program = Path::new(program.unwrap_or_default());
+    has("StartupWMClass=bnet-client") && !has("NoDisplay=true") && !has("Hidden=true") && (program.is_relative() || program.exists())
+}
+
+/// `hidden` keeps the entry out of the menu. It is still written: Wayland desktops find the window's icon by its file name.
+fn install_in(base: &Path, exe: &Path, icon: &RawIcon, hidden: bool) {
     // The entry and icon of the old name would show up as a second launcher.
     let _ = std::fs::remove_file(base.join("applications/bnr.desktop"));
     let _ = std::fs::remove_file(apps_dir(base).join("bnr.png"));
@@ -57,7 +82,9 @@ fn install_in(base: &Path, exe: &Path, icon: &RawIcon) {
             }
         }
     }
-    let entry = format!("[Desktop Entry]\nType=Application\nName=Battle.net\nComment=Unofficial Battle.net launcher\nExec={}\nIcon={name}\nCategories=Game;\nStartupWMClass=bnet-client\nTerminal=false\n", exec_path(exe));
+    // Without the window class, a hidden entry does not compete with the visible one for the launcher's window.
+    let menu = if hidden { "NoDisplay=true" } else { "StartupWMClass=bnet-client" };
+    let entry = format!("[Desktop Entry]\nType=Application\nName=Battle.net\nComment=Unofficial Battle.net launcher\nExec={}\nIcon={name}\nCategories=Game;\n{menu}\nTerminal=false\n", exec_path(exe));
     let path = base.join("applications/bnet-client.desktop");
     if std::fs::read_to_string(&path).ok().as_deref() != Some(entry.as_str()) {
         if let Some(dir) = path.parent() {
@@ -147,6 +174,40 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_has_one_entry_when_an_installer_made_its_own() {
+        let d = std::env::temp_dir().join(format!("bnet-client-menu-test-{}", std::process::id()));
+        let apps = d.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let image = d.join("my games.AppImage");
+        std::fs::write(&image, b"").unwrap();
+        let icon = RawIcon { w: 4, h: 4, rgba: vec![1; 64] };
+        let hidden = || {
+            install_in(&d, &image, &icon, has_other_entry(&d));
+            std::fs::read_to_string(apps.join("bnet-client.desktop")).unwrap().contains("NoDisplay=true\n")
+        };
+        assert!(!hidden(), "the only entry shows");
+        assert!(!hidden(), "its own entry is no other one");
+
+        // As the CachyOS package installer writes it.
+        let theirs = apps.join("appimage-bnet-client.desktop");
+        let entry = |exec: &str, more: &str| format!("[Desktop Entry]\nType=Application\nName=Battle.net\nExec={exec}\nStartupWMClass=bnet-client\n{more}");
+        let quoted = format!("\"{}\" %U", image.display());
+        std::fs::write(&theirs, entry(&quoted, "")).unwrap();
+        assert!(hidden());
+        std::fs::write(&theirs, entry("bnet-client-gui", "")).unwrap();
+        assert!(hidden(), "a program found by its name");
+        std::fs::write(&theirs, entry(&quoted, "NoDisplay=true\n")).unwrap();
+        assert!(!hidden(), "theirs does not show");
+        std::fs::write(&theirs, entry("/gone/old.AppImage", "")).unwrap();
+        assert!(!hidden(), "theirs starts nothing");
+        std::fs::write(&theirs, entry(&quoted, "").replace("=bnet-client\n", "=steam_app_faugus\n")).unwrap();
+        assert!(!hidden(), "the official app is another program");
+        std::fs::remove_file(&theirs).unwrap();
+        assert!(!hidden(), "it is back once theirs is gone");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn a_changed_icon_gets_a_new_name_and_the_old_file_goes() {
         let d = std::env::temp_dir().join(format!("bnet-client-desktop-test-{}", std::process::id()));
         let (base, exe) = (d.as_path(), Path::new("/x/bnet-client-gui"));
@@ -154,14 +215,14 @@ mod tests {
         // What an earlier version left under the plain name.
         std::fs::create_dir_all(apps_dir(base)).unwrap();
         std::fs::write(apps_dir(base).join("bnet-client.png"), b"old").unwrap();
-        install_in(base, exe, &icon(1));
+        install_in(base, exe, &icon(1), false);
         let first = std::fs::read_dir(apps_dir(base)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(first.len(), 1, "the plain-named file is replaced: {first:?}");
         let entry = std::fs::read_to_string(base.join("applications/bnet-client.desktop")).unwrap();
         assert!(entry.contains(&format!("Icon={}\n", first[0].trim_end_matches(".png"))));
-        install_in(base, exe, &icon(1));
+        install_in(base, exe, &icon(1), false);
         assert_eq!(std::fs::read_dir(apps_dir(base)).unwrap().count(), 1, "the same icon is not written twice");
-        install_in(base, exe, &icon(2));
+        install_in(base, exe, &icon(2), false);
         let second = std::fs::read_dir(apps_dir(base)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(second.len(), 1);
         assert_ne!(first, second);
