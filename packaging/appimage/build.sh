@@ -108,8 +108,11 @@ for lib in "$APPDIR"/usr/lib/libwebkit2gtk-4.1.so*; do
     [ -f "$lib" ] && [ ! -L "$lib" ] && sed -i -e 's|/usr|././|g' "$lib"
 done
 # WPE also starts bwrap and xdg-dbus-proxy by a /usr path, which must stay: only its helper directory is made relative.
+# Its sandbox mounts that directory under the same name, which fails inside the read-only /lib of a system without WPE: hence "wpe/".
+mkdir -p "$APPDIR/usr/wpe/$(dirname "$wperel")"
+ln -sr "$APPDIR/usr/$wperel" "$APPDIR/usr/wpe/$wperel"
 for lib in "$APPDIR"/usr/lib/libWPEWebKit-2.0.so*; do
-    [ -f "$lib" ] && [ ! -L "$lib" ] && sed -i -e 's|/usr\(/lib[^/]*/wpe-webkit-2.0\)|././\1|g' "$lib"
+    [ -f "$lib" ] && [ ! -L "$lib" ] && sed -i -e 's|/usr\(/lib[^/]*/wpe-webkit-2.0\)|wpe/\1|g' "$lib"
 done
 
 # appimagetool wants a PNG icon in the top level of the AppDir (named like Icon= in the desktop file) and makes .DirIcon
