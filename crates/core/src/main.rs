@@ -27,7 +27,7 @@ enum Cmd {
         /// Default: the region in the settings
         #[arg(long)]
         region: Option<String>,
-        /// Proton prefix (STEAM_COMPAT_DATA_PATH)
+        /// Proton prefix (default: the one the game sits in, else the one set for new games, else the one it had before it was removed, else a new one)
         #[arg(long)]
         prefix: Option<PathBuf>,
         /// Runtime name, substring or path (default: newest found)
@@ -73,7 +73,7 @@ enum Cmd {
         /// Default: the region in the settings
         #[arg(long)]
         region: Option<String>,
-        /// Proton prefix (default: the one your other games use)
+        /// Proton prefix (default: the one set for new games, else the one it had before it was removed, else a new one)
         #[arg(long)]
         prefix: Option<PathBuf>,
         #[arg(long)]
@@ -158,9 +158,11 @@ async fn main() -> Result<()> {
             let inst = Install::open(&root)?;
             inst.row(&product)?;
             let launcher_login = product.starts_with("wow");
+            let prefix = prefix.or_else(|| cfg.start_prefix(&product, &root)).unwrap_or_else(|| cfg.new_prefix(&product));
+            cfg.follow_prefix(&product, &prefix);
             cfg.games.insert(
                 name.clone(),
-                Game { product, root, region, prefix, runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None, update_mode: None, locale: None, speech: None, modify: None },
+                Game { product, root, region, prefix: Some(prefix), runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None, update_mode: None, locale: None, speech: None, modify: None },
             );
             cfg.apply_settings();
             cfg.save(&path)?;
@@ -206,7 +208,7 @@ async fn main() -> Result<()> {
             let (info, _) = bnet_core::fresh::installable(&remote).await?;
             let locale = locale.unwrap_or_else(|| bnet_core::fresh::default_locale(&info.locales));
             let root = dir.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Games").join(if info.dirname.is_empty() { entry.name } else { &info.dirname }));
-            let prefix = prefix.or_else(|| cfg.games.values().find_map(|g| g.prefix.clone())).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/bnet-client/prefix"));
+            let prefix = prefix.or_else(|| cfg.default_prefix(&product)).unwrap_or_else(|| cfg.new_prefix(&product));
             if !dry_run {
                 std::fs::create_dir_all(&prefix)?;
             }
@@ -217,6 +219,9 @@ async fn main() -> Result<()> {
             bnet_core::fresh::install(&game, &choice, &opts, &update::stderr_reporter).await?;
             if !dry_run {
                 let name = name.unwrap_or_else(|| bnet_core::catalog::slug(entry.name));
+                if let Some(p) = &game.prefix {
+                    cfg.follow_prefix(&product, p);
+                }
                 cfg.games.insert(name.clone(), game);
                 cfg.save(&path)?;
                 println!("installed, added as '{name}'");
