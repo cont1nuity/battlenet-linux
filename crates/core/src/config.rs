@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -180,6 +180,9 @@ pub struct Settings {
     /// Other versions of the game shown next to the one on the page, by product.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_by_side: Vec<String>,
+    /// The games the account does not have, as last seen, so the library is right before the service has answered.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub not_owned: BTreeSet<String>,
     /// The order of the games in the library, once one was moved; a game that is not in here comes last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_order: Vec<String>,
@@ -263,6 +266,7 @@ impl Default for Settings {
             tile_width: default_tile_width(),
             tile_height: 0,
             side_by_side: vec![],
+            not_owned: BTreeSet::new(),
             library_order: vec![],
             animations: true,
             check_for_updates: true,

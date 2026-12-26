@@ -5,7 +5,7 @@
 use crate::bgs::{self, SVC_AUTH_LISTENER, SVC_AUTH_LISTENER_NAME, SVC_AUTHENTICATION};
 use crate::wire::{Header, MAX_BODY, MAX_HEADER, Msg, Writer, frame, frame_with, reply};
 use anyhow::{Context, Result, anyhow, bail};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -153,6 +153,43 @@ pub enum Event {
     GameToken { title: u64, token: Result<Secret, String> },
     /// What the service says about a game account, answering `Command::AccountStatus`.
     AccountStatus { id: u64, status: Result<AccountStatus, String> },
+    /// What the account has, answering `Command::Possessions`.
+    Possessions(Result<Possessions, String>),
+}
+
+/// What tells which games an account has: its licenses, and the games it has a game account for (their program codes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Possessions {
+    pub licenses: HashSet<u64>,
+    pub programs: HashSet<u64>,
+}
+
+impl Possessions {
+    /// Reads the `GetAccountState` answer. It holds the owner's name and mail address too, so it is never logged.
+    fn parse(body: &[u8]) -> Result<Possessions> {
+        let state = Msg::parse(body)?.opt_message(1)?.unwrap_or_default();
+        let mut p = Possessions::default();
+        // The account's own licenses, and those of each of its game accounts.
+        let account = state.opt_message(1)?.map(|a| a.messages(3)).transpose()?.unwrap_or_default();
+        let games = state.messages(5)?;
+        for g in &games {
+            p.programs.extend(g.opt_uint(9)?);
+        }
+        let of_games = games.iter().map(|g| g.messages(10)).collect::<Result<Vec<_>>>()?;
+        for l in account.iter().chain(of_games.iter().flatten()) {
+            p.licenses.insert(l.uint(1, None)?);
+        }
+        for region in state.messages(7)? {
+            for handle in region.messages(4)? {
+                p.programs.insert(handle.uint(2, None)?);
+            }
+        }
+        // Every account has some license; an answer without any says nothing.
+        if p.licenses.is_empty() {
+            bail!("no licenses in the answer (fields {:?})", state.f.keys().collect::<BTreeSet<_>>());
+        }
+        Ok(p)
+    }
 }
 
 /// Whether a game account may play, and how long its game time lasts.
@@ -224,6 +261,8 @@ pub enum Command {
     GameToken { title: u64 },
     /// Ask whether a game account (id, program code, region number) is banned, locked or out of game time.
     AccountStatus { id: u64, program: u64, region: u64 },
+    /// Ask which licenses and game accounts the account has.
+    Possessions,
     Stop,
 }
 
@@ -403,6 +442,7 @@ enum Pending {
     History { peer: u64 },
     GameToken { title: u64 },
     AccountStatus { id: u64 },
+    Possessions,
     Favorite { id: u64, on: bool },
     Note { id: u64, note: String },
     /// A presence subscription for these accounts; `split` when it is already the small retry.
@@ -914,6 +954,22 @@ async fn command<W: AsyncWrite + Unpin>(c: &mut Conn<W>, cmd: Command) -> Result
             });
             c.call(SVC_ACCOUNT, 31, &w.0, Pending::AccountStatus { id }).await
         }
+        Command::Possessions => {
+            let mut w = Writer::default();
+            let me = c.me;
+            // The account as an entity: kind 1 in the high half, its number in the low.
+            w.message(1, |e| {
+                e.fixed64(1, 0x0100_0000_0000_0000);
+                e.fixed64(2, me);
+            });
+            // Ask for the account's licenses, those of its game accounts, and the list of game accounts.
+            w.message(10, |o| {
+                o.varint(2, 1);
+                o.varint(6, 1);
+                o.varint(8, 1);
+            });
+            c.call(SVC_ACCOUNT, 30, &w.0, Pending::Possessions).await
+        }
         Command::Stop => Ok(()),
     }
 }
@@ -1008,6 +1064,9 @@ async fn response<W: AsyncWrite + Unpin>(c: &mut Conn<W>, p: Pending, status: u6
         Pending::AccountStatus { id } => {
             let status = if status != 0 { Err(format!("status {status}")) } else { AccountStatus::parse(body).map_err(|e| format!("{e:#}")) };
             emit(Event::AccountStatus { id, status });
+        }
+        Pending::Possessions => {
+            emit(Event::Possessions(if status != 0 { Err(format!("status {status}")) } else { Possessions::parse(body).map_err(|e| format!("{e:#}")) }));
         }
         Pending::Session => {
             if status != 0 {
@@ -1428,6 +1487,41 @@ mod tests {
         assert_eq!((s.play_time_expires, s.subscription, s.recurring), (Some(1_800_000_000), true, true));
         // An answer with nothing in it is an account in good standing.
         assert_eq!(AccountStatus::parse(&[]).unwrap(), AccountStatus::default());
+    }
+
+    #[test]
+    fn licenses_and_games_are_read_from_the_account_state() {
+        let handle = |h: &mut Writer, program: &[u8; 4]| {
+            // Two fixed32 fields, the game account's number and its program.
+            h.varint_raw(1 << 3 | 5);
+            h.0.extend_from_slice(&7u32.to_le_bytes());
+            h.varint_raw(2 << 3 | 5);
+            h.0.extend_from_slice(&u32::from_be_bytes(*program).to_le_bytes());
+            h.varint(3, 2);
+        };
+        let mut w = Writer::default();
+        w.message(1, |state| {
+            state.message(1, |a| {
+                a.message(3, |l| l.varint(1, 615331));
+                a.message(3, |l| l.varint(1, 168));
+                a.string(5, "DEU");
+            });
+            state.message(5, |g| {
+                g.varint_raw(9 << 3 | 5);
+                g.0.extend_from_slice(&u32::from_be_bytes(*b"\0WoW").to_le_bytes());
+                g.message(10, |l| l.varint(1, 1106089));
+            });
+            state.message(7, |r| {
+                r.varint(3, 2);
+                r.message(4, |h| handle(h, b"\0Pro"));
+                r.message(4, |h| handle(h, b"\0WoW"));
+            });
+        });
+        let p = Possessions::parse(&w.0).unwrap();
+        assert_eq!(p.licenses, HashSet::from([615331, 168, 1106089]));
+        assert_eq!(p.programs, HashSet::from([bgs::program_code("Pro"), bgs::program_code("WoW")]));
+        // An empty answer must not read as an account without games.
+        assert!(Possessions::parse(&[]).is_err());
     }
 
     use super::*;

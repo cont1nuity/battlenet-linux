@@ -1,6 +1,8 @@
 //! The pictures the official launcher shows for each game. They come from its product database, a small JSON tree on
 //! Blizzard's CDN that names every file by its content hash; fetched once and kept in the cache directory.
 use crate::icons::{RawIcon, to_color_image};
+use bnet_core::bgs::program_code;
+use bnet_core::social::Possessions;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +33,8 @@ pub(crate) struct Art {
     pub card: Option<RawIcon>,
     pub icon: Option<Vec<u8>>,
     pub upgrade: Option<Upgrade>,
+    /// Which accounts have the game (see `owned`); comes with the card.
+    pub rules: Option<Value>,
 }
 
 /// What the official launcher offers a game account that lacks the newest expansion: where it is sold, and the licenses
@@ -109,6 +113,51 @@ fn licenses_in(v: &Value, out: &mut Vec<u64>) {
         }
         _ => {}
     }
+}
+
+/// Whether an account that has `have` gets `product`, by the rules of the game's programs.
+pub(crate) fn owned(product: &str, rules: &Value, have: &Possessions, region: &str) -> bool {
+    // This one shares the rules of Warcraft III: Reforged.
+    let version = if product == "w3-legacy-tft" { "legacy" } else { "retail" };
+    rules.as_object().is_none_or(|programs| programs.values().any(|p| adds_game(p, version, have, region)))
+}
+
+/// Whether one of the rules in `v` that apply, or one inside it, adds this version of a game.
+fn adds_game(v: &Value, version: &str, have: &Possessions, region: &str) -> bool {
+    ["run_each_rule", "run_first_rule"].iter().filter_map(|k| v[k].as_array()).flatten().any(|rule| {
+        // What is not known here counts as met: better a game too many than one missing.
+        applies(&rule["match"], have, region) != Some(false)
+            && rule["actions"].as_array().is_some_and(|acts| acts.iter().any(|a| a["add_product"]["product_id"]["type"] == version || adds_game(a, version, have, region)))
+    })
+}
+
+/// Whether a rule's condition holds; none when that is not known here.
+fn applies(condition: &Value, have: &Possessions, region: &str) -> Option<bool> {
+    let Value::Object(parts) = condition else { return Some(*condition != false) };
+    // Whether one of them is `wanted`.
+    let any = |results: Vec<Option<bool>>, wanted: bool| {
+        if results.contains(&Some(wanted)) { Some(true) } else if results.contains(&None) { None } else { Some(false) }
+    };
+    let results = parts.iter().map(|(kind, v)| {
+        let each = || v.as_array().into_iter().flatten().map(|c| applies(c, have, region)).collect();
+        match kind.as_str() {
+            "any_of" => any(each(), true),
+            "all_of" => any(each(), false).map(|b| !b),
+            "none_of" => any(each(), true).map(|b| !b),
+            "not" => applies(v, have, region).map(|b| !b),
+            "license_id" => {
+                let mut ids = Vec::new();
+                licenses_in(condition, &mut ids);
+                Some(ids.iter().any(|id| have.licenses.contains(id)))
+            }
+            "game_account" => v["program_id"].as_str().map(|p| have.programs.contains(&program_code(p))),
+            "account_region" => v.as_array().map(|r| r.iter().any(|r| r.as_str().is_some_and(|r| r.eq_ignore_ascii_case(region)))),
+            // An internet café.
+            "igr" => Some(*v == false),
+            _ => None,
+        }
+    });
+    any(results.collect(), false).map(|b| !b)
 }
 
 fn dir() -> Option<PathBuf> {
@@ -301,10 +350,11 @@ pub(crate) async fn fetch(client: &reqwest::Client, product: &str, want: Want) -
             art.logo = blob(client, h).await.and_then(|b| decode(&b, 560));
         }
     }
-    if want.card
-        && let Some(h) = file_hash(&frag, &keys.card)
-    {
-        art.card = blob(client, h).await.and_then(|b| decode(&b, 480));
+    if want.card {
+        art.rules = frag.get("program_configuration").cloned();
+        if let Some(h) = file_hash(&frag, &keys.card) {
+            art.card = blob(client, h).await.and_then(|b| decode(&b, 480));
+        }
     }
     if want.icon
         && let Some(h) = file_hash(&frag, &keys.icon)
@@ -342,6 +392,47 @@ mod tests {
         assert_eq!(upgrade_of(&frag, "wowf"), Some(Upgrade { slug: "world-of-warcraft-forever".into(), owned: vec![1177708, 1209987] }));
         assert_eq!(upgrade_of(&frag, "wow_classic"), None, "a version with no upgrade link has none");
         assert_eq!((upgrade_type("wow"), upgrade_type("wowf"), upgrade_type("wow_classic")), (Some("retail"), Some("wowf"), None));
+    }
+
+    #[test]
+    fn a_game_is_owned_when_a_rule_that_adds_it_applies() {
+        let have = Possessions { licenses: [92204, 615331].into(), programs: [program_code("Pro")].into() };
+        let owned = |condition: Value, kind: &str| {
+            let add = serde_json::json!({"add_product": {"product_id": {"id": "X", "type": kind}}});
+            // As in the database: the rule itself, and the same one level down.
+            let flat = serde_json::json!({"X": {"run_each_rule": [{"match": condition.clone(), "actions": [{"add_tag": "x"}, add.clone()]}]}});
+            let deep = serde_json::json!({"X": {"run_each_rule": [{"actions": [{"run_first_rule": [{"match": condition, "actions": [add]}]}]}]}});
+            let r = super::owned("pro", &flat, &have, "eu");
+            assert_eq!(super::owned("pro", &deep, &have, "eu"), r);
+            r
+        };
+        let json = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        for (condition, yes) in [
+            ("null", true),
+            ("true", true),
+            (r#"{"license_id": 92204}"#, true),
+            (r#"{"license_id": [1, 92204]}"#, true),
+            (r#"{"license_id": [1, 2]}"#, false),
+            (r#"{"game_account": {"program_id": "Pro"}}"#, true),
+            (r#"{"game_account": {"program_id": "AUKS"}}"#, false),
+            (r#"{"any_of": [{"license_id": 1}, {"igr": true}]}"#, false),
+            (r#"{"all_of": [{"any_of": [{"license_id": 615331}, {"igr": true}]}, {"not": {"account_region": ["CN"]}}]}"#, true),
+            (r#"{"all_of": [{"account_region": ["CN"]}, {"not": {"license_id": 1}}]}"#, false),
+            (r#"{"all_of": [{"license_id": [92204]}, {"none_of": [{"license_id": [615331, 2]}]}]}"#, false),
+            (r#"{"something_new": 1}"#, true),
+            (r#"{"not": {"something_new": 1}}"#, true),
+            (r#"{"none_of": [{"something_new": 1}]}"#, true),
+            (r#"{"none_of": [{"something_new": 1}, {"license_id": 92204}]}"#, false),
+            (r#"{"all_of": [{"something_new": 1}, {"license_id": 1}]}"#, false),
+            (r#"{"account_region": "CN"}"#, true),
+        ] {
+            assert_eq!(owned(json(condition), "retail"), yes, "{condition}");
+        }
+        assert!(!owned(Value::Null, "ptr"), "a test version alone is not the game");
+        // Warcraft III has both versions in one set of rules.
+        let rule = |license: u32, kind: &str| serde_json::json!({"match": {"license_id": license}, "actions": [{"add_product": {"product_id": {"type": kind}}}]});
+        let both = serde_json::json!({"W3": {"run_each_rule": [rule(1, "retail"), rule(92204, "legacy")]}});
+        assert_eq!(["w3", "w3-legacy-tft"].map(|p| super::owned(p, &both, &have, "eu")), [false, true]);
     }
 
     #[test]
