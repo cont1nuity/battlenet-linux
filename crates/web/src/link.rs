@@ -44,8 +44,9 @@ pub fn init(sock: OwnedFd) {
     LINK.with(|l| *l.borrow_mut() = Some(Link { sock, next: 1, inflight: HashMap::new(), notes: HashMap::new(), files: HashMap::new(), reader: None, reader_failed: false }));
 }
 
+/// None when there is no link, also while the helper exits: the buffers freed then still want to tell the launcher.
 fn with<R>(f: impl FnOnce(&mut Link) -> R) -> Option<R> {
-    LINK.with(|l| l.borrow_mut().as_mut().map(f))
+    LINK.try_with(|l| l.borrow_mut().as_mut().map(f)).ok().flatten()
 }
 
 fn write(link: &Link, msg: &ToLauncher, fds: &[BorrowedFd<'_>]) {

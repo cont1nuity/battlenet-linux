@@ -126,6 +126,10 @@ fn main() {
     pressure.set_strict_threshold(0.5);
     NetworkSession::set_memory_pressure_settings(&mut pressure);
     let context = wpe_webkit::WebContext::builder().memory_pressure_settings(&pressure).build();
+    // The page process is sandboxed and sees only the system's folders, so not the AppImage it is started from.
+    if let Some(dir) = std::env::var_os("APPDIR") {
+        context.add_path_to_sandbox(dir, true);
+    }
 
     let session = match std::env::var_os("BNET_CLIENT_LOGIN_DATA").map(std::path::PathBuf::from) {
         Some(dir) => {

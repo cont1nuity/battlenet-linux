@@ -9,8 +9,8 @@ done
 # WebKit's https support is a GIO module that has to come from the image, not the host.
 export GIO_EXTRA_MODULES="$APPDIR/usr/lib/gio/modules"
 # WPE keeps its page processes in a sandbox made by bubblewrap and xdg-dbus-proxy, which the image does not carry. Without
-# them on the host it cannot start the page at all; the pages are only Blizzard's own, so run unsandboxed then.
-if [ ! -x /usr/bin/bwrap ] || [ ! -x /usr/bin/xdg-dbus-proxy ]; then
+# them, or where the system forbids bubblewrap (Ubuntu may), WPE aborts; the pages are only Blizzard's own, so run unsandboxed then.
+if [ ! -x /usr/bin/xdg-dbus-proxy ] || ! /usr/bin/bwrap --unshare-pid --ro-bind / / --proc /proc /bin/sh -c : 2>/dev/null; then
     export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
 fi
 exec "$APPDIR/usr/libexec/bnet-client/@NAME@" "$@"
