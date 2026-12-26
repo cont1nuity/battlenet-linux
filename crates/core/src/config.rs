@@ -513,8 +513,8 @@ impl Config {
         let others = |p: &PathBuf| self.games.values().any(|g| g.prefix.as_ref() == Some(p)) || made.iter().any(|(f, m)| m == p && f != family);
         let last = self.game_settings.get(family).and_then(|s| s.prefix.clone()).filter(|p| !others(p));
         let newest = made.iter().rfind(|(f, _)| f == family).map(|(_, p)| p.clone());
-        // One that is not there was only typed so far, or is gone.
-        last.clone().filter(|p| p.is_dir()).or(newest).or(last)
+        // One that is not there was only typed so far; one made here is gone, with a cancelled install say.
+        last.clone().filter(|p| p.is_dir()).or(newest).or(last.filter(|p| !p.starts_with(prefixes_dir())))
     }
 
     /// A Wine prefix of the game's own, which another version of it shares. Proton sets it up at the first start.
@@ -750,6 +750,9 @@ mod tests {
         // One set before the game is installed need not be there yet.
         c.game_settings.get_mut("none").unwrap().prefix = Some("/typed".into());
         assert_eq!(c.default_prefix("none").as_deref(), Some(Path::new("/typed")));
+        // One made for it and deleted since is not offered again.
+        c.game_settings.get_mut("none").unwrap().prefix = Some(prefixes_dir().join("none-7"));
+        assert_eq!(c.default_prefix("none"), None);
 
         // Around the folder comes before both, another version of the game before that.
         let root = had.path().join("drive_c/Games");

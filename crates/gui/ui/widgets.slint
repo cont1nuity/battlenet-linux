@@ -317,9 +317,11 @@ export component MenuItem inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
     in property <color> text-color: P.text;
+    // The one Enter takes.
+    in property <bool> marked;
     callback clicked;
     height: 30px; border-radius: 3px;
-    background: root.enabled && ta.has-hover ? #ffffff14 : transparent;
+    background: root.enabled && (ta.has-hover || root.marked) ? #ffffff14 : transparent;
     Text { x: 10px; text: root.text; color: root.enabled ? root.text-color : P.weak; font-size: 14px * Fonts.scale; vertical-alignment: center; }
     ta := TouchArea { enabled: root.enabled; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.clicked(); } }
 }
@@ -521,6 +523,7 @@ export component Input inherits Rectangle {
     out property <bool> has-focus <=> le.has-focus;
     callback edited(string);
     callback accepted(string);
+    callback key-pressed(KeyEvent) -> EventResult;
     forward-focus: le;
     public function paste() { le.paste(); }
     min-height: le.min-height;
@@ -530,6 +533,7 @@ export component Input inherits Rectangle {
         width: parent.width; height: parent.height;
         edited(t) => { root.edited(t); }
         accepted(t) => { root.accepted(t); }
+        key-pressed(e) => { return root.key-pressed(e); }
     }
     Rectangle { background: P.accent; opacity: le.has-focus ? 0.07 : 0; animate opacity { duration: Motion.quick; easing: ease-out; } }
     Rectangle {
@@ -556,7 +560,10 @@ export component SearchCombo inherits Rectangle {
     accessible-action-default => { root.open(); }
     // how many choices there are without a search
     property <int> all;
-    function open() { root.search(""); root.all = root.model.length; list.show(); }
+    // the row of the chosen one without a search, and the row Enter takes; -1 for none
+    property <int> chosen;
+    property <int> at;
+    function open() { root.search(""); root.all = root.model.length; root.chosen = -1; root.at = -1; list.show(); }
     function pick(value: string) { list.close(); root.selected(value); }
     fs := FocusScope {
         key-pressed(e) => {
@@ -578,18 +585,25 @@ export component SearchCombo inherits Rectangle {
                 words := Input {
                     placeholder-text: "Search";
                     init => { self.focus(); }
-                    edited(t) => { root.search(t); choices.content-y = 0; }
-                    // Enter takes the first match, and changes nothing without a search.
-                    accepted(t) => { if root.model.length == root.all { list.close(); } else if root.model.length > 0 { root.pick(root.model[0]); } }
+                    edited(t) => { root.search(t); choices.content-y = 0; root.at = root.model.length == root.all ? -1 : 0; }
+                    // Enter takes the first match or the one the arrow keys went to, and changes nothing without either.
+                    accepted(t) => { if root.at >= 0 && root.at < root.model.length { root.pick(root.model[root.at]); } else if root.model.length == root.all { list.close(); } }
+                    key-pressed(e) => {
+                        if (e.text != Key.DownArrow && e.text != Key.UpArrow) || root.model.length == 0 { return reject; }
+                        root.at = Math.clamp((root.at < 0 ? root.chosen : root.at) + (e.text == Key.DownArrow ? 1 : -1), 0, root.model.length - 1);
+                        // A row is 30px high.
+                        choices.content-y = Math.clamp(choices.content-y, -root.at * 30px, choices.visible-height - (root.at + 1) * 30px);
+                        return accept;
+                    }
                 }
                 choices := ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
                         alignment: start;
                         for name[i] in root.model: MenuItem {
-                            text: name; text-color: name == root.current-value ? P.accent : P.text;
+                            text: name; text-color: name == root.current-value ? P.accent : P.text; marked: i == root.at;
                             // The list opens at the chosen one.
-                            init => { if name == root.current-value && root.model.length == root.all { choices.content-y = -Math.clamp(i * self.height - 120px, 0px, max(0px, root.model.length * self.height - 300px)); } }
+                            init => { if name == root.current-value && root.model.length == root.all { root.chosen = i; choices.content-y = -Math.clamp(i * self.height - 120px, 0px, max(0px, root.model.length * self.height - 300px)); } }
                             clicked => { root.pick(name); }
                         }
                         if root.model.length == 0: Text { text: "No match"; color: P.weak; font-size: 14px * Fonts.scale; }
