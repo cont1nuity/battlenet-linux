@@ -156,7 +156,9 @@ async fn main() -> Result<()> {
             let region = region.unwrap_or_else(|| cfg.settings.region.clone());
             let root = root.canonicalize().unwrap_or(root);
             let inst = Install::open(&root)?;
-            inst.row(&product)?;
+            if !inst.has(&product) {
+                inst.row(&product)?;
+            }
             let launcher_login = product.starts_with("wow");
             let prefix = prefix.or_else(|| cfg.start_prefix(&product, &root)).unwrap_or_else(|| cfg.new_prefix(&product));
             cfg.follow_prefix(&product, &prefix);

@@ -41,17 +41,33 @@ impl Install {
 
     /// Directory holding the game executable for `product` (`_retail_` for wow).
     pub fn game_dir(&self, product: &str) -> Option<PathBuf> {
-        let rd = std::fs::read_dir(&self.root).ok()?;
-        for e in rd.flatten() {
-            let p = e.path();
-            if let Ok(s) = std::fs::read_to_string(p.join(".flavor.info")) {
-                // "Product Flavor!STRING:0\n<product>\n"
-                if s.lines().nth(1).map(str::trim) == Some(product) {
-                    return Some(p);
-                }
-            }
-        }
-        None
+        self.flavors().into_iter().find(|(_, p)| p == product).map(|(dir, _)| dir)
+    }
+
+    /// The folders that belong to one version, each with its product; an uninstalled version may leave its own behind.
+    pub fn flavors(&self) -> Vec<(PathBuf, String)> {
+        let Ok(rd) = std::fs::read_dir(&self.root) else { return vec![] };
+        let product = |dir: &Path| {
+            // "Product Flavor!STRING:0\n<product>\n"
+            let s = std::fs::read_to_string(dir.join(".flavor.info")).ok()?;
+            s.lines().nth(1).map(|l| l.trim().to_string())
+        };
+        rd.flatten().map(|e| e.path()).filter_map(|p| product(&p).map(|f| (p, f))).collect()
+    }
+
+    /// The versions here that `.build.info` does not list: the official client drops those waiting for an update. One
+    /// without its game program was uninstalled.
+    pub fn unlisted(&self) -> Vec<String> {
+        let waits = |(dir, p): &(PathBuf, String)| !p.is_empty() && self.info.product(p).is_none() && crate::launch::find_exe(dir, p, None).is_ok();
+        let mut out: Vec<String> = self.flavors().into_iter().filter(waits).map(|(_, p)| p).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Whether there is anything of `product` here, finished or not.
+    pub fn has(&self, product: &str) -> bool {
+        self.info.product(product).is_some() || self.unlisted().iter().any(|p| p == product)
     }
 }
 
@@ -133,10 +149,11 @@ pub fn faugus_battlenet_prefix_with(home: &Path, log: &mut dyn FnMut(String)) ->
 }
 
 /// The products of the install in `root` that are really there: listed in `.build.info` with a build, and for WoW with
-/// the folder of their version (`_retail_`, `_classic_`, ...). Ordered as the official client lists them.
+/// the folder of their version (`_retail_`, `_classic_`, ...), or waiting for an update. Ordered as the official client
+/// lists them.
 pub fn products_of(root: &Path) -> Vec<String> {
     let Ok(install) = Install::open(root) else { return vec![] };
-    let mut out: Vec<String> = Vec::new();
+    let mut out = install.unlisted();
     for row in install.info.rows.iter().filter(|r| !r.build_key.is_empty()) {
         let there = !row.product.starts_with("wow") || install.game_dir(&row.product).is_some();
         if there && !out.contains(&row.product) {
@@ -275,6 +292,26 @@ mod tests {
             std::fs::write(root.join(dir).join(".flavor.info"), format!("Product Flavor!STRING:0\n{product}\n")).unwrap();
         }
         assert_eq!(products_of(&root), ["wow", "wowf"], "in the official order, only what is there");
+        // One that was uninstalled may leave its folder with the settings.
+        std::fs::create_dir_all(root.join("_beta_/WTF")).unwrap();
+        std::fs::write(root.join("_beta_/.flavor.info"), "Product Flavor!STRING:0\nwow_beta\n").unwrap();
+        let inst = Install::open(&root).unwrap();
+        assert_eq!(products_of(&root), ["wow", "wowf"]);
+        assert!(!inst.has("wow_beta"));
+        // One waiting for an update is not listed, but its program is there.
+        std::fs::write(root.join("_beta_/WowB.exe"), "").unwrap();
+        assert_eq!(products_of(&root), ["wow", "wowf", "wow_beta"]);
+        assert_eq!(inst.unlisted(), ["wow_beta"]);
+        // A copy of the folder and a damaged file add nothing.
+        for (dir, product) in [("_beta_ copy", "wow_beta"), ("_old_", "")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(".flavor.info"), format!("Product Flavor!STRING:0\n{product}\n")).unwrap();
+            std::fs::write(root.join(dir).join("WowB.exe"), "").unwrap();
+        }
+        assert_eq!(inst.unlisted(), ["wow_beta"]);
+        std::fs::remove_dir_all(root.join("_beta_ copy")).unwrap();
+        assert!(inst.has("wow_beta") && inst.has("wowt") && !inst.has("wowxptr"));
+        std::fs::remove_dir_all(root.join("_beta_")).unwrap();
         assert_eq!(scan_folder(&root), [Found { root: root.clone(), products: vec!["wow".into(), "wowf".into()] }]);
         // a folder of games and a wine prefix with games inside both lead to the same install
         assert_eq!(scan_folder(d.path()).len(), 1);

@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use bnet_core::config::{DownloadKind, Partial};
+use bnet_core::config::{DownloadKind, Game, Partial};
 
 /// The folder as a comparable key, so two games in one folder are noticed.
 pub(crate) fn folder_key(root: &Path) -> PathBuf {
@@ -19,9 +19,9 @@ pub(crate) fn is_empty(root: &Path) -> bool {
     }
 }
 
-/// `root` holds the unfinished install of `product` and no other version.
+/// `root` holds the unfinished install of `product` and no other version, nor what an uninstalled one left (settings, addons).
 pub(crate) fn only_unfinished(root: &Path, product: &str) -> bool {
-    bnet_core::install::Install::open(root).is_ok_and(|i| matches!(&i.info.rows[..], [r] if r.product == product && r.build_key.is_empty()))
+    bnet_core::install::Install::open(root).is_ok_and(|i| matches!(&i.info.rows[..], [r] if r.product == product && r.build_key.is_empty()) && i.flavors().iter().all(|(_, p)| p == product))
 }
 
 /// Whether one of `folders` is `dir` or lies in it.
@@ -173,6 +173,38 @@ pub(crate) fn move_waiting(q: &mut [String], running: &[String], name: &str, to:
     }
 }
 
+/// An install that already got some way; one that only waits leaves an outdated version what it is.
+pub(crate) fn installing(p: Option<&Partial>) -> bool {
+    p.is_some_and(|p| p.kind == DownloadKind::Install && p.full > 0)
+}
+
+/// Brings what is saved about a game in line with a check that found it not installed; true when that changed something.
+pub(crate) fn not_installed(g: &mut Game, p: Option<&mut Partial>, unlisted: bool) -> bool {
+    if p.as_ref().is_some_and(|p| p.kind == DownloadKind::Install) {
+        return false;
+    }
+    if !unlisted {
+        // No install is under way: the folder and the prefix are no longer only what one put there.
+        let Some(c) = g.install.as_mut().filter(|c| c.own_folder || c.own_prefix) else { return false };
+        (c.own_folder, c.own_prefix) = (false, false);
+        return true;
+    }
+    // Without its entry in `.build.info` only an install can bring it up to date, with the languages it has now.
+    let mut changed = g.install.take().is_some();
+    if let Some(p) = p {
+        (p.kind, p.full, p.done) = (DownloadKind::Install, 0, 0);
+        changed = true;
+    }
+    changed
+}
+
+/// Text and speech for a WoW folder that no longer says which languages it has.
+pub(crate) fn wow_locales(game: &Game) -> (String, String) {
+    let all = ["enUS", "koKR", "frFR", "deDE", "zhCN", "esES", "zhTW", "esMX", "ruRU", "ptBR", "itIT"].map(String::from);
+    let of = |picked: &Option<String>| picked.clone().unwrap_or_else(|| bnet_core::fresh::default_locale(&all));
+    (of(&game.locale), of(&game.speech))
+}
+
 /// Note the build being downloaded; a different one makes the partial worthless.
 pub(crate) fn new_build(d: &mut BTreeMap<String, Partial>, name: &str, build: &str) -> bool {
     let Some(p) = d.get_mut(name) else { return false };
@@ -206,6 +238,39 @@ pub(crate) fn prune(q: &mut Vec<String>, d: &mut BTreeMap<String, Partial>, exis
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bnet_core::config::InstallChoice;
+
+    #[test]
+    fn a_version_the_official_launcher_dropped_is_installed_anew() {
+        let part = |kind, full| Partial { kind, held: false, error: None, build: String::new(), full, done: full / 2, started: 0 };
+        let choice = InstallChoice { locale: "frFR".into(), speech: None, skip: vec!["HighRes".into()], own_folder: true, own_prefix: true };
+        let mut g = Game { install: Some(choice.clone()), ..crate::controller::account_game("eu".into()) };
+
+        // A real install keeps everything.
+        let mut p = part(DownloadKind::Install, 10);
+        assert!(installing(Some(&p)));
+        assert!(!not_installed(&mut g, Some(&mut p), true) && g.install.is_some() && p.full == 10);
+
+        // Not started yet: it still only waits for an update.
+        assert!(!installing(Some(&part(DownloadKind::Install, 0))) && !installing(Some(&part(DownloadKind::Update, 10))) && !installing(None));
+
+        // An update cannot work without the entry, and the old choice says nothing about the files there now.
+        let mut p = part(DownloadKind::Update, 10);
+        assert!(not_installed(&mut g, Some(&mut p), true));
+        assert_eq!((p.kind, p.full, p.done, g.install.is_none()), (DownloadKind::Install, 0, 0, true));
+        assert!(!not_installed(&mut g, None, true), "nothing left to change");
+
+        // Nothing there at all: the choice stays, the folder and prefix are not only the launcher's any more.
+        g.install = Some(choice);
+        assert!(not_installed(&mut g, None, false) && !not_installed(&mut g, None, false));
+        assert!(g.install.as_ref().is_some_and(|c| c.locale == "frFR" && !c.own_folder && !c.own_prefix));
+    }
+
+    #[test]
+    fn a_wow_folder_without_languages_gets_the_chosen_ones() {
+        let game = Game { locale: Some("deDE".into()), speech: Some("frFR".into()), ..crate::controller::account_game("eu".into()) };
+        assert_eq!(wow_locales(&game), ("deDE".into(), "frFR".into()));
+    }
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
@@ -247,6 +312,10 @@ mod tests {
         assert!(!only_unfinished(&root, "s2"), "another version");
         info(&[("ab", "s2")]);
         assert!(!only_unfinished(&root, "s2"), "finished");
+        info(&[("", "s2")]);
+        std::fs::create_dir_all(root.join("_x_")).unwrap();
+        std::fs::write(root.join("_x_/.flavor.info"), "Product Flavor!STRING:0\ns1\n").unwrap();
+        assert!(!only_unfinished(&root, "s2"), "another version, which the list leaves out");
 
         assert!(!any_in(&root, [d.join("game two"), d.clone()].iter()), "neighbours and the folder around it do not count");
         assert!(any_in(&root, [root.join("prefix")].iter()));

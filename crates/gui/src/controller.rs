@@ -42,7 +42,8 @@ pub(crate) enum Msg {
     Web(crate::web::WebEvent),
     Gifts(Result<usize, String>),
     Lookup(String, Result<(), String>),
-    NotInstalled(String),
+    /// The game, whether something of it is in its folder, and whether `.build.info` leaves that out.
+    NotInstalled(String, bool),
     /// None if they could not be read.
     InstallSizes(String, Option<bnet_core::fresh::FileSizes>),
     FreeSpace(PathBuf, Option<u64>),
@@ -57,7 +58,7 @@ pub(crate) enum Msg {
     /// What the product database says about the upgrade of a version (none when it has none).
     Upgrade(String, Option<crate::official::Upgrade>),
     /// What the product database says about who has a game.
-    Rules(String, serde_json::Value),
+    Offer(String, crate::official::Offer),
     AppRelease(Result<Option<crate::selfupdate::Release>, String>),
     AppProgress(u8),
     AppInstalled(Result<(), String>),
@@ -92,6 +93,8 @@ pub(crate) enum Check {
 #[derive(Default)]
 pub(crate) struct GameState {
     pub(crate) check: Check,
+    /// Its files are there, but `.build.info` leaves it out.
+    pub(crate) unlisted: bool,
     pub(crate) updating: Option<Arc<AtomicBool>>,
     pub(crate) progress: Option<(usize, usize, u64, u64)>,
     pub(crate) flow: Flow,
@@ -377,7 +380,8 @@ pub(crate) struct App {
     /// The expansion to offer for versions that have one, by product.
     pub(crate) upgrades: HashMap<String, crate::official::Upgrade>,
     /// Who has which game, by the first product of its family, and what the account has, once the service said it.
-    rules: HashMap<String, serde_json::Value>,
+    pub(crate) offers: HashMap<String, crate::official::Offer>,
+    offers_asked: Option<Instant>,
     possessions: Option<social::Possessions>,
     pub(crate) app_update: AppUpdate,
     /// The window about the launcher's update is open, and the result of a check the user asked for is awaited.
@@ -666,7 +670,8 @@ impl App {
             gifts_due: None,
             gifts_busy: false,
             upgrades: HashMap::new(),
-            rules: HashMap::new(),
+            offers: HashMap::new(),
+            offers_asked: None,
             possessions: None,
             app_update: AppUpdate::Idle,
             update_popup: false,
@@ -702,6 +707,7 @@ impl App {
             app.prepare_modify();
         }
         // The queue goes on where it was.
+        app.end_unavailable();
         app.pump();
         app
     }
@@ -744,9 +750,10 @@ impl App {
         let send = self.sender();
         let name = name.to_string();
         std::thread::spawn(move || {
-            let finished = Install::open(&game.root).ok().and_then(|i| i.info.product(&game.product).map(|r| !r.build_key.is_empty()));
-            if finished != Some(true) {
-                send(Msg::NotInstalled(name));
+            let inst = Install::open(&game.root).ok();
+            let finished = inst.as_ref().and_then(|i| i.info.product(&game.product)).is_some_and(|r| !r.build_key.is_empty());
+            if !finished {
+                send(Msg::NotInstalled(name, inst.is_some_and(|i| i.unlisted().contains(&game.product))));
                 return;
             }
             let r = (|| -> anyhow::Result<update::Status> {
@@ -766,6 +773,9 @@ impl App {
     }
 
     pub(crate) fn play(&mut self, name: &str) {
+        if self.refused(name) {
+            return;
+        }
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
         // Until a download marks the game playable, its folder stays shut while one runs there.
         if self.folder_downloading(name) {
@@ -848,9 +858,15 @@ impl App {
         if self.avatar_tx.is_some() {
             use crate::official::Want;
             let mut jobs: Vec<(String, Want)> = Vec::new();
+            // Betas end and test realms open while the launcher runs. A little later than the saved database goes stale.
+            let offer = self.offers_asked.is_none_or(|t| t.elapsed() > Duration::from_secs(crate::official::FRESH_SECS + 600));
+            if offer {
+                self.offers_asked = Some(Instant::now());
+            }
             for f in bnet_core::catalog::families() {
-                if self.icon_requested.insert(format!("card:{f}")) {
-                    jobs.push((f.to_string(), Want { card: true, ..Want::default() }));
+                let card = self.icon_requested.insert(format!("card:{f}"));
+                if card || offer {
+                    jobs.push((f.to_string(), Want { card, offer, ..Want::default() }));
                 }
             }
             for g in self.cfg.games.values() {
@@ -872,8 +888,8 @@ impl App {
                         let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
                         for (product, want) in jobs {
                             let art = crate::official::fetch(&client, &product, want).await;
-                            if let Some(rules) = art.rules {
-                                send(Msg::Rules(product.clone(), rules));
+                            if let Some(offer) = art.offer {
+                                send(Msg::Offer(product.clone(), offer));
                             }
                             if want.card {
                                 send(Msg::Icon(format!("card:{product}"), art.card));
@@ -994,7 +1010,7 @@ impl App {
     /// Starts a favorite game from the tray: the same thing the Play button would do.
     fn tray_play(&mut self, name: &str) {
         let Some(st) = self.states.get(name) else { return };
-        if st.running || st.updating.is_some() || matches!(st.check, Check::NotInstalled) || self.folder_downloading(name) {
+        if st.running || st.updating.is_some() || (matches!(st.check, Check::NotInstalled) && !self.outdated(name)) || self.folder_downloading(name) {
             return;
         }
         match self.download_kind(name) {
@@ -1588,9 +1604,8 @@ impl App {
                         Err(e) => Check::Failed(e),
                     };
                     let record = self.cfg.downloads.get(&n);
-                    let queued = self.cfg.queue.contains(&n);
-                    if up_to_date == Some(false) && self.cfg.update_mode(&n) == UpdateMode::Keep && !record.is_some_and(|p| p.held) && !queued {
-                        self.enqueue(&n, DownloadKind::Update);
+                    if up_to_date == Some(false) {
+                        self.keep_updated(&n);
                     } else if up_to_date == Some(true) && !updating && record.is_some_and(|p| p.kind == DownloadKind::Update) {
                         dl::finished(&mut self.cfg.queue, &mut self.cfg.downloads, &n);
                         self.save();
@@ -1792,8 +1807,8 @@ impl App {
                         self.upgrades.remove(&product);
                     }
                 },
-                Msg::Rules(family, rules) => {
-                    self.rules.insert(family, rules);
+                Msg::Offer(family, offer) => {
+                    self.offers.insert(family, offer);
                     self.mark_owned();
                 }
                 Msg::WebFrame => {
@@ -1899,7 +1914,15 @@ impl App {
                         }
                     }
                 }
-                Msg::NotInstalled(n) => self.states.entry(n).or_default().check = Check::NotInstalled,
+                Msg::NotInstalled(n, unlisted) => {
+                    if let Some(g) = self.cfg.games.get_mut(&n)
+                        && dl::not_installed(g, self.cfg.downloads.get_mut(&n), unlisted)
+                    {
+                        self.save();
+                    }
+                    let st = self.states.entry(n).or_default();
+                    (st.check, st.unlisted) = (Check::NotInstalled, unlisted);
+                }
                 Msg::ModifyInfo(name, r) => {
                     if let Some(f) = self.modify.as_mut().filter(|f| f.name == name && (f.content.is_none() || f.counting))
                         && let Some(g) = self.cfg.games.get(&name)
@@ -2183,6 +2206,7 @@ impl App {
             self.selected = Some(first.clone());
             bnet_core::import::fill_from_client(&mut self.cfg);
             self.save();
+            self.mark_owned();
             for n in added.clone() {
                 self.check(&n);
             }
@@ -2262,7 +2286,7 @@ impl App {
     /// Adds the game described by the dialog; on failure the dialog stays and the error is shown.
     pub(crate) fn add_confirm(&mut self, f: AddForm) -> bool {
         let root = typed_path(&f.root);
-        match Install::open(&root).and_then(|i| i.row(&f.product).map(|_| ())) {
+        match Install::open(&root).and_then(|i| if i.has(&f.product) { Ok(()) } else { i.row(&f.product).map(|_| ()) }) {
             Ok(()) => {
                 // No prefix given (an install moved over from Windows, say): make one of our own.
                 let own = f.prefix.trim().is_empty();
@@ -2293,6 +2317,7 @@ impl App {
                 bnet_core::import::fill_from_client(&mut self.cfg);
                 self.selected = Some(f.name.clone());
                 self.save();
+                self.mark_owned();
                 self.check(&f.name);
                 true
             }
@@ -2441,6 +2466,11 @@ impl App {
 
     /// Registers the game from the install dialog and starts downloading it.
     pub(crate) fn install_confirm(&mut self, req: InstallRequest) -> bool {
+        // It may have ended while the dialog was open.
+        if self.cfg.settings.unavailable.contains(&req.product) {
+            self.error = Some(format!("{} is not available right now.", bnet_core::catalog::game_title(&req.product, None)));
+            return false;
+        }
         let Some((info, tags)) = self.add.as_ref().filter(|f| f.product == req.product).and_then(|f| Some((f.info.clone()?, &f.tags))) else {
             self.error = Some("still reading the game's details, try again in a moment".into());
             return false;
@@ -2488,6 +2518,9 @@ impl App {
     /// Starts `name` at once: whatever runs in its folder, and the newest downloads if there is no room, step back
     /// behind it in the queue.
     pub(crate) fn start_now(&mut self, name: &str, kind: DownloadKind) {
+        if self.refused(name) {
+            return;
+        }
         // Settled first: a game that turns up later would take the exemption this one is about to get.
         self.scan_playing();
         self.note_playing();
@@ -2511,7 +2544,51 @@ impl App {
         self.pump();
     }
 
+    /// Nobody can play it now, or this account cannot: it can only be deleted.
+    pub(crate) fn unavailable(&self, name: &str) -> bool {
+        self.cfg.games.get(name).is_some_and(|g| self.cfg.settings.unavailable.contains(&g.product))
+    }
+
+    /// Queues the update of a game that is kept up to date, unless it is paused.
+    fn keep_updated(&mut self, name: &str) {
+        let outdated = matches!(self.states.get(name).map(|s| &s.check), Some(Check::Done(s)) if !s.up_to_date);
+        let held = self.cfg.downloads.get(name).is_some_and(|p| p.held);
+        if outdated && self.cfg.update_mode(name) == UpdateMode::Keep && !held && !self.cfg.queue.iter().any(|q| q == name) && !self.unavailable(name) {
+            self.enqueue(name, DownloadKind::Update);
+        }
+    }
+
+    /// Ends the downloads of games that are not available. An unfinished install stays paused: its record is what tells
+    /// that its folder may be deleted.
+    fn end_unavailable(&mut self) {
+        let ends = |n: &String, p: &bnet_core::config::Partial| self.unavailable(n) && (p.kind != DownloadKind::Install || !p.held || p.error.is_some());
+        let gone: Vec<(String, DownloadKind)> = self.cfg.downloads.iter().filter(|(n, p)| ends(n, p)).map(|(n, p)| (n.clone(), p.kind)).collect();
+        if gone.is_empty() {
+            return;
+        }
+        for (n, kind) in gone {
+            self.halt(&n);
+            if kind != DownloadKind::Install {
+                dl::finished(&mut self.cfg.queue, &mut self.cfg.downloads, &n);
+            }
+        }
+        self.save();
+        self.pump();
+    }
+
+    /// Says so when `name` is not available.
+    fn refused(&mut self, name: &str) -> bool {
+        let no = self.unavailable(name);
+        if no {
+            self.error = Some(format!("{} is not available right now.", crate::ui::game_title(self, name, &self.cfg.games[name].product)));
+        }
+        no
+    }
+
     pub(crate) fn enqueue(&mut self, name: &str, kind: DownloadKind) {
+        if self.refused(name) {
+            return;
+        }
         dl::enqueue(&mut self.cfg.queue, &mut self.cfg.downloads, name, kind, false);
         self.pump();
     }
@@ -2678,6 +2755,11 @@ impl App {
         self.states.iter().any(|(n, s)| s.updating.is_some() && self.download_folder(n).as_ref() == Some(&folder))
     }
 
+    /// Its files are there, but without an entry in `.build.info`, so it has to be updated before it can be played.
+    pub(crate) fn outdated(&self, name: &str) -> bool {
+        self.states.get(name).is_some_and(|s| s.unlisted && matches!(s.check, Check::NotInstalled)) && !dl::installing(self.cfg.downloads.get(name))
+    }
+
     /// The set-up games that could be downloaded and are not queued: the paused ones, last started first, then the
     /// updates by the name shown.
     pub(crate) fn available(&self) -> Vec<String> {
@@ -2685,7 +2767,7 @@ impl App {
             .cfg
             .games
             .keys()
-            .filter(|n| !self.cfg.queue.contains(n))
+            .filter(|n| !self.cfg.queue.contains(n) && !self.unavailable(n))
             .filter(|n| {
                 let check = self.states.get(*n).map(|s| &s.check);
                 self.cfg.downloads.get(*n).is_some_and(|p| p.held)
@@ -2696,7 +2778,7 @@ impl App {
             .collect();
         out.sort_by_cached_key(|n| {
             let p = self.cfg.downloads.get(n);
-            let paused = p.is_some_and(|p| p.held) || matches!(self.states.get(n).map(|s| &s.check), Some(Check::NotInstalled));
+            let paused = p.is_some_and(|p| p.held) || (matches!(self.states.get(n).map(|s| &s.check), Some(Check::NotInstalled)) && !self.outdated(n));
             (dl::rank(paused, p), crate::ui::game_title(self, n, &self.cfg.games[n].product))
         });
         out
@@ -2781,7 +2863,14 @@ impl App {
         }
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
         self.forget_modify();
-        let choice = game.install.clone().unwrap_or(bnet_core::config::InstallChoice { locale: "enUS".into(), speech: None, skip: vec![], own_folder: false, own_prefix: false });
+        let choice = game.install.clone().unwrap_or_else(|| {
+            // The languages of the versions installed beside it.
+            let tags = Install::open(&game.root).ok().and_then(|i| i.info.rows.iter().map(|r| r.tags.clone()).find(|t| !t.is_empty())).unwrap_or_default();
+            let (locale, speech) = if tags.is_empty() { dl::wow_locales(&game) } else { login::locales_with(&game, &tags) };
+            // A language picked for the game goes before what is installed.
+            let (locale, speech) = (game.locale.clone().unwrap_or(locale), game.speech.clone().unwrap_or(speech));
+            bnet_core::config::InstallChoice { locale, speech: Some(speech), skip: vec![], own_folder: false, own_prefix: false }
+        });
         let limiter = self.limiter.clone();
         let send = Arc::new(self.sender());
         let st = self.states.entry(name.into()).or_default();
@@ -2848,7 +2937,11 @@ impl App {
     /// The next login may be another account's: until its games are known, all are shown.
     fn forget_owned(&mut self) {
         self.possessions = None;
-        if !std::mem::take(&mut self.cfg.settings.not_owned).is_empty() {
+        let (offers, s) = (&self.offers, &mut self.cfg.settings);
+        let before = (std::mem::take(&mut s.not_owned), s.unavailable.clone());
+        // What Blizzard has ended stays so for every account, and offline nobody knows which those are.
+        s.unavailable.retain(|p| offers.get(bnet_core::catalog::family_id(p)).is_none_or(|o| crate::official::unavailable(p, o, None, &s.region) == Some(true)));
+        if !before.0.is_empty() || before.1 != s.unavailable {
             self.save();
         }
     }
@@ -2859,21 +2952,41 @@ impl App {
         matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some() && login::same_accounts(&game.region, &self.cfg.settings.region)
     }
 
-    /// Notes which games the account does not have, for the library. A game whose rules are not known stays as it was.
+    /// Notes which games the account does not have, for the library, and which versions cannot be played. What is not
+    /// known stays as it was.
     fn mark_owned(&mut self) {
-        let Some(have) = &self.possessions else { return };
-        let before = self.cfg.settings.not_owned.clone();
-        for (family, rules) in &self.rules {
-            if crate::official::owned(family, rules, have, &self.cfg.settings.region) {
-                self.cfg.settings.not_owned.remove(family);
-            } else {
-                self.cfg.settings.not_owned.insert(family.clone());
+        use bnet_core::catalog::{family_id, family_products};
+        let (games, s) = (&self.cfg.games, &mut self.cfg.settings);
+        let before = (s.not_owned.clone(), s.unavailable.clone());
+        let mark = |set: &mut BTreeSet<String>, product: &str, yes| if yes { set.insert(product.to_string()) } else { set.remove(product) };
+        for (family, offer) in &self.offers {
+            if let Some(have) = &self.possessions {
+                mark(&mut s.not_owned, family, !crate::official::owned(family, offer, have, &s.region));
+            }
+            let products: BTreeSet<&str> = family_products(family).into_iter().chain(games.values().map(|g| g.product.as_str()).filter(|p| family_id(p) == family || offer.lists(p))).collect();
+            for p in products {
+                // One played with an account of another region: what this account has says nothing about it.
+                let other = games.values().any(|g| g.product == p && !login::same_accounts(&g.region, &s.region));
+                let have = self.possessions.as_ref().filter(|_| !other);
+                if let Some(yes) = crate::official::unavailable(p, offer, have, &s.region).or(other.then_some(false)) {
+                    mark(&mut s.unavailable, p, yes);
+                }
             }
         }
-        if self.cfg.settings.not_owned != before {
+        let changed = before.1 != s.unavailable;
+        if changed {
+            login::note_launcher(&format!("not available: {}", s.unavailable.iter().cloned().collect::<Vec<_>>().join(" ")));
+        }
+        if changed || before.0 != s.not_owned {
             self.save();
         }
+        self.end_unavailable();
+        // One that is available again, to this account or at all, missed its update meanwhile.
+        for n in self.cfg.games.keys().cloned().collect::<Vec<_>>() {
+            self.keep_updated(&n);
+        }
     }
+
     /// The account's region was changed in the settings: chat and the shop move there.
     pub(crate) fn region_changed(&mut self) {
         self.drop_social();
@@ -2909,6 +3022,7 @@ impl App {
         for p in bnet_core::catalog::family_products(family) {
             match ordered.iter().find(|n| self.cfg.games[*n].product == p) {
                 Some(n) => out.push((crate::ui::game_title(self, n, p), Some(n.clone()), p.to_string())),
+                None if self.cfg.settings.unavailable.contains(p) => {}
                 None => out.push((title_of(p, None), None, p.to_string())),
             }
         }

@@ -4,6 +4,7 @@ use crate::icons::{RawIcon, to_color_image};
 use bnet_core::bgs::program_code;
 use bnet_core::social::Possessions;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +12,7 @@ const CDN: &str = "https://us.cdn.blizzard.com/tpr/catalogs";
 const VERSIONS: &str = "http://us.patch.battle.net:1119/catalogs/versions";
 const MAX_FILE: usize = 16_000_000;
 /// How long the newest database found is trusted before asking again.
-const FRESH_SECS: u64 = 6 * 3600;
+pub(crate) const FRESH_SECS: u64 = 6 * 3600;
 
 /// What to fetch for a game.
 #[derive(Clone, Copy, Default)]
@@ -24,6 +25,8 @@ pub(crate) struct Want {
     pub icon: bool,
     /// Whether the game has an expansion to buy, and which licenses mean it is owned.
     pub upgrade: bool,
+    /// Who gets the game and its versions.
+    pub offer: bool,
 }
 
 #[derive(Default)]
@@ -33,8 +36,50 @@ pub(crate) struct Art {
     pub card: Option<RawIcon>,
     pub icon: Option<Vec<u8>>,
     pub upgrade: Option<Upgrade>,
-    /// Which accounts have the game (see `owned`); comes with the card.
-    pub rules: Option<Value>,
+    pub offer: Option<Offer>,
+}
+
+/// Which accounts have a game (see `owned`), and which of its versions can be played (see `unavailable`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Offer {
+    rules: Value,
+    /// The game's products, and whether Blizzard has ended them.
+    ended: HashMap<String, bool>,
+    /// The product type the rules know a version by.
+    kinds: HashMap<String, String>,
+}
+
+pub(crate) fn offer_of(frag: &Value) -> Option<Offer> {
+    let rules = frag.get("program_configuration")?.clone();
+    let types: Vec<_> = frag["products"].as_array().into_iter().flatten().filter_map(|p| p["base"]["types"].as_object()).flatten().collect();
+    let (mut ended, mut kinds) = (HashMap::new(), HashMap::new());
+    for (uid, install) in frag["installs"].as_object().into_iter().flatten() {
+        let product = install["tact_product"].as_str().unwrap_or(uid);
+        ended.insert(product.to_string(), install["deprecated"] == true);
+        if let Some((kind, _)) = types.iter().find(|(_, t)| t["uid"] == uid.as_str()) {
+            kinds.insert(product.to_string(), kind.to_string());
+        }
+    }
+    Some(Offer { rules, ended, kinds })
+}
+
+impl Offer {
+    /// Whether `product` is one of this game's, such as a beta the launcher does not know.
+    pub(crate) fn lists(&self, product: &str) -> bool {
+        self.ended.contains_key(product)
+    }
+}
+
+/// Whether `product` cannot be played: Blizzard has ended it, or no rule gives this test version of WoW to an account that
+/// has `have`. None when that takes knowing the account.
+pub(crate) fn unavailable(product: &str, offer: &Offer, have: Option<&Possessions>, region: &str) -> Option<bool> {
+    if offer.ended.get(product) == Some(&true) {
+        return Some(true);
+    }
+    // A live game keeps Play whatever the rules say: they tell what to show, and a login for another account may be saved.
+    let Some(kind) = offer.kinds.get(product).filter(|_| product.starts_with("wow") && bnet_core::catalog::is_test_realm(product)) else { return Some(false) };
+    let have = have?;
+    Some(offer.rules.as_object().is_some_and(|programs| !programs.values().any(|p| adds_game(p, kind, have, region))))
 }
 
 /// What the official launcher offers a game account that lacks the newest expansion: where it is sold, and the licenses
@@ -116,10 +161,10 @@ fn licenses_in(v: &Value, out: &mut Vec<u64>) {
 }
 
 /// Whether an account that has `have` gets `product`, by the rules of the game's programs.
-pub(crate) fn owned(product: &str, rules: &Value, have: &Possessions, region: &str) -> bool {
+pub(crate) fn owned(product: &str, offer: &Offer, have: &Possessions, region: &str) -> bool {
     // This one shares the rules of Warcraft III: Reforged.
     let version = if product == "w3-legacy-tft" { "legacy" } else { "retail" };
-    rules.as_object().is_none_or(|programs| programs.values().any(|p| adds_game(p, version, have, region)))
+    offer.rules.as_object().is_none_or(|programs| programs.values().any(|p| adds_game(p, version, have, region)))
 }
 
 /// Whether one of the rules in `v` that apply, or one inside it, adds this version of a game.
@@ -350,11 +395,13 @@ pub(crate) async fn fetch(client: &reqwest::Client, product: &str, want: Want) -
             art.logo = blob(client, h).await.and_then(|b| decode(&b, 560));
         }
     }
-    if want.card {
-        art.rules = frag.get("program_configuration").cloned();
-        if let Some(h) = file_hash(&frag, &keys.card) {
-            art.card = blob(client, h).await.and_then(|b| decode(&b, 480));
-        }
+    if want.offer {
+        art.offer = offer_of(&frag);
+    }
+    if want.card
+        && let Some(h) = file_hash(&frag, &keys.card)
+    {
+        art.card = blob(client, h).await.and_then(|b| decode(&b, 480));
     }
     if want.icon
         && let Some(h) = file_hash(&frag, &keys.icon)
@@ -402,8 +449,9 @@ mod tests {
             // As in the database: the rule itself, and the same one level down.
             let flat = serde_json::json!({"X": {"run_each_rule": [{"match": condition.clone(), "actions": [{"add_tag": "x"}, add.clone()]}]}});
             let deep = serde_json::json!({"X": {"run_each_rule": [{"actions": [{"run_first_rule": [{"match": condition, "actions": [add]}]}]}]}});
-            let r = super::owned("pro", &flat, &have, "eu");
-            assert_eq!(super::owned("pro", &deep, &have, "eu"), r);
+            let offer = |rules: Value| super::offer_of(&serde_json::json!({"program_configuration": rules})).unwrap();
+            let r = super::owned("pro", &offer(flat), &have, "eu");
+            assert_eq!(super::owned("pro", &offer(deep), &have, "eu"), r);
             r
         };
         let json = |s: &str| serde_json::from_str::<Value>(s).unwrap();
@@ -431,8 +479,27 @@ mod tests {
         assert!(!owned(Value::Null, "ptr"), "a test version alone is not the game");
         // Warcraft III has both versions in one set of rules.
         let rule = |license: u32, kind: &str| serde_json::json!({"match": {"license_id": license}, "actions": [{"add_product": {"product_id": {"type": kind}}}]});
-        let both = serde_json::json!({"W3": {"run_each_rule": [rule(1, "retail"), rule(92204, "legacy")]}});
+        let both = super::offer_of(&serde_json::json!({"program_configuration": {"W3": {"run_each_rule": [rule(1, "retail"), rule(92204, "legacy")]}}})).unwrap();
         assert_eq!(["w3", "w3-legacy-tft"].map(|p| super::owned(p, &both, &have, "eu")), [false, true]);
+    }
+
+    #[test]
+    fn a_version_is_unavailable_when_it_ended_or_the_account_does_not_get_it() {
+        let rule = |license: u32, kind: &str| serde_json::json!({"match": {"license_id": license}, "actions": [{"add_product": {"product_id": {"type": kind}}}]});
+        let offer = super::offer_of(&serde_json::json!({
+            "installs": {
+                "wow": {"tact_product": "wow"}, "wow_beta": {"tact_product": "wow_beta", "deprecated": true},
+                "wow_ptr": {"tact_product": "wowt"}, "wow_ptr_x": {"tact_product": "wowxptr"}, "wow_classic": {"tact_product": "wow_classic"},
+            },
+            "products": [{"base": {"types": {"retail": {}, "beta": {"uid": "wow_beta"}, "ptr": {"uid": "wow_ptr"}, "wow_ptr_x": {"uid": "wow_ptr_x"}, "wow_classic": {"uid": "wow_classic"}}}}],
+            "program_configuration": {"WoW": {"run_each_rule": [rule(1, "beta"), rule(1, "ptr"), rule(2, "wow_ptr_x"), rule(2, "wow_classic")]}},
+        }))
+        .unwrap();
+        let have = Possessions { licenses: [1].into(), ..Default::default() };
+        let all = |have| ["wow_beta", "wowt", "wowxptr", "wow_classic", "wow", "wow_classic_ptr"].map(|p| super::unavailable(p, &offer, have, "eu"));
+        // A live version keeps Play, and so does one the database says nothing about.
+        assert_eq!(all(Some(&have)), [true, false, true, false, false, false].map(Some));
+        assert_eq!(all(None), [Some(true), None, None, Some(false), Some(false), Some(false)]);
     }
 
     #[test]

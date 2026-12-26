@@ -276,13 +276,13 @@ fn agent_installs(prefix: &Path, log: &mut dyn FnMut(String)) -> Vec<(PathBuf, V
                 out.len() - 1
             }
         };
-        let there = !row.product.starts_with("wow") || install.game_dir(&row.product).is_some();
+        let there = !row.product.starts_with("wow") || install.unlisted().contains(&row.product);
         // Diablo IV's `.build.info` leaves the Product cell empty: that row is this product, not a missing one.
         let named = install.info.product(&row.product).is_some() || install.info.rows.iter().any(|r| r.product.is_empty());
         if named || row.product.is_empty() {
             log(format!("client product list: {} in {}", row.product, root.display()));
         } else if row.build_key.is_empty() || !there {
-            log(format!("client product list: {} in {} has no build or no folder there, skipped", row.product, root.display()));
+            log(format!("client product list: {} in {} has no build or no game there, skipped", row.product, root.display()));
         } else {
             log(format!("client product list: {} {} in {} is not in its .build.info (waiting for an update), offered", row.product, row.version, root.display()));
             out[i].1.push(row);
@@ -488,6 +488,11 @@ mod tests {
         let classic = games.join("World of Warcraft/_classic_");
         std::fs::create_dir_all(&classic).unwrap();
         std::fs::write(classic.join(".flavor.info"), "Product Flavor!STRING:0\nwow_classic\n").unwrap();
+        std::fs::write(classic.join("WowClassic.exe"), "").unwrap();
+        // the PTR was uninstalled and left its settings
+        let ptr = games.join("World of Warcraft/_ptr_");
+        std::fs::create_dir_all(ptr.join("WTF")).unwrap();
+        std::fs::write(ptr.join(".flavor.info"), "Product Flavor!STRING:0\nwowt\n").unwrap();
         std::fs::create_dir_all(prefix.join("drive_c/ProgramData/Battle.net/Agent")).unwrap();
         std::fs::create_dir_all(prefix.join("dosdevices")).unwrap();
         std::os::unix::fs::symlink(home.join("mnt"), prefix.join("dosdevices/w:")).unwrap();
@@ -529,7 +534,7 @@ mod tests {
         assert!(found[2].missing.is_empty(), "the empty Product cell is fenris");
         assert!(found.iter().all(|f| f.prefix.as_deref() == Some(prefix.as_path())));
         let wow = &found[0];
-        assert_eq!(wow.missing.iter().map(|r| (r.product.as_str(), r.build_key.as_str(), r.branch.as_str())).collect::<Vec<_>>(), [("wow_classic", "cc", "eu")], "wowt has no folder");
+        assert_eq!(wow.missing.iter().map(|r| (r.product.as_str(), r.build_key.as_str(), r.branch.as_str())).collect::<Vec<_>>(), [("wow_classic", "cc", "eu")], "wowt has no game");
         restore_rows(wow).unwrap();
         restore_rows(wow).unwrap();
         assert_eq!(products_of(&wow.root), ["wow", "wow_classic"]);
