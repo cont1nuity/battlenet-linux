@@ -346,7 +346,7 @@ pub(crate) fn export_token(game: &Game) -> Result<String> {
     match r.as_str() {
         "none" => bail!("no login saved in this prefix, log in first"),
         "undecryptable" => bail!("the saved login cannot be read, log in again"),
-        _ => parse_token(&r),
+        _ => parse_token(&r).context("the saved login cannot be read"),
     }
 }
 
@@ -568,7 +568,7 @@ fn append_log(file: &str, line: &str) {
 
 /// One line in the chat log (`chat.log` in the logs folder), for finding out why a session ended.
 pub fn note_chat(line: &str) {
-    append_log("chat.log", line);
+    append_log("chat.log", &redact_tokens(line));
 }
 
 /// One line in `import.log`: where games were looked for and what each step found, when the add dialog or an import ran.
@@ -586,7 +586,7 @@ pub fn note_launcher(line: &str) {
 pub fn chat_credentials(game: &Game) -> Result<crate::social::Credentials> {
     let region = game.region.clone();
     let read = move || std::fs::read_to_string(app_login(&region)?).ok();
-    let token = parse_token(&read().context("not logged in")?)?;
+    let token = parse_token(&read().context("not logged in")?).context("the saved login cannot be read")?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let build = rt.block_on(crate::update::remote_version(&game.region, "bna")).map(|v| u64::from(v.build_id)).unwrap_or(0);
     let source: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> = std::sync::Arc::new(move || read().and_then(|t| parse_token(&t).ok()));

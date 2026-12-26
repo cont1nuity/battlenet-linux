@@ -999,7 +999,8 @@ async fn handle<W: AsyncWrite + Unpin>(c: &mut Conn<W>, h: &Header, body: &[u8],
         // Connection service: the server hanging up.
         None | Some(SVC_CONNECTION) if h.service == 0 && method == 4 => {
             let m = Msg::parse(body)?;
-            Err(Closed(m.opt_string(2).ok().flatten().unwrap_or_else(|| format!("the service closed the connection (code {})", m.uint(1, Some(0)).unwrap_or(0)))).into())
+            let why = m.opt_string(2).ok().flatten().unwrap_or_else(|| format!("code {}", m.uint(1, Some(0)).unwrap_or(0)));
+            Err(Closed(format!("the service closed the connection: {why}")).into())
         }
         // The server asks whether anyone is there and hangs up on a client that stays silent.
         None | Some(SVC_CONNECTION) if h.service == 0 && method == 3 => {
@@ -1974,7 +1975,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(160)).await;
         assert!(!h.is_finished(), "five keep-alives were taken");
         let end = tokio::time::timeout(Duration::from_secs(30), h).await.expect("the goodbye ends the session").unwrap();
-        assert!(matches!(end, End::Lost(e) if e.to_string() == "maintenance"));
+        assert!(matches!(end, End::Lost(e) if e.to_string() == "the service closed the connection: maintenance"));
     }
 
     #[tokio::test]

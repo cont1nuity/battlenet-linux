@@ -438,12 +438,12 @@ component ChatView inherits ChatPane {
 }
 
 component NoteBar inherits Rectangle {
-    height: Social.note == "" ? 0px : 30px;
+    height: Social.note == "" ? 0px : max(30px, text.preferred-height + 10px);
     background: #2a2418;
     HorizontalLayout {
         padding-left: 12px; padding-right: 6px; spacing: 6px;
-        Text { text: Social.note; color: P.warn; font-size: 12px * Fonts.scale; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-        if Social.can-reconnect: Btn { text: "Reconnect"; font-size: 12px * Fonts.scale; width: 76px * Fonts.scale; height: 24px; y: 3px; clicked => { Social.reconnect(); } }
+        text := Text { text: Social.note; color: P.warn; font-size: 12px * Fonts.scale; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+        if Social.can-reconnect: VerticalLayout { alignment: center; Btn { text: "Reconnect"; font-size: 12px * Fonts.scale; width: 76px * Fonts.scale; height: 24px; clicked => { Social.reconnect(); } } }
     }
 }
 

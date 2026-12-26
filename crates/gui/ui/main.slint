@@ -686,6 +686,8 @@ export component MainWindow inherits Window {
     in property <string> license-current;
     in property <bool> license-enabled: true;
     in property <string> error-text;
+    // The details of the error are in the logs.
+    in property <bool> error-logged;
     callback primary-clicked();
     callback scan-repair();
     callback check-updates();
@@ -1329,11 +1331,12 @@ export component MainWindow inherits Window {
         }
 
         if root.error-text != "": Rectangle {
-            height: 40px; background: P.card;
+            background: P.card;
             HorizontalLayout {
-                padding-left: 14px; padding-right: 14px; spacing: 12px;
-                Text { text: root.error-text; color: P.bad; font-size: 13px * Fonts.scale; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                Btn { text: "Dismiss"; y: 4px; width: 80px * Fonts.scale; height: 32px; clicked => { root.dismiss-error(); } }
+                padding: 6px; padding-left: 14px; padding-right: 14px; spacing: 12px;
+                Text { text: root.error-text; color: P.bad; font-size: 13px * Fonts.scale; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; wrap: word-wrap; }
+                if root.error-logged: VerticalLayout { alignment: center; Btn { text: "Show logs"; width: 100px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.show-logs(); } } }
+                VerticalLayout { alignment: center; Btn { text: "Dismiss"; width: 80px * Fonts.scale; height: 32px; font-size: 13px * Fonts.scale; clicked => { root.dismiss-error(); } } }
             }
         }
     }
