@@ -84,7 +84,7 @@ impl Default for GameSettings {
 }
 
 impl GameSettings {
-    fn of(g: &Game) -> Self {
+    pub fn of(g: &Game) -> Self {
         Self { region: g.region.clone(), prefix: g.prefix.clone(), runtime: g.runtime.clone(), launcher: g.launcher, launcher_login: g.launcher_login, args: g.args.clone(), env: g.env.clone() }
     }
 
@@ -115,6 +115,9 @@ pub struct Settings {
     /// fills it in where a config has none yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub region: String,
+    /// The Wine prefix a new game starts with; without one each game gets its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<PathBuf>,
     #[serde(default)]
     pub limit_download: bool,
     #[serde(default = "default_limit")]
@@ -231,6 +234,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             region: String::new(),
+            prefix: None,
             limit_download: false,
             download_limit_kbps: default_limit(),
             limit_while_playing: false,
@@ -388,6 +392,14 @@ fn migrate_dir(base: &Path) {
     }
 }
 
+/// A path as somebody typed it, where `~/` is the home folder.
+pub fn typed_path(text: &str) -> PathBuf {
+    match text.trim().strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest.trim_start_matches('/')),
+        None => text.trim().into(),
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
@@ -408,7 +420,7 @@ impl Config {
     }
 
     /// Makes every game follow the settings of its game: a game without any yet starts them from its own values, and
-    /// all games share one Wine prefix unless a game sets another, as in the official client.
+    /// one without a Wine prefix takes that of another game.
     pub fn apply_settings(&mut self) {
         // A game that already has a prefix is the better seed for the rest of its game.
         let mut seeds: Vec<&Game> = self.games.values().collect();
@@ -423,8 +435,10 @@ impl Config {
             }
         }
         let shared = self.game_settings.values().find_map(|s| s.prefix.clone());
-        for s in self.game_settings.values_mut().filter(|s| s.prefix.is_none()) {
-            s.prefix = shared.clone();
+        for g in self.games.values() {
+            if let Some(s) = self.game_settings.get_mut(crate::catalog::family_id(&g.product)) {
+                s.prefix = s.prefix.take().or_else(|| shared.clone());
+            }
         }
         for g in self.games.values_mut() {
             if let Some(s) = self.game_settings.get(crate::catalog::family_id(&g.product)) {
@@ -464,7 +478,7 @@ impl Config {
             let shared = self.game_settings.values().find(|s| s.prefix.is_some());
             GameSettings {
                 region: self.settings.region.clone(),
-                prefix: shared.and_then(|s| s.prefix.clone()),
+                prefix: self.default_prefix(family),
                 runtime: shared.and_then(|s| s.runtime.clone()),
                 launcher: shared.map(|s| s.launcher).unwrap_or_default(),
                 ..Default::default()
@@ -472,7 +486,66 @@ impl Config {
         })
     }
 
+    /// The Wine prefix the versions of a game share, when one is set up.
+    pub fn version_prefix(&self, product: &str) -> Option<PathBuf> {
+        let family = crate::catalog::family_id(product);
+        self.games.values().filter(|g| crate::catalog::family_id(&g.product) == family).find_map(|g| g.prefix.clone())
+    }
+
+    /// The Wine prefix a new game starts with, unless it is to get its own (`new_prefix`).
+    pub fn default_prefix(&self, product: &str) -> Option<PathBuf> {
+        self.version_prefix(product).or_else(|| self.settings.prefix.clone()).or_else(|| self.kept_prefix(product))
+    }
+
+    /// Same for an install that is there already, which may sit in a prefix.
+    pub fn start_prefix(&self, product: &str, root: &Path) -> Option<PathBuf> {
+        self.version_prefix(product).or_else(|| crate::install::prefix_of(root)).or_else(|| self.default_prefix(product))
+    }
+
+    /// The Wine prefix a removed game had, unless another game has it now, else one made for it; its saves may be in there.
+    pub fn kept_prefix(&self, product: &str) -> Option<PathBuf> {
+        let family = crate::catalog::family_id(product);
+        let made = made_prefixes();
+        let others = |p: &PathBuf| self.games.values().any(|g| g.prefix.as_ref() == Some(p)) || made.iter().any(|(f, m)| m == p && f != family);
+        let last = self.game_settings.get(family).and_then(|s| s.prefix.clone()).filter(|p| !others(p));
+        let newest = made.iter().rfind(|(f, _)| f == family).map(|(_, p)| p.clone());
+        // One that is not there was only typed so far, or is gone.
+        last.clone().filter(|p| p.is_dir()).or(newest).or(last)
+    }
+
+    /// A Wine prefix of the game's own, which another version of it shares. Proton sets it up at the first start.
+    pub fn new_prefix(&self, product: &str) -> PathBuf {
+        self.version_prefix(product).unwrap_or_else(|| {
+            let (dir, family) = (prefixes_dir(), crate::catalog::family_id(product));
+            let used = |p: &PathBuf| p.exists() || self.games.values().any(|g| g.prefix.as_ref() == Some(p));
+            let mut names = std::iter::once(family.to_string()).chain((2..).map(|n| format!("{family}-{n}")));
+            names.find_map(|n| Some(dir.join(n)).filter(|p| !used(p))).expect("the names never end")
+        })
+    }
+
+    /// Settings outlive a game that is removed: the prefix in them must not replace that of the game about to be added.
+    pub fn follow_prefix(&mut self, product: &str, prefix: &Path) {
+        let family = crate::catalog::family_id(product);
+        if !self.games.values().any(|g| crate::catalog::family_id(&g.product) == family)
+            && let Some(s) = self.game_settings.get_mut(family)
+            && let Some(old) = s.prefix.replace(prefix.to_path_buf())
+        {
+            // Caches kept in the old prefix, say.
+            for v in s.env.values_mut() {
+                if let Ok(rest) = Path::new(v).strip_prefix(&old) {
+                    *v = prefix.join(rest).to_string_lossy().trim_end_matches('/').to_string();
+                }
+            }
+        }
+    }
+
     pub fn set_settings(&mut self, family: &str, s: GameSettings) {
+        // The prefix made for an install may go with it when it is cancelled, but not another one set since.
+        if self.game_settings.get(family).is_some_and(|old| old.prefix != s.prefix) {
+            for i in self.games.values_mut().filter(|g| crate::catalog::family_id(&g.product) == family).filter_map(|g| g.install.as_mut()) {
+                i.own_prefix = false;
+            }
+        }
         self.game_settings.insert(family.to_string(), s);
         self.apply_settings();
     }
@@ -500,6 +573,25 @@ impl Config {
             None => anyhow::bail!("several games configured, name one (see `bnet-client list`)"),
         }
     }
+}
+
+/// Where games get Wine prefixes of their own.
+fn prefixes_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/bnet-client/prefixes")
+}
+
+/// The Wine prefixes that were made for games ("w3", "w3-2"), each with the game; it may be removed by now.
+pub fn made_prefixes() -> Vec<(String, PathBuf)> {
+    let dirs = std::fs::read_dir(prefixes_dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+    let mut out: Vec<_> = dirs
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?;
+            let family = name.rsplit_once('-').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or(name, |(f, _)| f);
+            Some((family.to_string(), p))
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 #[cfg(test)]
@@ -622,6 +714,57 @@ mod tests {
         std::fs::write(&p, "[games.d4]\nproduct = \"fenris\"\nroot = \"/g\"\nregion = \"tw\"\n").unwrap();
         assert_eq!(Config::load(&p).unwrap().settings.region, "tw", "without WoW, the one of the other games");
         assert!(!Config::load(&d.path().join("missing.toml")).unwrap().settings.region.is_empty());
+    }
+
+    #[test]
+    fn a_typed_path_can_start_at_the_home_folder() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(typed_path(" ~/Games/a b "), home.join("Games/a b"));
+        assert_eq!((typed_path("/x/~/y"), typed_path("")), ("/x/~/y".into(), "".into()));
+    }
+
+    #[test]
+    fn a_new_game_starts_with_the_prefix_for_new_games() {
+        let mut c = Config::default();
+        c.games.insert("wow".into(), game("wow", Some("/wow")));
+        // Not a real game: one of those may have a prefix on this computer.
+        assert_eq!(c.default_prefix("none"), None);
+        assert_eq!(c.settings_of("none").prefix, None, "not that of another game");
+        c.settings.prefix = Some("/all".into());
+        assert_eq!(c.default_prefix("none").as_deref(), Some(Path::new("/all")));
+        assert_eq!((c.default_prefix("wow_classic"), c.new_prefix("wow_classic")), (Some("/wow".into()), "/wow".into()), "versions share one");
+
+        // The prefix a game had stays its own, unless another game took it.
+        let had = tempfile::tempdir().unwrap();
+        c.settings.prefix = None;
+        c.game_settings.insert("none".into(), GameSettings { prefix: Some(had.path().into()), ..Default::default() });
+        c.apply_settings();
+        assert_eq!(c.default_prefix("none").as_deref(), Some(had.path()));
+        c.games.insert("pro".into(), game("pro", had.path().to_str()));
+        assert_eq!(c.default_prefix("none"), None);
+
+        // One set before the game is installed need not be there yet.
+        c.game_settings.get_mut("none").unwrap().prefix = Some("/typed".into());
+        assert_eq!(c.default_prefix("none").as_deref(), Some(Path::new("/typed")));
+
+        // Around the folder comes before both, another version of the game before that.
+        let root = had.path().join("drive_c/Games");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(c.start_prefix("none", &root).as_deref(), Some(had.path()));
+        assert_eq!(c.start_prefix("wow_classic", &root).as_deref(), Some(Path::new("/wow")));
+    }
+
+    #[test]
+    fn a_prefix_set_during_an_install_is_not_the_one_made_for_it() {
+        let mut c = Config::default();
+        let choice = InstallChoice { locale: "enUS".into(), speech: None, skip: vec![], own_folder: false, own_prefix: true };
+        c.games.insert("w3".into(), Game { install: Some(choice), ..game("w3", Some("/made")) });
+        c.apply_settings();
+        let own = |c: &Config| c.games["w3"].install.as_ref().unwrap().own_prefix;
+        c.set_settings("w3", c.settings_of("w3"));
+        assert!(own(&c));
+        c.set_settings("w3", GameSettings { prefix: Some("/saves".into()), ..c.settings_of("w3") });
+        assert!(!own(&c));
     }
 
     #[test]

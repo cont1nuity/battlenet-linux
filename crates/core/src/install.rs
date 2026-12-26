@@ -177,7 +177,10 @@ pub fn scan_folder(path: &Path) -> Vec<Found> {
 
 /// The wine prefix an install sits in (the folder above `drive_c`), when it is inside one.
 pub fn prefix_of(root: &Path) -> Option<PathBuf> {
-    root.ancestors().skip(1).find(|a| a.join("drive_c").is_dir()).map(Path::to_path_buf)
+    let around = root.ancestors().find(|a| a.join("drive_c").is_dir())?;
+    // Proton is given the folder above, where it keeps this one in "pfx".
+    let proton = around.parent().filter(|p| around.ends_with("pfx") && p.join("pfx.lock").exists());
+    Some(proton.unwrap_or(around).to_path_buf())
 }
 
 /// Install roots (directories with a `.build.info`) in the usual Wine/Faugus/Games locations.
@@ -283,6 +286,8 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].root, inside);
         assert_eq!(prefix_of(&inside), Some(prefix));
+        std::fs::write(d.path().join("pfx.lock"), "").unwrap();
+        assert_eq!(prefix_of(&inside).as_deref(), Some(d.path()), "made by Proton");
         assert!(scan_folder(&d.path().join("nothing")).is_empty());
     }
 

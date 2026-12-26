@@ -403,15 +403,24 @@ pub fn fill_from_client(cfg: &mut crate::config::Config) -> bool {
     // WoW's arguments are shared by all its versions and its executables are known; every other family is one product.
     for g in cfg.games.values_mut().filter(|g| g.exe.is_none() && !g.product.starts_with("wow")) {
         let Some(info) = g.prefix.as_deref().and_then(|p| client_product_info(p, &g.product, &g.region)) else { continue };
-        let Some(exe) = info.exe else { continue };
-        g.exe = Some(exe);
-        g.args.splice(0..0, info.args.iter().cloned());
-        if let Some(s) = cfg.game_settings.get_mut(&g.product) {
-            s.args.splice(0..0, info.args.iter().cloned());
-        }
-        any = true;
+        any |= set_exe(g, cfg.game_settings.get_mut(&g.product), &info);
     }
     any
+}
+
+/// Gives a game and the settings of its kind the executable and arguments in `info`. True when it names an executable.
+pub fn set_exe(game: &mut crate::config::Game, settings: Option<&mut crate::config::GameSettings>, info: &crate::fresh::ProductInfo) -> bool {
+    if info.exe.is_none() {
+        return false;
+    }
+    game.exe = info.exe.clone();
+    for args in std::iter::once(&mut game.args).chain(settings.map(|s| &mut s.args)) {
+        // Settings outlive a game that is removed, so they can have the arguments from the last time.
+        if !args.starts_with(&info.args) {
+            args.splice(0..0, info.args.iter().cloned());
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -575,5 +584,11 @@ mod tests {
         cfg.apply_settings();
         assert_eq!(cfg.games["diablo-iv"].args, ["-sso", "-launch", "-mine"], "kept in its settings");
         assert_eq!(cfg.games["wow"].exe, None);
+        // Removed and added again, it finds its arguments in the settings.
+        cfg.games.insert("diablo-iv".into(), game("fenris"));
+        cfg.apply_settings();
+        assert!(fill_from_client(&mut cfg));
+        cfg.apply_settings();
+        assert_eq!(cfg.games["diablo-iv"].args, ["-sso", "-launch", "-mine"]);
     }
 }

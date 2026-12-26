@@ -1,5 +1,5 @@
 use slint::ComponentHandle;
-use bnet_core::config::{AfterLaunch, Config, DownloadKind, Game, Launcher, UpdateMode, config_path};
+use bnet_core::config::{AfterLaunch, Config, DownloadKind, Game, Launcher, UpdateMode, config_path, typed_path};
 use bnet_core::install::{Install, find_installs_with};
 use bnet_core::modify::{Content, locales_in};
 use bnet_core::throttle::RateLimiter;
@@ -24,6 +24,8 @@ pub(crate) enum Msg {
     /// The folder of a cancelled install could not be emptied.
     ClearFailed(String),
     Started,
+    /// What Blizzard says about a game that has no executable yet.
+    Executable(String, bnet_core::fresh::ProductInfo),
     /// Another start of the launcher asked for this one's window.
     ShowWindow,
     Exited(String, Result<(), String>),
@@ -316,6 +318,8 @@ pub(crate) struct App {
     account_asked: HashMap<u64, Instant>,
     /// The game whose settings are open in the settings dialog.
     pub(crate) gs_open: Option<String>,
+    /// They changed on their own, so what the dialog shows is old.
+    pub(crate) gs_changed: std::cell::Cell<bool>,
     /// The open Modify Install window.
     pub(crate) modify: Option<ModifyForm>,
     /// What that window found out about a game (folder, product, region), until a download changes what is on the disk.
@@ -514,7 +518,7 @@ fn chat_log(e: &social::Event) {
 }
 
 /// Stands in for a game when there is none: chat and the shop need only the region of the account.
-fn account_game(region: String) -> Game {
+pub(crate) fn account_game(region: String) -> Game {
     Game { product: "wow".into(), root: PathBuf::new(), region, prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None }
 }
 
@@ -619,6 +623,7 @@ impl App {
             account_status: HashMap::new(),
             account_asked: HashMap::new(),
             gs_open: None,
+            gs_changed: std::cell::Cell::new(false),
             modify: None,
             modify_known: HashMap::new(),
             modify_ahead: Arc::default(),
@@ -723,6 +728,10 @@ impl App {
     }
 
     pub(crate) fn check(&mut self, name: &str) {
+        // The tests do not ask Blizzard.
+        if cfg!(test) {
+            return;
+        }
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
         self.states.entry(name.into()).or_default().check = Check::Checking;
         let send = self.sender();
@@ -736,6 +745,13 @@ impl App {
             let r = (|| -> anyhow::Result<update::Status> {
                 let inst = Install::open(&game.root)?;
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                // One added from a folder, with no official client in its prefix to tell its executable.
+                if game.exe.is_none() && !game.product.starts_with("wow") {
+                    match rt.block_on(async { bnet_core::fresh::product_info(&bnet_core::fresh::fetch_remote(&game.region, &game.product).await?).await }) {
+                        Ok(info) => send(Msg::Executable(name.clone(), info)),
+                        Err(e) => login::note_import(&format!("the executable of {} is unknown: {e:#}", game.product)),
+                    }
+                }
                 rt.block_on(update::status(&inst, &game))
             })();
             send(Msg::Status(name, r.map_err(|e| format!("{e:#}"))));
@@ -1567,6 +1583,15 @@ impl App {
                     }
                 }
                 Msg::ClearFailed(e) => self.error = Some(e),
+                Msg::Executable(n, info) => {
+                    if let Some(g) = self.cfg.games.get_mut(&n).filter(|g| g.exe.is_none()) {
+                        let settings = self.cfg.game_settings.get_mut(bnet_core::catalog::family_id(&g.product));
+                        if bnet_core::import::set_exe(g, settings, &info) {
+                            self.gs_changed.set(true);
+                            self.save();
+                        }
+                    }
+                }
                 Msg::UpdateDone(n, r) => {
                     self.forget_modify();
                     let st = self.states.entry(n.clone()).or_default();
@@ -2032,11 +2057,13 @@ impl App {
         self.cfg.games.values().any(|g| g.product == product && g.root.canonicalize().unwrap_or_else(|_| g.root.clone()) == root)
     }
 
-    /// Adds every version found in the install folders, each as a game of its own, in `region`.
-    /// A folder's prefix is `prefix`, else the one of `from` (the other launcher), else the one it sits in, else ours.
-    /// The first game of a kind also takes the settings of `from`. Returns the names added.
+    /// Adds every version found in the install folders, each as a game of its own, in `region` and `prefix` (without one, a new
+    /// one). `from` is the other launcher they come from: its prefix and settings are taken. Returns the names added.
     pub(crate) fn add_folder(&mut self, found: &[bnet_core::install::Found], prefix: Option<&Path>, region: &str, from: Option<&bnet_core::import::Imported>) -> Vec<String> {
         let mut added = Vec::new();
+        let mut kinds = found.iter().flat_map(|f| &f.products).map(|p| bnet_core::catalog::family_id(p));
+        let first = kinds.next();
+        let several = kinds.any(|k| Some(k) != first);
         for f in found {
             let root = f.root.canonicalize().unwrap_or_else(|_| f.root.clone());
             if let Err(e) = Install::open(&root) {
@@ -2048,15 +2075,21 @@ impl App {
                     login::note_import(&format!("add: {product} in {} is in the list already", root.display()));
                     continue;
                 }
-                let (prefix, why) = if let Some(p) = prefix {
-                    (p.to_path_buf(), "chosen in the dialog")
+                let (prefix, why) = if from.is_none() {
+                    let chosen = self.cfg.version_prefix(product).or_else(|| prefix.map(Path::to_path_buf));
+                    // With several games the dialog can't offer each the one it had.
+                    let kept = || self.cfg.kept_prefix(product).filter(|_| several);
+                    (chosen.or_else(kept).unwrap_or_else(|| self.cfg.new_prefix(product)), "chosen in the dialog, or that of another version of it")
                 } else if let Some(p) = from.and_then(|i| i.prefix.clone()) {
                     (p, "the prefix it had in the other launcher")
                 } else if let Some(p) = bnet_core::install::prefix_of(&root) {
                     (p, "the prefix the install sits in")
+                } else if let Some(p) = self.cfg.default_prefix(product) {
+                    (p, "that of another version of it, the one set for new games, or the one it had before")
                 } else {
-                    (self.default_prefix(product), "this launcher's own prefix")
+                    (self.cfg.new_prefix(product), "a new one, or that of another version of it")
                 };
+                self.cfg.follow_prefix(product, &prefix);
                 let _ = std::fs::create_dir_all(&prefix);
                 let family = bnet_core::catalog::family_id(product).to_string();
                 let first_of_kind = !self.cfg.games.values().any(|g| bnet_core::catalog::family_id(&g.product) == family);
@@ -2119,13 +2152,14 @@ impl App {
 
     /// "Add all versions" of the existing-install form: every version in the folder, or in the folders below it.
     pub(crate) fn add_all(&mut self, f: &AddForm) -> bool {
-        let found = bnet_core::install::scan_folder(Path::new(f.root.trim()));
+        let root = typed_path(&f.root);
+        let found = bnet_core::install::scan_folder(&root);
         login::note_import(&format!("add all: {} holds {} installs ({})", f.root.trim(), found.len(), found.iter().map(|i| i.products.join(" ")).collect::<Vec<_>>().join("; ")));
         if found.is_empty() {
             self.error = Some(format!("no Blizzard game found in {}", f.root.trim()));
             return false;
         }
-        let prefix = Some(f.prefix.trim()).filter(|p| !p.is_empty()).map(PathBuf::from);
+        let prefix = Some(typed_path(&f.prefix)).filter(|p| !p.as_os_str().is_empty());
         if self.add_folder(&found, prefix.as_deref(), &f.region, None).is_empty() {
             self.error = Some("everything in that folder is in the list already".into());
             return false;
@@ -2165,25 +2199,17 @@ impl App {
         any
     }
 
-    /// The Wine prefix a game gets when none is chosen: the one the other games of it share, else a new one of our own
-    /// (Proton sets it up the first time the game starts).
-    fn default_prefix(&self, product: &str) -> PathBuf {
-        self.cfg.settings_of(bnet_core::catalog::family_id(product)).prefix.unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-            home.join(".local/share/bnet-client/prefix")
-        })
-    }
-
     /// Adds the game described by the dialog; on failure the dialog stays and the error is shown.
     pub(crate) fn add_confirm(&mut self, f: AddForm) -> bool {
-        let root = PathBuf::from(&f.root);
+        let root = typed_path(&f.root);
         match Install::open(&root).and_then(|i| i.row(&f.product).map(|_| ())) {
             Ok(()) => {
                 // No prefix given (an install moved over from Windows, say): make one of our own.
                 let own = f.prefix.trim().is_empty();
-                let prefix = if own { self.default_prefix(&f.product) } else { PathBuf::from(f.prefix.trim()) };
+                let prefix = if own { self.cfg.new_prefix(&f.product) } else { typed_path(&f.prefix) };
+                self.cfg.follow_prefix(&f.product, &prefix);
                 let _ = std::fs::create_dir_all(&prefix);
-                login::note_import(&format!("add: {} as \"{}\", install {}, region {}, prefix {} ({})", f.product, f.name, root.display(), f.region, prefix.display(), if own { "none given, this launcher's own" } else { "given in the dialog" }));
+                login::note_import(&format!("add: {} as \"{}\", install {}, region {}, prefix {} ({})", f.product, f.name, root.display(), f.region, prefix.display(), if own { "none given: a new one, or that of another version of it" } else { "given in the dialog" }));
                 let game = Game {
                     launcher_login: f.product.starts_with("wow"),
                     product: f.product,
@@ -2312,16 +2338,29 @@ impl App {
         let Some(f) = self.add.as_mut() else { return };
         f.product = product.to_string();
         f.region = region.to_string();
+        // Another version of the game is there already: this one goes in its folder.
+        if f.sibling_root().is_none() {
+            let family = bnet_core::catalog::family_id;
+            f.sibling = self.cfg.games.values().find(|g| g.product != product && family(&g.product) == family(product)).map(|g| (product.to_string(), g.root.clone()));
+        }
         f.info = None;
         f.info_busy = true;
         f.info_applied.set(false);
         (f.sizes, f.sizes_busy) = (None, true);
         f.sizes_applied.set(false);
         f.picked = Arc::new(());
+        // The tests do not ask Blizzard.
+        if cfg!(test) {
+            return;
+        }
         let picked = Arc::downgrade(&f.picked);
         let sibling = f.sibling_root().map(Path::to_path_buf);
         let send = self.sender();
         let (product, region) = (product.to_string(), region.to_string());
+        // The tests only open the dialog.
+        if cfg!(test) {
+            return;
+        }
         std::thread::spawn(move || {
             let r = guarded(|| {
                 tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
@@ -2359,13 +2398,14 @@ impl App {
             self.error = Some("choose an install folder".into());
             return false;
         }
-        let root = PathBuf::from(req.root.trim());
+        let root = typed_path(&req.root);
         let finished = Install::open(&root).ok().and_then(|i| i.info.product(&req.product).map(|r| !r.build_key.is_empty())) == Some(true);
         if finished {
             self.error = Some(format!("{} is already installed there; use \"Add existing install\"", entry.name));
             return false;
         }
-        let prefix = if req.prefix.trim().is_empty() { self.default_prefix(&req.product) } else { PathBuf::from(req.prefix.trim()) };
+        let prefix = if req.prefix.trim().is_empty() { self.cfg.new_prefix(&req.product) } else { typed_path(&req.prefix) };
+        self.cfg.follow_prefix(&req.product, &prefix);
         let own_prefix = dl::is_empty(&prefix);
         let _ = std::fs::create_dir_all(&prefix);
         let base = bnet_core::catalog::slug(entry.name);
@@ -2378,6 +2418,8 @@ impl App {
         // Whose folder it is shows when the download starts.
         let choice = bnet_core::config::InstallChoice { locale: req.locale, speech: req.speech, skip: req.skip, own_folder: false, own_prefix };
         let game = bnet_core::fresh::new_game(&req.product, &root, &req.region, Some(prefix), &info, choice);
+        // The first game of its kind: without settings of its own, those of another game would be shown and saved for it.
+        self.cfg.game_settings.entry(bnet_core::catalog::family_id(&req.product).to_string()).or_insert_with(|| bnet_core::config::GameSettings::of(&game));
         self.cfg.games.insert(name.clone(), game);
         self.selected = Some(name.clone());
         self.save();
