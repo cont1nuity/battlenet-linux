@@ -513,6 +513,10 @@ fn save_configs(root: &Path, v: &VersionEntry, bc: &str, cc: &str) -> Result<()>
 
 fn rewrite_build_info(inst: &Install, game: &Game, root: &Path, v: &VersionEntry, cdn: &CdnEntry) -> Result<()> {
     let mut info = crate::install::read_build_info(&inst.root)?;
+    // An install beside other versions is not listed before it is done.
+    if info.product(&game.product).is_none() {
+        info.rows.push(inst.row(&game.product)?.clone());
+    }
     let row = info.rows.iter_mut().find(|r| r.product == game.product).context("product row vanished")?;
     row.build_key = v.build_config.clone();
     row.cdn_key = v.cdn_config.clone();
@@ -843,6 +847,14 @@ mod tests {
         assert!(!is_current(&row, &v, &game));
         rewrite_build_info(&inst, &game, &root.join("Data"), &v, &cdn).unwrap();
         assert!(is_current(Install::open(root).unwrap().row("fenris").unwrap(), &v, &game));
+
+        // One that was not listed while it was installed is added.
+        let mut inst = Install::open(root).unwrap();
+        inst.info.rows.push(bnet_ngdp::buildinfo::BuildInfoRow { product: "fenrisb".into(), build_key: String::new(), ..inst.info.rows[0].clone() });
+        let game = Game { product: "fenrisb".into(), modify: None, ..game };
+        rewrite_build_info(&inst, &game, &root.join("Data"), &v, &cdn).unwrap();
+        let rows = Install::open(root).unwrap().info.rows;
+        assert_eq!(rows.iter().map(|r| (r.product.as_str(), r.build_key.as_str())).collect::<Vec<_>>(), [("fenris", "cc"), ("fenrisb", "cc")]);
     }
 
     #[test]

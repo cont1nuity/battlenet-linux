@@ -398,6 +398,20 @@ pub fn new_game(product: &str, root: &Path, region: &str, prefix: Option<std::pa
     }
 }
 
+/// Takes unfinished installs out of the `.build.info` of `root` when another version there is finished: with a build key
+/// missing in any row, WoW rejects the whole file and none of its versions starts.
+pub(crate) fn drop_unfinished(root: &Path) -> Result<()> {
+    let path = root.join(".build.info");
+    let mut info = crate::install::read_build_info(root)?;
+    let all = info.rows.len();
+    info.rows.retain(|r| !r.build_key.is_empty());
+    if (1..all).contains(&info.rows.len()) {
+        let _ = std::fs::copy(&path, root.join("Data").join(".build.info.bnr-bak"));
+        update::write_replace(&path, info.render().as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Puts `row` into the `.build.info` of `root`. The other versions installed there keep theirs, and a file that cannot
 /// be read is an error, not something to replace.
 fn put_row(root: &Path, storage: &str, row: BuildInfoRow) -> Result<()> {
@@ -410,6 +424,19 @@ fn put_row(root: &Path, storage: &str, row: BuildInfoRow) -> Result<()> {
     let _ = std::fs::copy(&path, root.join(storage).join(".build.info.bnr-bak"));
     update::write_replace(&path, info.render().as_bytes())?;
     Ok(())
+}
+
+/// The install in `root` with `row` for the version that is now installed. The file lists it only when no other version is
+/// there: those are played meanwhile.
+fn begin(root: &Path, storage: &str, row: BuildInfoRow) -> Result<Install> {
+    if !Install::open(root).is_ok_and(|i| i.info.rows.iter().any(|r| !r.build_key.is_empty())) {
+        put_row(root, storage, row)?;
+        return Install::open(root);
+    }
+    drop_unfinished(root)?;
+    let mut inst = Install::open(root)?;
+    inst.info.rows.push(row);
+    Ok(inst)
 }
 
 /// Makes the folder of this version and marks it as the product's, which is how its files find their place.
@@ -447,12 +474,11 @@ pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &
         return Ok(());
     }
     std::fs::create_dir_all(&game.root)?;
-    put_row(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, false))?;
+    let inst = begin(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, false))?;
 
     if offer.info.containerless {
         update::install_files(&game.root, &remote, &tag_groups(&offer.tags), opts, rep).await?;
     } else {
-        let inst = Install::open(&game.root)?;
         let data = game.root.join(&offer.info.storage).join("data");
         if !data.join("shmem").exists() {
             bnet_casc::Storage::create(&data, &storage_key_path(&game.root, &offer.info.storage))?;
@@ -579,6 +605,43 @@ mod tests {
         assert_eq!(builds(), [pair("wow", "aa"), pair("wowt", "bb"), pair("wowf", "cc")]);
         let backup = |folder: &str| d.path().join(folder).join(".build.info.bnr-bak").exists();
         assert_eq!([backup("Data"), backup("Data_old"), backup("Backup/Data")], [true, false, false]);
+    }
+
+    #[test]
+    fn an_install_is_listed_when_it_is_done_unless_it_is_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let again = BuildInfoRow { tags: "Windows deDE".into(), ..row("wowt", "") };
+        let listed = || crate::install::read_build_info(d.path()).unwrap().rows;
+        for r in [row("wowt", ""), again.clone()] {
+            assert_eq!(begin(d.path(), "Data", r.clone()).unwrap().info.rows, [r]);
+        }
+        assert_eq!(listed(), std::slice::from_ref(&again), "alone");
+        // Beside another one the file does not change, and an older start of its own is gone.
+        put_row(d.path(), "Data", row("wow", "aa")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(begin(d.path(), "Data", again.clone()).unwrap().info.rows, [row("wow", "aa"), again.clone()]);
+            assert_eq!(listed(), [row("wow", "aa")]);
+        }
+    }
+
+    #[test]
+    fn an_unfinished_install_is_not_listed_beside_a_finished_version() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(".build.info");
+        let after = |rows: &[BuildInfoRow]| {
+            std::fs::write(&path, BuildInfo { rows: rows.to_vec() }.render()).unwrap();
+            drop_unfinished(d.path()).unwrap();
+            crate::install::read_build_info(d.path()).unwrap().rows
+        };
+        let (wow, wowt, wowf) = (row("wow", "aa"), row("wowt", ""), row("wowf", ""));
+        assert_eq!(after(&[wowt.clone(), wow.clone(), wowf.clone()]), [wow]);
+        assert_eq!(after(&[wowt.clone(), wowf.clone()]), [wowt, wowf], "no other version to protect");
+        // Nothing to take out: the columns only the official launcher fills stay.
+        let theirs = BuildInfo { rows: vec![row("wow", "aa")] }.render().replace("||1.0|", "|today|1.0|");
+        assert!(theirs.contains("today"));
+        std::fs::write(&path, &theirs).unwrap();
+        drop_unfinished(d.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
     }
 
     #[test]

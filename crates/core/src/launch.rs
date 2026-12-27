@@ -188,8 +188,15 @@ pub fn stop_game(game: &Game, grace: std::time::Duration) -> Result<()> {
 /// Starts the game, logging its output to `log` when given.
 pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<std::process::Child> {
     let mut cmd = command(game, extra_args)?;
-    if let Some((f, f2)) = log.and_then(|p| std::fs::File::create(p).ok()).and_then(|f| f.try_clone().ok().map(|c| (f, c))) {
+    let dropped = crate::fresh::drop_unfinished(&game.root);
+    if let Some((mut f, f2)) = log.and_then(|p| std::fs::File::create(p).ok()).and_then(|f| f.try_clone().ok().map(|c| (f, c))) {
+        // The game may start all the same.
+        if let Err(e) = dropped {
+            let _ = std::io::Write::write_all(&mut f, format!("repairing .build.info: {e:#}\n").as_bytes());
+        }
         cmd.stdout(f).stderr(f2);
+    } else if let Err(e) = dropped {
+        eprintln!("repairing .build.info: {e:#}");
     }
     cmd.spawn().context("starting the game")
 }

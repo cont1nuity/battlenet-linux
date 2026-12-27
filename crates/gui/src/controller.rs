@@ -1590,6 +1590,10 @@ impl App {
             match m {
                 Msg::ShowWindow => self.show_window(),
                 Msg::Status(n, r) => {
+                    // Only an installed game gets here, whoever finished the install: it is no longer the launcher's to clear.
+                    if self.cfg.games.get_mut(&n).and_then(|g| g.install.take()).is_some() {
+                        self.save();
+                    }
                     // A newer build than the one a partial was for frees it from a pause or failure.
                     if let Ok(s) = &r
                         && dl::new_build(&mut self.cfg.downloads, &n, &s.remote_version)
@@ -1915,6 +1919,9 @@ impl App {
                     }
                 }
                 Msg::NotInstalled(n, unlisted) => {
+                    // What was chosen for an install is there until that is done: one cancelled at the end only looks like an old version.
+                    let begun = self.cfg.games.get(&n).is_some_and(|g| g.install.is_some()) && self.cfg.downloads.get(&n).is_none_or(|p| p.kind == DownloadKind::Install);
+                    let unlisted = unlisted && !begun;
                     if let Some(g) = self.cfg.games.get_mut(&n)
                         && dl::not_installed(g, self.cfg.downloads.get_mut(&n), unlisted)
                     {
@@ -2253,7 +2260,10 @@ impl App {
 
     /// Adds one install found in another launcher, with the settings it ran with there.
     pub(crate) fn import_one(&mut self, index: usize) -> bool {
-        let Some(item) = self.add.as_ref().and_then(|f| f.imports.get(index)).cloned() else { return false };
+        let Some(mut item) = self.add.as_ref().and_then(|f| f.imports.get(index)).cloned() else { return false };
+        // A version that is set up here is brought up to date by an install, which an old entry would stop.
+        let root = item.root.canonicalize().unwrap_or_else(|_| item.root.clone());
+        item.missing.retain(|r| !self.has_game(&root, &r.product));
         if !item.missing.is_empty() {
             let products = item.missing.iter().map(|r| r.product.as_str()).collect::<Vec<_>>().join(" ");
             match bnet_core::import::restore_rows(&item) {
