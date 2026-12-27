@@ -123,11 +123,25 @@ fn sync_install(app: &App, w: &MainWindow, m: &Models) {
 fn apply_install_info(f: &AddForm, info: &bnet_core::fresh::ProductInfo, w: &MainWindow, m: &Models) {
     m.inst_locales.set_vec(info.locales.iter().map(|l| ss(language_name(l))).collect::<Vec<_>>());
     let locale = bnet_core::fresh::default_locale(&info.locales);
-    let index = info.locales.iter().position(|l| *l == locale).unwrap_or(0) as i32;
-    w.set_inst_locale_index(index);
-    w.set_inst_speech_index(index);
+    let at = |l: &String| info.locales.iter().position(|o| o == l).map(|i| i as i32);
+    let index = at(&locale).unwrap_or(0);
+    // A game that is set up keeps the languages picked for it.
+    let picked = |of: fn(&bnet_core::config::Game) -> &Option<String>| f.again().and_then(|(_, g)| at(of(g).as_ref()?));
+    // Else those it was installed with.
+    let had = f.again().and_then(|(_, g)| g.installed_tags.as_ref());
+    let (text, speech) = f.again().zip(had).map(|((_, g), tags)| login::locales_with(g, tags)).unzip();
+    let had_at = |l: Option<String>| l.and_then(|l| at(&l)).unwrap_or(index);
+    w.set_inst_locale_index(picked(|g| &g.locale).unwrap_or_else(|| had_at(text)));
+    w.set_inst_speech_index(picked(|g| &g.speech).unwrap_or_else(|| had_at(speech)));
     w.set_inst_own_speech(bnet_core::fresh::has_own_speech(&f.tags, &info.locales));
-    m.inst_packages.set_vec(info.packages.iter().map(|p| PackageRow { id: ss(p.id.as_str()), title: ss(p.title.as_str()), checked: p.default_checked }).collect::<Vec<_>>());
+    // The parts too: those picked for a cancelled install, else those it had.
+    let skip = f.again().and_then(|(_, g)| g.install.as_ref()?.skip.as_ref());
+    let ticked = |p: &bnet_core::fresh::Package| match (skip, had) {
+        (Some(skip), _) => !skip.contains(&p.id),
+        (None, Some(had)) => p.tags.iter().all(|t| had.split([' ', ':']).any(|h| h.trim_end_matches('?') == t)),
+        (None, None) => p.default_checked,
+    };
+    m.inst_packages.set_vec(info.packages.iter().map(|p| PackageRow { id: ss(p.id.as_str()), title: ss(p.title.as_str()), checked: ticked(p) }).collect::<Vec<_>>());
     w.set_inst_dir(ss(default_install_dir(f, w)));
 }
 
@@ -146,7 +160,7 @@ fn show_install_size(app: &App, f: &AddForm, w: &MainWindow, m: &Models) {
         (_, None) => ("The space needed is checked before the download starts.".into(), false),
         (Some(info), Some(sizes)) => {
             let (locale, speech, skip) = install_choice(f, w, m);
-            match bnet_core::fresh::pick_tags(&sizes.tags, info, &region_code(w.get_add_region_index()), &locale, speech.as_deref(), &skip) {
+            match bnet_core::fresh::pick_tags(&sizes.tags, info, &region_code(w.get_inst_region_index()), &locale, speech.as_deref(), &skip) {
                 Err(e) => (e.to_string(), true),
                 Ok(tags) => {
                     let dir = w.get_inst_dir();
@@ -598,14 +612,14 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         } else if can_update {
             ("Update", true)
         } else if not_installed {
-            ("Install", true)
+            (if app.install_record(name) { "Resume" } else { "Install" }, true)
         } else {
             ("Play", true)
         };
         w.set_primary_label(ss(label));
         w.set_primary_enabled(enabled);
         w.set_show_close_game(running);
-        w.set_show_cancel(updating);
+        w.set_show_cancel(updating || app.installs(name));
         w.set_repair_enabled(!running && !updating && !not_installed && !gone);
         w.set_check_enabled(!updating && !checking);
 
@@ -655,12 +669,13 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     }
 
     // Asking about the files of a cancelled install; the text stays while the dialog fades out.
-    if let Some((name, remove)) = &app.cancel_ask
+    if let Some((name, remove, own)) = &app.cancel_ask
         && let Some(g) = app.cfg.games.get(name)
     {
         w.set_cancel_title(ss(game_title(app, name, &g.product)));
         w.set_cancel_folder(ss(g.root.display().to_string()));
         w.set_cancel_removes(*remove);
+        w.set_cancel_entries(ss(own.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join(", ")));
         w.set_cancel_prefix(ss(app.clearable_prefix(name).map(|p| p.display().to_string()).unwrap_or_default()));
     }
     w.set_cancel_open(app.cancel_ask.is_some());
@@ -733,7 +748,7 @@ fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
             let st = app.states.get(n);
             let saved = app.cfg.downloads.get(n);
             let pct = saved.filter(|p| p.full > 0).map_or(0, |p| p.done.min(p.full) * 100 / p.full);
-            let mut row = DlRow { section, slot, ..Default::default() };
+            let mut row = DlRow { section, slot, can_cancel: app.installs(n), ..Default::default() };
             match section {
                 0 => {
                     let value = download_progress(app, n, st).0;
@@ -828,7 +843,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
     } else if game.is_some_and(|n| app.folder_downloading(n)) {
         ("Downloading", false)
     } else if !installed {
-        ("Install", true)
+        (if game.is_some_and(|n| app.install_record(n)) { "Resume" } else { "Install" }, true)
     } else if can_update {
         ("Update", true)
     } else {
@@ -1516,15 +1531,27 @@ fn picked_game(win: &MainWindow) -> Option<&'static bnet_core::catalog::Entry> {
     bnet_core::catalog::CATALOG.iter().find(|e| e.name == win.get_inst_game().as_str())
 }
 
-/// Opens the add-game dialog on installing `product`.
-fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str, near: Option<std::path::PathBuf>) {
+/// Opens the install dialog for `name` when it is set up but not installed; false when there is nothing to ask.
+fn open_install(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, name: &str) -> bool {
+    let game = app.borrow().asks_install(name).then(|| app.borrow().cfg.games[name].clone());
+    let Some(game) = game else { return false };
+    let (product, near) = (game.product.clone(), Some(game.root.clone()));
+    open_add(app, win, m, &product, near, Some((name.to_string(), game)));
+    true
+}
+
+/// Opens the add-game dialog on installing `product`, for the set-up game `again` if there is one.
+fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str, near: Option<std::path::PathBuf>, again: Option<(String, bnet_core::config::Game)>) {
     use bnet_core::catalog::CATALOG;
     // A WoW flavor is installed as WoW; a product the catalog does not know leaves the first game chosen.
     let index = CATALOG.iter().position(|e| e.product == product).unwrap_or(0);
     let product = CATALOG[index].product;
     app.borrow_mut().add_open();
-    if let (Some(root), Some(form)) = (near, app.borrow_mut().add.as_mut()) {
-        form.sibling = Some((product.to_string(), root));
+    let region = app.borrow().cfg.settings_of(bnet_core::catalog::family_id(product)).region;
+    if let Some(form) = app.borrow_mut().add.as_mut() {
+        form.product = product.to_string();
+        form.sibling = near.map(|root| (product.to_string(), root));
+        form.set_up = again;
     }
     let a = app.borrow();
     let form = a.add.as_ref().expect("just opened");
@@ -1532,8 +1559,8 @@ fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str,
     set_vec(&m.imports, import_rows(&a));
     win.set_add_name(ss(""));
     win.set_add_root(ss(""));
-    let region = a.cfg.settings.region.clone();
-    win.set_add_region_index(region_index(&region));
+    win.set_inst_region_index(region_index(&region));
+    win.set_add_region_index(region_index(&a.cfg.settings.region));
     win.set_inst_faugus(ss(form.faugus.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
     refresh_products(win, m, Some(product));
     // Installing is the first choice; the chosen game is looked up right away.
@@ -1638,7 +1665,8 @@ fn show_prefix(win: &MainWindow, m: &Models, install: bool, path: Option<&std::p
 fn reset_inst_prefix(app: &App, win: &MainWindow, m: &Models) {
     let product = picked_game(win).map_or("", |e| e.product);
     win.set_inst_prefix_fixed(app.cfg.version_prefix(product).is_some());
-    show_prefix(win, m, true, app.cfg.default_prefix(product).as_deref());
+    let set_up = app.add.as_ref().and_then(|f| f.again()).and_then(|(_, g)| g.prefix.clone());
+    show_prefix(win, m, true, set_up.or_else(|| app.cfg.default_prefix(product)).as_deref());
 }
 
 /// The Wine prefix the install to add starts with, and whether it has to keep it. With several games, none decides for the others.
@@ -1918,26 +1946,47 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         let after = a.page_product();
         a.follow_version(before, after);
     });
-    on!(on_panel_action, |a, win, _product, name| {
-        let name = name.to_string();
-        // Close it, download it, or play; nothing while it closes
-        match a.states.get(&name) {
-            Some(st) if st.stopping => {}
-            Some(st) if st.running => a.stop_game(&name),
-            _ => match a.download_kind(&name) {
-                Some(kind) => a.start_now(&name, kind),
-                None => a.play(&name),
-            },
-        }
-    });
-    on!(on_primary_clicked, |a, win| {
-        if let Some(n) = a.selected.clone() {
-            match a.download_kind(&n) {
-                Some(kind) => a.start_now(&n, kind),
-                None => a.play(&n),
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_panel_action(move |_product, name| {
+            let Some(win) = weak.upgrade() else { return };
+            let n = name.to_string();
+            if open_install(&app, &win, &m, &n) {
+                return;
             }
-        }
-    });
+            {
+                let mut a = app.borrow_mut();
+                // Close it, download it, or play; nothing while it closes
+                match a.states.get(&n) {
+                    Some(st) if st.stopping => {}
+                    Some(st) if st.running => a.stop_game(&n),
+                    _ => match a.download_kind(&n) {
+                        Some(kind) => a.start_now(&n, kind),
+                        None => a.play(&n),
+                    },
+                }
+            }
+            sync(&app.borrow(), &win, &m);
+        });
+    }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_primary_clicked(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(n) = app.borrow().selected.clone() else { return };
+            if open_install(&app, &win, &m, &n) {
+                return;
+            }
+            {
+                let mut a = app.borrow_mut();
+                match a.download_kind(&n) {
+                    Some(kind) => a.start_now(&n, kind),
+                    None => a.play(&n),
+                }
+            }
+            sync(&app.borrow(), &win, &m);
+        });
+    }
     on!(on_scan_repair, |a, win| {
         if let Some(n) = a.selected.clone() {
             a.start_now(&n, bnet_core::config::DownloadKind::Repair);
@@ -1998,9 +2047,12 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         }
     });
     on!(on_cancel_update, |a, win| {
-        if let Some(n) = a.selected.clone().filter(|n| !a.ask_cancel(n, false)) {
-            a.pause(&n);
+        if let Some(n) = a.selected.clone() {
+            a.cancel(&n);
         }
+    });
+    on!(on_dl_cancel, |a, win, name| {
+        a.cancel(&name);
     });
     on!(on_pick_license, |a, win, v| {
         if let Some(n) = a.selected.clone() {
@@ -2177,7 +2229,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_add_game_open(move || {
             let Some(win) = weak.upgrade() else { return };
-            open_add(&app, &win, &m, "wow", None);
+            open_add(&app, &win, &m, "wow", None, None);
         });
     }
     {
@@ -2190,7 +2242,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).zip(a.page_product()).map(|(g, p)| (p, g.root.clone()))
             };
             let Some((product, near)) = near else { return };
-            open_add(&app, &win, &m, &product, Some(near));
+            open_add(&app, &win, &m, &product, Some(near), None);
         });
     }
     {
@@ -2201,14 +2253,14 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 let a = app.borrow();
                 a.selected.as_ref().and_then(|n| a.cfg.games.get(n)).map(|g| g.root.clone())
             };
-            open_add(&app, &win, &m, &product, near);
+            open_add(&app, &win, &m, &product, near, None);
         });
     }
     {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
         w.on_install_product(move |product| {
             let Some(win) = weak.upgrade() else { return };
-            open_add(&app, &win, &m, &product, None);
+            open_add(&app, &win, &m, &product, None, None);
         });
     }
     {
@@ -2359,7 +2411,9 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         w.on_inst_game_picked(move || {
             let Some(win) = weak.upgrade() else { return };
             let Some(e) = picked_game(&win) else { return };
-            let region = region_code(win.get_add_region_index());
+            // All versions of a game share one.
+            let region = app.borrow().cfg.settings_of(bnet_core::catalog::family_id(e.product)).region;
+            win.set_inst_region_index(region_index(&region));
             app.borrow_mut().fetch_install_info(e.product, &region);
             win.set_inst_busy(true);
             reset_inst_prefix(&app.borrow(), &win, &m);
@@ -2414,7 +2468,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let Some(win) = weak.upgrade() else { return };
             let Some(e) = picked_game(&win) else { return };
             let Some((locale, speech, skip)) = app.borrow().add.as_ref().map(|f| install_choice(f, &win, &m)) else { return };
-            let req = InstallRequest { product: e.product.to_string(), locale, speech, root: win.get_inst_dir().to_string(), region: region_code(win.get_add_region_index()), prefix: win.get_inst_prefix().to_string(), skip };
+            let req = InstallRequest { product: e.product.to_string(), locale, speech, root: win.get_inst_dir().to_string(), region: region_code(win.get_inst_region_index()), prefix: win.get_inst_prefix().to_string(), skip };
             let ok = app.borrow_mut().install_confirm(req);
             if ok {
                 app.borrow_mut().add = None;
@@ -2936,6 +2990,266 @@ mod tests {
             a.cfg.game_settings.clear();
         }
 
+        // Installing a game that is set up asks for its languages and parts, and cancelling ends the install.
+        {
+            let root = dir.join("again");
+            let game = bnet_core::config::Game { product: "fenris".into(), root: root.clone(), prefix: Some("/shared".into()), locale: Some("deDE".into()), env: [("MINE".to_string(), "1".to_string())].into(), ..crate::controller::account_game("us".into()) };
+            {
+                let mut a = app.borrow_mut();
+                a.cfg.games.insert("my-d4".into(), game);
+                a.cfg.apply_settings();
+                a.states.entry("my-d4".into()).or_default().check = Check::NotInstalled;
+                a.selected = Some("my-d4".into());
+            }
+            w.invoke_select_game("my-d4".into());
+            assert_eq!((w.get_primary_label().as_str(), w.get_show_cancel(), w.get_dl_available()), ("Install", false, 0));
+            w.invoke_primary_clicked();
+            assert!(w.get_add_open() && app.borrow().cfg.downloads.is_empty(), "it asks first");
+            let part = |id: &str, on| bnet_core::fresh::Package { id: id.into(), title: id.into(), tags: vec![id.into()], default_checked: on };
+            let info = bnet_core::fresh::ProductInfo { locales: vec!["enUS".into(), "deDE".into()], packages: vec![part("base", true), part("hires", false)], ..Default::default() };
+            {
+                let mut a = app.borrow_mut();
+                a.sender()(crate::controller::Msg::InstallInfo("fenris".into(), Ok((info, vec![("base".into(), 5), ("hires".into(), 5)]))));
+                a.drain();
+            }
+            w.invoke_select_game("my-d4".into());
+            assert_eq!((w.get_inst_locale_index(), w.get_inst_dir().as_str(), w.get_inst_prefix().as_str()), (1, root.to_str().unwrap(), "/shared"));
+            assert_eq!((region_code(w.get_inst_region_index()), region_code(w.get_add_region_index())), ("us".to_string(), app.borrow().cfg.settings.region.clone()));
+            w.set_inst_region_index(region_index("kr"));
+            w.invoke_inst_confirm();
+            {
+                let a = app.borrow();
+                let g = &a.cfg.games["my-d4"];
+                assert_eq!((a.cfg.games.len(), g.env["MINE"].as_str(), g.root.as_path()), (1, "1", root.as_path()), "{:?}", a.error);
+                assert_eq!(g.install.as_ref().unwrap().skip.as_deref(), Some(&["hires".to_string()][..]), "only what the game ticks itself");
+                assert_eq!(a.cfg.queue, ["my-d4"]);
+                assert_eq!((g.region.as_str(), a.cfg.game_settings["fenris"].region.as_str()), ("kr", "kr"), "it stays after a restart");
+            }
+            app.borrow_mut().pause("my-d4");
+            w.invoke_select_game("my-d4".into());
+            assert_eq!((w.get_primary_label().as_str(), w.get_show_cancel(), w.get_dl_available()), ("Resume", true, 1));
+            assert!(w.get_dl_rows().iter().any(|r| r.can_cancel));
+            w.invoke_primary_clicked();
+            assert!(!w.get_add_open() && app.borrow().cfg.queue == ["my-d4"], "a paused one goes on");
+            w.invoke_dl_cancel("my-d4".into());
+            assert!(app.borrow().cfg.queue.is_empty() && app.borrow().cfg.downloads.is_empty());
+            assert_eq!((w.get_primary_label().as_str(), w.get_show_cancel(), w.get_dl_available()), ("Install", false, 0));
+            // With a folder of its own it asks about the files. Keeping them ends the install too, and the next one asks about them again.
+            let prefix = dir.join("again-prefix");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(prefix.join("drive_c")).unwrap();
+            std::fs::write(root.join(".build.info"), "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0\neu|1||bb||0|tpr/x|h|s|tags||t|1.0||fenris\n").unwrap();
+            {
+                let mut a = app.borrow_mut();
+                let g = a.cfg.games.get_mut("my-d4").unwrap();
+                g.prefix = Some(prefix);
+                let c = g.install.as_mut().unwrap();
+                (c.own_folder, c.own_prefix, c.skip) = (true, true, Some(vec!["base".into()]));
+                a.enqueue("my-d4", bnet_core::config::DownloadKind::Install);
+                // Another version of the same game.
+                let other = bnet_core::config::Game { install: None, root: dir.join("other"), ..a.cfg.games["my-d4"].clone() };
+                a.cfg.games.insert("other".into(), other);
+            }
+            w.invoke_dl_cancel("my-d4".into());
+            assert!(w.get_cancel_open() && app.borrow().cfg.queue == ["my-d4"], "it asks first");
+            assert_eq!(w.get_cancel_entries(), ".build.info");
+            w.invoke_cancel_answer(false, false);
+            {
+                let mut a = app.borrow_mut();
+                // Its program is there already: still an install to start again, not an update.
+                a.sender()(crate::controller::Msg::NotInstalled("my-d4".into(), Some(String::new())));
+                a.drain();
+            }
+            assert!(!w.get_cancel_open() && app.borrow().cfg.queue.is_empty() && app.borrow().cfg.downloads.is_empty());
+            assert_eq!((w.get_primary_label().as_str(), w.get_show_cancel(), w.get_dl_available()), ("Install", false, 0));
+            w.invoke_primary_clicked();
+            {
+                let mut a = app.borrow_mut();
+                let info = bnet_core::fresh::ProductInfo { locales: vec!["enUS".into(), "deDE".into()], packages: vec![part("base", true), part("hires", false)], ..Default::default() };
+                a.sender()(crate::controller::Msg::InstallInfo("fenris".into(), Ok((info, vec![("base".into(), 5), ("hires".into(), 5)]))));
+                a.drain();
+            }
+            w.invoke_select_game("my-d4".into());
+            assert_eq!(w.get_inst_packages().iter().map(|p| p.checked).collect::<Vec<_>>(), [false, true], "as picked before");
+            {
+                // Picked in "Add a game" it is still the one that is set up.
+                let mut a = app.borrow_mut();
+                a.add.as_mut().unwrap().set_up = None;
+                let g = a.cfg.games.get_mut("my-d4").unwrap();
+                (g.locale, g.speech, g.installed_tags) = (None, None, Some("Windows deDE? text?:hires?".into()));
+                g.install.as_mut().unwrap().skip = None;
+            }
+            // Looking at another game changes nothing, and any version starts with the region they share.
+            for game in ["Diablo III", "Diablo IV"] {
+                w.set_inst_game(game.into());
+                w.invoke_inst_game_picked();
+            }
+            assert_eq!((region_code(w.get_inst_region_index()).as_str(), app.borrow().add.as_ref().unwrap().sibling_root()), ("kr", Some(root.as_path())));
+            {
+                let mut a = app.borrow_mut();
+                let info = bnet_core::fresh::ProductInfo { locales: vec!["enUS".into(), "deDE".into()], packages: vec![part("base", true), part("hires", false)], ..Default::default() };
+                a.sender()(crate::controller::Msg::InstallInfo("fenris".into(), Ok((info, vec![("base".into(), 5), ("hires".into(), 5)]))));
+                a.drain();
+            }
+            w.invoke_select_game("my-d4".into());
+            assert_eq!(w.get_inst_locale_index(), 1);
+            assert_eq!(w.get_inst_packages().iter().map(|p| p.checked).collect::<Vec<_>>(), [false, true], "as installed before");
+            w.set_inst_region_index(region_index("eu"));
+            // Meanwhile the files were deleted and the folder used for something else.
+            std::fs::rename(root.join(".build.info"), root.join("mine.txt")).unwrap();
+            w.invoke_inst_confirm();
+            {
+                let mut a = app.borrow_mut();
+                assert!(a.clearable("my-d4").is_empty() && a.clearable_prefix("my-d4").is_none(), "never offered for deletion");
+                assert_eq!(a.cfg.games["other"].region, "eu", "the versions of a game share the region at once");
+                a.cfg.games.remove("other");
+                let c = a.cfg.games.get_mut("my-d4").unwrap().install.as_mut().unwrap();
+                (c.own, c.own_prefix) = (vec![".build.info".into()], true);
+                a.cfg.games.get_mut("my-d4").unwrap().prefix = Some(dir.clone());
+                assert!(a.clearable_prefix("my-d4").is_none(), "the game's own folder lies in it");
+                a.cfg.games.get_mut("my-d4").unwrap().prefix = Some(dir.join("again-prefix"));
+                assert!(a.clearable_prefix("my-d4").is_some());
+            }
+            std::fs::rename(root.join("mine.txt"), root.join(".build.info")).unwrap();
+            w.invoke_dl_cancel("my-d4".into());
+            w.invoke_cancel_answer(false, false);
+            {
+                let mut a = app.borrow_mut();
+                assert!(a.cfg.games["my-d4"].install.as_ref().unwrap().cancelled);
+                a.sender()(crate::controller::Msg::NotInstalled("my-d4".into(), None));
+                a.drain();
+                assert!(!a.cfg.games["my-d4"].install.as_ref().unwrap().cancelled, "a program that turns up later is not from this install");
+            }
+            std::fs::remove_dir(dir.join("again-prefix/drive_c")).unwrap();
+            w.invoke_primary_clicked();
+            {
+                let mut a = app.borrow_mut();
+                let info = bnet_core::fresh::ProductInfo { locales: vec!["enUS".into(), "deDE".into()], ..Default::default() };
+                a.sender()(crate::controller::Msg::InstallInfo("fenris".into(), Ok((info, vec![]))));
+                a.drain();
+                // Picked in "Add a game" while its own install runs, it is not added a second time.
+                let set_up = a.add.as_mut().unwrap().set_up.take();
+                let req = crate::controller::InstallRequest { product: "fenris".into(), locale: "enUS".into(), speech: None, root: root.display().to_string(), region: "eu".into(), prefix: String::new(), skip: vec![] };
+                assert!(!a.install_confirm(req) && a.error.take().is_some_and(|e| e.contains("already")) && a.cfg.games.len() == 1);
+                a.add.as_mut().unwrap().set_up = set_up;
+            }
+            w.invoke_select_game("my-d4".into());
+            w.invoke_inst_confirm();
+            {
+                let mut a = app.borrow_mut();
+                assert!(a.cfg.queue == ["my-d4"], "{:?}", a.error);
+                assert!(a.clearable_prefix("my-d4").is_none(), "empty, but the game had it before");
+                a.cancel("my-d4");
+                assert_eq!(a.cancel_ask.as_ref().unwrap().2, [root.join(".build.info")], "kept files are offered again");
+                std::fs::create_dir(root.join("Data")).unwrap();
+                a.sender()(crate::controller::Msg::New("my-d4".into(), vec!["Data".into()]));
+                a.drain();
+                a.cancel_install(true, false);
+                assert_eq!(a.cancel_ask.take().unwrap().2, [root.join(".build.info"), root.join("Data")], "the list grew meanwhile, so it asks again");
+                assert!(root.join(".build.info").exists() && a.cfg.games.contains_key("my-d4"));
+
+                // Two versions install in one folder and both are deleted: all goes but what the user put there.
+                let both = dir.join("both");
+                std::fs::create_dir_all(both.join("Data")).unwrap();
+                std::fs::write(both.join("mine.txt"), "x").unwrap();
+                std::fs::copy(root.join(".build.info"), both.join(".build.info")).unwrap();
+                for (name, version, own) in [("one", "wow", vec![".build.info", "Data"]), ("two", "wowt", vec![])] {
+                    std::fs::create_dir_all(both.join(format!("_{name}_"))).unwrap();
+                    std::fs::write(both.join(format!("_{name}_/.flavor.info")), format!("Product Flavor!STRING:0\n{version}\n")).unwrap();
+                    let mut g = bnet_core::config::Game { product: version.into(), root: both.clone(), prefix: None, ..a.cfg.games["my-d4"].clone() };
+                    g.install.as_mut().unwrap().own = own.into_iter().map(String::from).collect();
+                    a.cfg.games.insert(name.into(), g);
+                    a.enqueue(name, bnet_core::config::DownloadKind::Install);
+                    a.sender()(crate::controller::Msg::New(name.into(), vec![format!("_{name}_")]));
+                }
+                let info = std::fs::read_to_string(both.join(".build.info")).unwrap();
+                std::fs::write(both.join(".build.info"), info.replace("fenris", "wow")).unwrap();
+                a.drain();
+                a.cancel("one");
+                assert_eq!(a.cancel_ask.take().unwrap().2, [both.join("_one_")]);
+                // The second one has begun, but has nothing there yet: what both use stays.
+                std::fs::rename(both.join("_two_"), dir.join("later")).unwrap();
+                a.cancel("one");
+                assert_eq!(a.cancel_ask.take().unwrap().2.len(), 3);
+                let st = a.states.entry("two".into()).or_default();
+                (st.updating, st.download_folder) = (Some(Default::default()), Some(crate::downloads::folder_key(&both)));
+                a.cancel("one");
+                assert_eq!(a.cancel_ask.take().unwrap().2, [both.join("_one_")]);
+                for (name, goes) in [("one", vec!["_one_"]), ("two", vec![".build.info", "Data", "_two_"])] {
+                    // From an earlier version of the launcher all in the folder counts as its own, but not what comes later.
+                    a.cfg.games.get_mut(name).unwrap().install.as_mut().unwrap().own_folder = name == "two";
+                    if name == "two" {
+                        std::fs::remove_file(both.join("mine.txt")).unwrap();
+                    }
+                    a.cancel(name);
+                    assert_eq!(a.cancel_ask.as_ref().unwrap().2, goes.iter().map(|n| both.join(n)).collect::<Vec<_>>());
+                    a.cancel_install(true, false);
+                    std::fs::write(both.join("mine.txt"), "x").unwrap();
+                    let start = std::time::Instant::now();
+                    while a.states.get(name).is_some_and(|s| s.updating.is_some()) {
+                        assert!(start.elapsed().as_secs() < 20, "never done");
+                        a.drain();
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    assert!(goes.iter().all(|n| !both.join(n).exists()) && !a.cfg.games.contains_key(name) && a.error.is_none());
+                    if name == "one" {
+                        assert!(both.join("Data").exists() && both.join(".build.info").exists(), "the second one is using them");
+                        let own = &a.cfg.games["two"].install.as_ref().unwrap().own;
+                        assert!([".build.info", "Data"].iter().all(|n| own.iter().any(|o| o == n)), "they go with the last one");
+                        a.states.remove("two");
+                        std::fs::rename(dir.join("later"), both.join("_two_")).unwrap();
+                    }
+                }
+                assert_eq!(std::fs::read_dir(&both).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>(), ["mine.txt"]);
+                a.sender()(crate::controller::Msg::UpdateDone("my-d4".into(), Ok(())));
+                a.sender()(crate::controller::Msg::Status("my-d4".into(), Err("offline".into()), String::new()));
+                a.drain();
+                assert!(a.cfg.games["my-d4"].install.is_none() && a.cfg.downloads.is_empty(), "installed, it is not to be cleared");
+                std::fs::remove_dir_all(&root).unwrap();
+            }
+            // An update only pauses: one that is kept up to date would start again.
+            let mut a = app.borrow_mut();
+            a.enqueue("my-d4", bnet_core::config::DownloadKind::Update);
+            a.cancel("my-d4");
+            assert!(a.cfg.downloads["my-d4"].held);
+            // So does the update of a version `.build.info` leaves out, which runs as an install.
+            for unlisted in [true, false] {
+                let st = a.states.get_mut("my-d4").unwrap();
+                let before = std::mem::replace(&mut st.check, Check::NotInstalled);
+                st.unlisted = unlisted;
+                a.cfg.games.get_mut("my-d4").unwrap().install = None;
+                a.enqueue("my-d4", bnet_core::config::DownloadKind::Install);
+                a.cancel("my-d4");
+                assert_eq!(a.cfg.downloads.get("my-d4").is_some_and(|p| p.held), unlisted, "an install ends, even without a saved choice");
+                a.states.get_mut("my-d4").unwrap().check = before;
+            }
+            // An install without a saved choice gets one when it starts, also while the folder is still being checked.
+            {
+                let g = a.cfg.games["my-d4"].clone();
+                a.states.get_mut("my-d4").unwrap().unlisted = true;
+                a.choice_for("my-d4", &g, bnet_core::config::DownloadKind::Update);
+                assert!(a.cfg.games["my-d4"].install.is_none());
+                let choice = a.choice_for("my-d4", &g, bnet_core::config::DownloadKind::Install);
+                assert_eq!(a.cfg.games["my-d4"].install.as_ref().map(|c| &c.locale), Some(&choice.locale));
+                a.cfg.games.get_mut("my-d4").unwrap().install = None;
+                a.states.get_mut("my-d4").unwrap().unlisted = false;
+            }
+            // The game was deleted while its update was paused: nothing is left to go on with.
+            a.enqueue("my-d4", bnet_core::config::DownloadKind::Update);
+            a.pause("my-d4");
+            assert!(a.available().contains(&"my-d4".to_string()));
+            // Not taken along by "Start all", also if its drive may only be missing.
+            a.states.get_mut("my-d4").unwrap().check = Check::NotInstalled;
+            assert!(a.asks_install("my-d4") && a.available().is_empty());
+            a.sender()(crate::controller::Msg::NotInstalled("my-d4".into(), None));
+            a.drain();
+            assert!(a.cfg.downloads.is_empty());
+            a.cfg.games.clear();
+            a.cfg.game_settings.clear();
+            a.states.remove("my-d4");
+            a.selected = None;
+        }
+
         // The Wine prefix of a new game: its own, one that is there, or any folder. Versions of a game share one.
         {
             let game = |product: &str, prefix: &str| bnet_core::config::Game { product: product.into(), prefix: Some(prefix.into()), ..crate::controller::account_game("eu".into()) };
@@ -3110,7 +3424,7 @@ mod tests {
             tell(offer(true));
             assert!(app.borrow().cfg.downloads.is_empty(), "the update of a version without its entry ends as well");
             tell(offer(false));
-            let choice = bnet_core::config::InstallChoice { locale: "deDE".into(), speech: None, skip: None, own_folder: true, own_prefix: false };
+            let choice = bnet_core::config::InstallChoice { locale: "deDE".into(), speech: None, skip: None, own_folder: true, own: vec![], own_prefix: false, cancelled: false };
             app.borrow_mut().cfg.games.get_mut("beta").unwrap().install = Some(choice);
             queue(bnet_core::config::DownloadKind::Install);
             tell(offer(true));

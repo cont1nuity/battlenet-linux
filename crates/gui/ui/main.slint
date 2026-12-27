@@ -785,6 +785,8 @@ export component MainWindow inherits Window {
     in property <bool> cancel-open;
     in property <string> cancel-title;
     in property <string> cancel-folder;
+    // what deleting takes from that folder
+    in property <string> cancel-entries;
     in property <bool> cancel-removes;
     // the Wine prefix made for that install; empty when there is none that may go
     in property <string> cancel-prefix;
@@ -841,6 +843,7 @@ export component MainWindow inherits Window {
     callback dl-enqueue(string);
     // stops a running download, or takes a waiting one out of the queue
     callback dl-pause(string);
+    callback dl-cancel(string);
     callback dl-pause-all();
     callback dl-start-all();
     callback dl-move(string, int);
@@ -880,6 +883,7 @@ export component MainWindow inherits Window {
     in-out property <string> add-name;
     in-out property <string> add-root;
     in-out property <int> add-region-index: 1;
+    in-out property <int> inst-region-index: 1;
     in property <[string]> add-prefixes;
     // of the game to install, and of the install to add; empty: a new one
     in-out property <string> inst-prefix;
@@ -1601,7 +1605,7 @@ export component MainWindow inherits Window {
                         Field { label: "Game"; SearchCombo { model: root.inst-games; current-value: root.inst-game; search(t) => { root.inst-game-search(t); } selected(v) => { root.inst-game = v; root.inst-game-picked(); } } }
                         Field { label: root.inst-own-speech ? "Text language" : "Language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-locale-index; enabled: root.inst-locales.length > 0; selected(v) => { root.inst-changed(); } } }
                         if root.inst-own-speech: Field { label: "Spoken language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-speech-index; enabled: root.inst-locales.length > 0; selected(v) => { root.inst-changed(); } } }
-                        Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; selected(v) => { root.inst-changed(); } } }
+                        Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.inst-region-index; selected(v) => { root.inst-changed(); } } }
                         Field { label: "Install folder"; Input { text <=> root.inst-dir; edited(t) => { root.inst-changed(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(0); } } }
                         PrefixField { choices: root.add-prefixes; index <=> root.inst-prefix-index; folder <=> root.inst-prefix; fixed: root.inst-prefix-fixed; picked => { root.add-prefix-picked(true); } browse => { root.browse(5); } }
                         for p[i] in root.inst-packages: Field {
@@ -1717,16 +1721,23 @@ export component MainWindow inherits Window {
     // ===== cancelling an install =====
     if root.cancel-live: Dialog {
         open: root.cancel-open; faded-out => { root.cancel-live = false; }
-        heading: "Cancel install"; dialog-width: 540px; dialog-height: 150px + (root.cancel-prefix != "" ? 200px : 130px) * Fonts.scale; close-outside: true;
+        heading: "Cancel install"; dialog-width: 540px; dialog-height: 150px + (root.cancel-prefix != "" ? 270px : 200px) * Fonts.scale; close-outside: true;
         closed => { root.cancel-dismiss(); }
         VerticalLayout {
             padding: 22px; spacing: 12px;
             Text { text: "Delete what " + root.cancel-title + " has downloaded so far?"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; wrap: word-wrap; }
-            Text { text: "Deleting removes the folder " + root.cancel-folder + " and takes the game out of the launcher."; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
-            Text { text: root.cancel-removes ? "Keeping the files only removes the game from the launcher." : "Keeping the files pauses the install, and it can go on later."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            Text { text: "Deleting takes the game out of the launcher and removes what the install put in " + root.cancel-folder + ":"; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start; padding-right: 14px;
+                    Text { text: root.cancel-entries; color: P.text; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                }
+            }
+            Text { text: "Anything else in that folder stays, such as data other versions need, and so do settings, addons, fonts and screenshots."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            Text { text: root.cancel-removes ? "Keeping the files only removes the game from the launcher." : "Keeping the files also ends the install. Installing the game again later uses them."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
             if root.cancel-prefix != "": CheckBox { text: "When deleting, delete its Wine prefix too"; checked <=> root.cancel-prefix-too; }
             if root.cancel-prefix != "": Text { text: root.cancel-prefix; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
-            Rectangle { vertical-stretch: 1; }
             HorizontalLayout {
                 spacing: 10px; alignment: end;
                 Btn { text: "Back"; width: 90px * Fonts.scale; clicked => { root.cancel-dismiss(); } }
@@ -1782,6 +1793,11 @@ export component MainWindow inherits Window {
         enqueue(n) => { root.dl-enqueue(n); }
         dequeue(n) => { root.dl-pause(n); }
         pause(n) => { root.dl-pause(n); }
+        cancel(n) => {
+            root.dl-cancel(n);
+            // The question would open below the panel.
+            if (root.cancel-open) { root.dl-open = false; }
+        }
         pause-all => { root.dl-pause-all(); }
         start-all => { root.dl-start-all(); }
         open(n) => { root.dl-open = false; root.nav-page = 0; root.select-game(n); }

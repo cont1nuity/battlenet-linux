@@ -223,7 +223,7 @@ async fn main() -> Result<()> {
                 std::fs::create_dir_all(&prefix)?;
             }
             let prefix = Some(prefix);
-            let choice = bnet_core::config::InstallChoice { locale, speech: None, skip: Some(skip), own_folder: false, own_prefix: false };
+            let choice = bnet_core::config::InstallChoice { locale, speech: None, skip: Some(skip), own_folder: false, own: vec![], own_prefix: false, cancelled: false };
             let game = bnet_core::fresh::new_game(&product, &root, &region, prefix, &info, choice.clone());
             let opts = update::Options { dry_run, force: true, concurrency: jobs, cancel: Default::default(), limiter: bnet_core::throttle::RateLimiter::new(limit_kbps * 1024) };
             bnet_core::fresh::install(&game, &choice, &opts, &update::stderr_reporter).await?;

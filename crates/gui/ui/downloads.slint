@@ -20,6 +20,8 @@ export struct DlRow {
     disk: string,
     written: string,
     error: string,
+    // an install, which can be ended for good
+    can-cancel: bool,
 }
 
 /// The top bar's download button, with the number of downloads running and queued. While something downloads the
@@ -106,6 +108,7 @@ component DlCard inherits Rectangle {
     callback enqueue;
     callback dequeue;
     callback pause;
+    callback cancel;
     callback open;
     // where its section and slot put it
     in property <length> rest-y;
@@ -155,6 +158,7 @@ component DlCard inherits Rectangle {
                     }
                 }
                 IconBtn { icon: @image-url("pause.svg"); label: "Pause"; clicked => { root.pause(); } }
+                if root.game.can-cancel: IconBtn { icon: @image-url("cancel.svg"); label: "Cancel the install"; clicked => { root.cancel(); } }
             }
             Text { text: root.game.eta; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
             HorizontalLayout {
@@ -191,6 +195,7 @@ component DlCard inherits Rectangle {
             IconBtn { icon: @image-url("download.svg"); label: "Start now"; clicked => { root.start-now(); } }
             if root.game.section == 1: IconBtn { icon: @image-url("queue-remove.svg"); label: "Remove from the queue"; clicked => { root.dequeue(); } }
             if root.game.section == 2 && root.can-queue: IconBtn { icon: @image-url("queue-add.svg"); label: "Add to the queue"; clicked => { root.enqueue(); } }
+            if root.game.can-cancel: IconBtn { icon: @image-url("cancel.svg"); label: "Cancel the install"; clicked => { root.cancel(); } }
         }
     }
 }
@@ -209,6 +214,7 @@ export component DownloadPanel inherits Rectangle {
     callback enqueue(string);
     callback dequeue(string);
     callback pause(string);
+    callback cancel(string);
     callback pause-all();
     callback start-all();
     callback open(string);
@@ -338,6 +344,7 @@ export component DownloadPanel inherits Rectangle {
                     enqueue => { root.enqueue(r.name); }
                     dequeue => { root.dequeue(r.name); }
                     pause => { root.pause(r.name); }
+                    cancel => { root.cancel(r.name); }
                     open => { root.open(r.name); }
                 }
             }

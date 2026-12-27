@@ -368,19 +368,42 @@ pub struct InstallChoice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech: Option<String>,
     /// Optional packages left out; `None` if nobody chose, which goes by what was installed or what the game ticks itself.
-    /// Only a choice is saved, and older versions left the field out when everything was ticked.
-    #[serde(default = "all_ticked", skip_serializing_if = "Option::is_none")]
+    #[serde(flatten, with = "skipped")]
     pub skip: Option<Vec<String>>,
-    /// The folder was empty when the install started, so all in it came from the install.
-    #[serde(default)]
+    /// Saved by versions without `own`: the folder was empty when the install started, so all in it came from the install.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_folder: bool,
+    /// The names of what the install made in the folder. Only that may be deleted when it is cancelled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own: Vec<String>,
     /// The launcher made the Wine prefix for this install.
     #[serde(default)]
     pub own_prefix: bool,
+    /// Ended by the user, with what it had downloaded kept. It looks like an old version if its program is there already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
-fn all_ticked() -> Option<Vec<String>> {
-    Some(vec![])
+/// Saves that nobody chose as `unasked`: older versions left `skip` out when everything was ticked.
+mod skipped {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Saved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unasked: bool,
+    }
+
+    pub fn serialize<S: Serializer>(skip: &Option<Vec<String>>, s: S) -> Result<S::Ok, S::Error> {
+        Saved { skip: skip.clone(), unasked: skip.is_none() }.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+        let saved = Saved::deserialize(d)?;
+        Ok((!saved.unasked).then(|| saved.skip.unwrap_or_default()))
+    }
 }
 
 fn default_region() -> String {
@@ -781,7 +804,8 @@ mod tests {
     fn an_install_an_older_version_saved_with_everything_ticked_goes_on_that_way() {
         let old: InstallChoice = toml::from_str("locale = \"enUS\"").unwrap();
         assert_eq!(old.skip, Some(vec![]));
-        for c in [InstallChoice { skip: Some(vec!["hd".into()]), ..old.clone() }, old] {
+        let own = vec!["Data".into()];
+        for c in [InstallChoice { skip: Some(vec!["hd".into()]), ..old.clone() }, InstallChoice { skip: None, own, ..old.clone() }, old] {
             assert_eq!(toml::from_str::<InstallChoice>(&toml::to_string(&c).unwrap()).unwrap(), c);
         }
     }
@@ -789,7 +813,7 @@ mod tests {
     #[test]
     fn a_prefix_set_during_an_install_is_not_the_one_made_for_it() {
         let mut c = Config::default();
-        let choice = InstallChoice { locale: "enUS".into(), speech: None, skip: Some(vec![]), own_folder: false, own_prefix: true };
+        let choice = InstallChoice { locale: "enUS".into(), speech: None, skip: Some(vec![]), own_folder: false, own: vec![], own_prefix: true, cancelled: false };
         c.games.insert("w3".into(), Game { install: Some(choice), ..game("w3", Some("/made")) });
         c.apply_settings();
         let own = |c: &Config| c.games["w3"].install.as_ref().unwrap().own_prefix;
