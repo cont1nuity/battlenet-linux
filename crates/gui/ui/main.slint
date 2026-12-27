@@ -1,5 +1,5 @@
 import { CheckBox, SpinBox, ComboBox, Slider, TextEdit, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
-import { Input, P, Fonts, Motion, Menu, Link, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, CogButton, FadeImage, UpCombo, MenuItem, CheckItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
+import { Input, P, Fonts, Motion, Menu, Link, FadeIn, FocusCtl, ResizeEdges, Btn, WinButton, GearButton, FriendsButton, GiftButton, Chevron, Tile, CogButton, FadeImage, UpCombo, SearchCombo, MenuItem, CheckItem, Progress, HelpTip, HelpItem, NavTab } from "widgets.slint";
 import { FriendsPanel, Social, FriendRow, ChatMsg, MenuLayer, TipLayer } from "social.slint";
 import { ChatsWindow } from "chats.slint";
 import { DlRow, DownloadButton, DownloadPanel } from "downloads.slint";
@@ -849,7 +849,7 @@ export component MainWindow inherits Window {
     // 0 install a game, 1 add an existing install
     in-out property <int> add-mode;
     in property <[string]> inst-games;
-    in-out property <int> inst-game-index;
+    in-out property <string> inst-game;
     in property <[string]> inst-locales;
     in-out property <int> inst-locale-index;
     in-out property <int> inst-speech-index;
@@ -859,7 +859,8 @@ export component MainWindow inherits Window {
     in-out property <string> inst-faugus;
     in property <[PackageRow]> inst-packages;
     in property <bool> inst-busy;
-    callback inst-game-picked(int);
+    callback inst-game-search(string);
+    callback inst-game-picked();
     callback inst-package-toggled(int);
     in property <string> inst-size;
     in property <bool> inst-size-bad;
@@ -1595,7 +1596,7 @@ export component MainWindow inherits Window {
                         spacing: 10px; padding-right: 14px; alignment: start;
                         if root.inst-faugus != "" && !root.inst-prefix-fixed: Text { text: "Faugus has a Battle.net folder"; color: P.weak; font-size: 13px * Fonts.scale; }
                         if root.inst-faugus != "" && !root.inst-prefix-fixed: Btn { text: root.inst-faugus; height: 30px; font-size: 13px * Fonts.scale; clicked => { root.inst-use-faugus(); } }
-                        Field { label: "Game"; ComboBox { model: root.inst-games; current-index <=> root.inst-game-index; selected(v) => { root.inst-game-picked(self.current-index); } } }
+                        Field { label: "Game"; SearchCombo { model: root.inst-games; current-value: root.inst-game; search(t) => { root.inst-game-search(t); } selected(v) => { root.inst-game = v; root.inst-game-picked(); } } }
                         Field { label: root.inst-own-speech ? "Text language" : "Language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-locale-index; enabled: root.inst-locales.length > 0; selected(v) => { root.inst-changed(); } } }
                         if root.inst-own-speech: Field { label: "Spoken language"; ComboBox { width: 200px; model: root.inst-locales; current-index <=> root.inst-speech-index; enabled: root.inst-locales.length > 0; selected(v) => { root.inst-changed(); } } }
                         Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.add-region-index; selected(v) => { root.inst-changed(); } } }

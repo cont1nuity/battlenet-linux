@@ -538,3 +538,64 @@ export component Input inherits Rectangle {
         animate x, width { duration: Motion.medium; easing: ease-out; }
     }
 }
+
+/// A drop-down for a long list, with a field above the choices to search them. `model` holds the ones that match.
+export component SearchCombo inherits Rectangle {
+    in property <[string]> model;
+    in property <string> current-value;
+    // The words changed; `model` is to follow.
+    callback search(string);
+    callback selected(string);
+    // Drawn like the standard drop-downs, which it stands among.
+    height: 32px; border-radius: 3px; horizontal-stretch: 1;
+    border-width: 1px; border-color: fs.has-focus ? P.accent : #3a3f4a;
+    background: ta.has-hover ? #2c3442 : #222833;
+    animate background { duration: Motion.quick; }
+    accessible-role: combobox;
+    accessible-value: root.current-value;
+    accessible-action-default => { root.open(); }
+    // how many choices there are without a search
+    property <int> all;
+    function open() { root.search(""); root.all = root.model.length; list.show(); }
+    function pick(value: string) { list.close(); root.selected(value); }
+    fs := FocusScope {
+        key-pressed(e) => {
+            // Held down, the Enter that chose a game would open the list again.
+            if !e.repeat && (e.text == Key.Return || e.text == Key.DownArrow) { root.open(); return accept; }
+            return reject;
+        }
+    }
+    Text { x: 12px; width: parent.width - 42px; text: root.current-value; color: P.text; font-size: 14px * Fonts.scale; vertical-alignment: center; overflow: elide; }
+    Chevron { x: parent.width - 24px; y: (parent.height - self.height) / 2; tint: P.text; }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { fs.focus(); root.open(); } }
+    list := PopupWindow {
+        x: 0; y: root.height + 4px; width: root.width; height: 360px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: #1b202a; border-radius: 4px; border-width: 1px; border-color: P.line;
+            VerticalLayout {
+                padding: 6px; spacing: 6px;
+                words := Input {
+                    placeholder-text: "Search";
+                    init => { self.focus(); }
+                    edited(t) => { root.search(t); choices.content-y = 0; }
+                    // Enter takes the first match, and changes nothing without a search.
+                    accepted(t) => { if root.model.length == root.all { list.close(); } else if root.model.length > 0 { root.pick(root.model[0]); } }
+                }
+                choices := ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start;
+                        for name[i] in root.model: MenuItem {
+                            text: name; text-color: name == root.current-value ? P.accent : P.text;
+                            // The list opens at the chosen one.
+                            init => { if name == root.current-value && root.model.length == root.all { choices.content-y = -Math.clamp(i * self.height - 120px, 0px, max(0px, root.model.length * self.height - 300px)); } }
+                            clicked => { root.pick(name); }
+                        }
+                        if root.model.length == 0: Text { text: "No match"; color: P.weak; font-size: 14px * Fonts.scale; }
+                    }
+                }
+            }
+        }
+    }
+}
