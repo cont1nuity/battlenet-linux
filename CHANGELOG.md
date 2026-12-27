@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3
+
+- Give each new game its own Wine prefix, or the one you choose
+- Order the games in the library by drag and drop
+- Search the list of games when installing one
+- Move through the list of games with the arrow keys, and forget a deleted Wine prefix
+- Show only the games you own under My Games, and every game under All Games
+
 ## 0.2.2
 
 Maintenance release.
