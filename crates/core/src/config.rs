@@ -562,8 +562,26 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        if Self::load(path).is_err() {
+            Self::keep_unreadable(path)?;
+        }
+        // A link stays one, also while the drive it points to is not mounted: then this fails.
+        let target = if path.is_symlink() { path.canonicalize()? } else { path.into() };
+        crate::update::write_replace(&target, toml::to_string_pretty(self)?.as_bytes())?;
         Ok(())
+    }
+
+    /// Copies settings that cannot be read to a free name beside them: they may still hold every game.
+    pub fn keep_unreadable(path: &Path) -> Result<PathBuf> {
+        let old = std::fs::read(path)?;
+        let free = |p: &PathBuf| std::fs::read(p).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |kept| kept == old);
+        let kept = (1..).map(|n| path.with_extension(format!("unreadable-{n}.toml"))).find(free).context("no free name")?;
+        if !kept.exists() {
+            // On the disk before the defaults replace the original, for a power cut in between.
+            let copied = std::fs::copy(path, &kept).and_then(|_| std::fs::File::open(&kept)?.sync_all());
+            copied.inspect_err(|_| _ = std::fs::remove_file(&kept)).context("keeping the settings that cannot be read")?;
+        }
+        Ok(kept)
     }
 
     /// Picks `name`, or the only configured game when `name` is None.
@@ -800,6 +818,29 @@ mod tests {
         let off: Config = toml::from_str("[settings]\nshow_news = false\n").unwrap();
         assert!(off.settings.show_shop && !off.settings.show_news);
         assert_eq!((old.settings.interface_text_percent, old.settings.chat_text_percent), (100, 100), "text sizes default to the current look");
+    }
+
+    #[test]
+    fn saving_never_loses_the_old_settings() {
+        use std::{io::Read, os::unix::fs::PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let (file, link) = (d.path().join("dotfiles.toml"), d.path().join("config.toml"));
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(Config::default().save(&link).is_err() && link.is_symlink(), "its drive is not mounted yet");
+        for (n, broken) in [(1, "region = [first"), (2, "region = [second")] {
+            std::fs::write(&file, broken).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut old = std::fs::File::open(&file).unwrap();
+            Config::default().save(&link).unwrap();
+            assert_eq!(std::fs::read_to_string(d.path().join(format!("config.unreadable-{n}.toml"))).unwrap(), broken);
+            assert!(Config::load(&file).is_ok() && link.is_symlink());
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            // The old file was not written into, so a crash halfway leaves it whole.
+            let mut text = String::new();
+            old.read_to_string(&mut text).unwrap();
+            assert_eq!(text, broken);
+        }
+        assert_eq!(d.path().read_dir().unwrap().count(), 4, "one copy of each, and nothing else is left behind");
     }
 
     #[test]
