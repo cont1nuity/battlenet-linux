@@ -632,6 +632,7 @@ export component MainWindow inherits Window {
     in property <string> account-notice;
     in property <int> account-notice-kind;
     in property <string> gametime-text;
+    in property <int> lib-mine;
     in property <int> lib-all;
     in property <int> lib-installed;
     in property <int> lib-favorites;
@@ -1200,12 +1201,13 @@ export component MainWindow inherits Window {
                                 height: 50px;
                                 HorizontalLayout {
                                     padding-left: 8px; padding-right: 16px; spacing: 0px;
-                                    LibTab { text: "My Games"; count: root.lib-all; active: root.lib-filter == 0; clicked => { root.set-lib-filter(0); } }
+                                    LibTab { text: "My Games"; count: root.lib-mine; active: root.lib-filter == 0; clicked => { root.set-lib-filter(0); } }
                                     LibTab { text: "Installed"; count: root.lib-installed; active: root.lib-filter == 1; clicked => { root.set-lib-filter(1); } }
                                     LibTab { text: "Favorites"; count: root.lib-favorites; active: root.lib-filter == 2; clicked => { root.set-lib-filter(2); } }
+                                    LibTab { text: "All Games"; count: root.lib-all; active: root.lib-filter == 3; clicked => { root.set-lib-filter(3); } }
                                     Rectangle { horizontal-stretch: 1; }
                                     Input {
-                                        y: 8px; height: 34px; width: 200px;
+                                        y: 8px; height: 34px; min-width: 80px; preferred-width: 200px; max-width: 200px;
                                         placeholder-text: "Search games";
                                         edited(t) => { root.lib-search-changed(t); }
                                     }

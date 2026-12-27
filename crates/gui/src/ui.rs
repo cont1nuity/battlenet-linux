@@ -412,15 +412,16 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     set_vec(&m.favorites, app.cfg.settings.favorites.iter().filter(|n| app.cfg.games.contains_key(*n)).map(game_row).collect());
     w.set_selected(if app.selected.as_ref().is_some_and(|n| app.cfg.games.contains_key(n)) { 0 } else { -1 });
 
-    // The library: every game that can be installed, and any other game that is set up here.
+    // The library. "My Games" is what the account has, as far as that is known, and any other game that is set up here.
     {
         use bnet_core::catalog::{family_id, family_name};
         let fams = app.library_families();
         let search = app.lib_search.trim().to_lowercase();
-        let (mut n_all, mut n_installed, mut n_fav) = (0, 0, 0);
+        let (mut n_mine, mut n_installed, mut n_fav) = (0, 0, 0);
         let mut rows = Vec::new();
         for fam in &fams {
             let members: Vec<&String> = ordered.iter().filter(|n| family_id(&app.cfg.games[*n].product) == fam).collect();
+            let mine = !members.is_empty() || !app.cfg.settings.not_owned.contains(fam);
             let installed: Vec<&String> = members.iter().copied().filter(|n| !matches!(app.states.get(*n).map(|s| &s.check), Some(Check::NotInstalled))).collect();
             let lead = installed.first().or(members.first()).copied();
             let title = match lead {
@@ -446,13 +447,14 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
                 .or_else(|| app.icons.get(&format!("web:{fam}")));
             let art = app.icons.get(&format!("card:{fam}"));
             let favorite = lead.is_some_and(|n| app.cfg.settings.favorites.contains(n));
-            n_all += 1;
+            n_mine += usize::from(mine);
             n_installed += usize::from(!installed.is_empty());
             n_fav += usize::from(favorite);
             let keep = match app.lib_filter {
                 1 => !installed.is_empty(),
                 2 => favorite,
-                _ => true,
+                3 => true,
+                _ => mine,
             };
             if keep && (search.is_empty() || title.to_lowercase().contains(&search)) {
                 rows.push(LibRow {
@@ -474,7 +476,8 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             }
         }
         set_vec(&m.library, rows);
-        w.set_lib_all(n_all);
+        w.set_lib_mine(n_mine as i32);
+        w.set_lib_all(fams.len() as i32);
         w.set_lib_installed(n_installed as i32);
         w.set_lib_favorites(n_fav as i32);
         w.set_lib_filter(app.lib_filter);
@@ -3025,6 +3028,35 @@ mod tests {
             (a.add, a.cfg.settings.prefix, a.selected) = (None, None, None);
             a.cfg.games.clear();
             a.cfg.game_settings.clear();
+        }
+
+        // A game the account does not have is under "All Games" only, until another account may have it.
+        {
+            use bnet_core::social::{Event, Possessions};
+            let families = bnet_core::catalog::families();
+            let count = |filter| {
+                w.invoke_set_lib_filter(filter);
+                assert_eq!(w.get_lib_all(), families.len() as i32);
+                (families.len() - w.get_library().row_count(), families.len() as i32 - w.get_lib_mine())
+            };
+            let tell = |m| {
+                app.borrow().sender()(m);
+                app.borrow_mut().drain();
+            };
+            let rules = |license: u32| serde_json::json!({"X": {"run_each_rule": [{"match": {"license_id": license}, "actions": [{"add_product": {"product_id": {"type": "retail"}}}]}]}});
+            let run = app.borrow().social_run;
+            let has = |licenses: &[u64]| crate::controller::Msg::Social(run, Event::Possessions(Ok(Possessions { licenses: licenses.iter().copied().collect(), ..Default::default() })));
+            tell(crate::controller::Msg::Rules(families[0].into(), rules(7)));
+            assert_eq!(count(0), (0, 0), "what the account has is not known yet");
+            tell(has(&[1]));
+            assert_eq!((count(0), count(3)), ((1, 1), (0, 1)));
+            tell(crate::controller::Msg::Social(run, Event::Possessions(Err("no".into()))));
+            assert_eq!(count(0), (1, 1), "no answer changes nothing");
+            tell(has(&[1, 7]));
+            assert_eq!(count(0), (0, 0), "bought");
+            tell(has(&[1]));
+            app.borrow_mut().drop_social();
+            assert_eq!(count(0), (0, 0), "logged out");
         }
 
         // A moved game takes the place of the one it was dropped on, with games hidden between them too.

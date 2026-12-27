@@ -56,6 +56,8 @@ pub(crate) enum Msg {
     WebFrame,
     /// What the product database says about the upgrade of a version (none when it has none).
     Upgrade(String, Option<crate::official::Upgrade>),
+    /// What the product database says about who has a game.
+    Rules(String, serde_json::Value),
     AppRelease(Result<Option<crate::selfupdate::Release>, String>),
     AppProgress(u8),
     AppInstalled(Result<(), String>),
@@ -301,13 +303,13 @@ pub(crate) struct App {
     /// Credentials for the chat connection are being prepared.
     pub(crate) social_busy: bool,
     /// Counts up when a connection is dropped: what it still sends is not about the next one.
-    social_run: u32,
+    pub(crate) social_run: u32,
     pub(crate) chat_filter: String,
     pub(crate) pop_filter: String,
     /// Games waiting for the chat connection to make their login token: name, the game's program code, since when, why.
     pub(crate) token_wait: Vec<(String, u64, Instant, Wanted)>,
     /// Sidebar groups folded shut.
-    /// The library on the Games tab: 0 everything, 1 installed, 2 favorites; and the words it is searched for.
+    /// The library on the Games tab: 0 the account's, 1 installed, 2 favorites, 3 everything; and the words it is searched for.
     pub(crate) lib_filter: i32,
     pub(crate) lib_search: String,
     /// A version of the selected game's family that is not set up: (the selected game, the version's product). Its page
@@ -374,6 +376,9 @@ pub(crate) struct App {
     gifts_busy: bool,
     /// The expansion to offer for versions that have one, by product.
     pub(crate) upgrades: HashMap<String, crate::official::Upgrade>,
+    /// Who has which game, by the first product of its family, and what the account has, once the service said it.
+    rules: HashMap<String, serde_json::Value>,
+    possessions: Option<social::Possessions>,
     pub(crate) app_update: AppUpdate,
     /// The window about the launcher's update is open, and the result of a check the user asked for is awaited.
     pub(crate) update_popup: bool,
@@ -661,6 +666,8 @@ impl App {
             gifts_due: None,
             gifts_busy: false,
             upgrades: HashMap::new(),
+            rules: HashMap::new(),
+            possessions: None,
             app_update: AppUpdate::Idle,
             update_popup: false,
             update_manual: false,
@@ -865,6 +872,9 @@ impl App {
                         let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
                         for (product, want) in jobs {
                             let art = crate::official::fetch(&client, &product, want).await;
+                            if let Some(rules) = art.rules {
+                                send(Msg::Rules(product.clone(), rules));
+                            }
                             if want.card {
                                 send(Msg::Icon(format!("card:{product}"), art.card));
                             }
@@ -1685,6 +1695,7 @@ impl App {
                     // The account's own login: no game is involved.
                     Ok(()) if n.is_empty() => {
                         self.login = None;
+                        self.forget_owned();
                         self.start_social();
                         self.chat.dirty = true;
                     }
@@ -1702,6 +1713,10 @@ impl App {
                         self.start_lookup(&n);
                         self.refresh_account(&n);
                         if self.account(&n).is_some() {
+                            // Without chat nobody knows whose login this is: what the account owns is asked again.
+                            if !matches!(self.chat.link, crate::chat::Link::Online) {
+                                self.forget_owned();
+                            }
                             self.start_social();
                         } else {
                             // Logged out: one login covers chat too.
@@ -1777,6 +1792,10 @@ impl App {
                         self.upgrades.remove(&product);
                     }
                 },
+                Msg::Rules(family, rules) => {
+                    self.rules.insert(family, rules);
+                    self.mark_owned();
+                }
                 Msg::WebFrame => {
                     if let (Some(crate::web::Screen::Pixels(p)), Some(w)) = (self.web.as_ref().map(|w| &w.presenter), self.win.upgrade())
                         && let Some(img) = p.take()
@@ -1968,6 +1987,7 @@ impl App {
                     if matches!(e, social::Event::Online { .. }) {
                         self.diag_due = Some(Instant::now() + Duration::from_secs(25));
                         self.gifts_due = Some(Instant::now() + Duration::from_secs(2));
+                        self.chat_send(social::Command::Possessions);
                         // A page opened before the sign-in was possible starts again, now signed in.
                         if self.web.is_some() && !self.web_has_ticket {
                             self.forget_web();
@@ -1979,6 +1999,16 @@ impl App {
                             login::note_chat(&format!("account status of {id}: {m}"));
                         }
                         self.account_status.insert(*id, status.clone());
+                    }
+                    if let social::Event::Possessions(p) = &e {
+                        match p {
+                            Ok(p) => {
+                                self.possessions = Some(p.clone());
+                                self.mark_owned();
+                                login::note_chat(&format!("the account has {} licenses and {} games with accounts; not in the library: {}", p.licenses.len(), p.programs.len(), self.cfg.settings.not_owned.iter().cloned().collect::<Vec<_>>().join(" ")));
+                            }
+                            Err(m) => login::note_chat(&format!("the account's games are unknown: {m}")),
+                        }
                     }
                     chat_log(&e);
                     if let social::Event::Whisper(m) = &e
@@ -2805,13 +2835,22 @@ impl App {
         login::chat_login_saved(&self.cfg.settings.region)
     }
 
-    fn drop_social(&mut self) {
+    pub(crate) fn drop_social(&mut self) {
         self.social = None;
         self.social_run += 1;
         self.ticket_wants.clear();
         self.gifts_busy = false;
         self.chat = Chats::default();
         self.chat.dirty = true;
+        self.forget_owned();
+    }
+
+    /// The next login may be another account's: until its games are known, all are shown.
+    fn forget_owned(&mut self) {
+        self.possessions = None;
+        if !std::mem::take(&mut self.cfg.settings.not_owned).is_empty() {
+            self.save();
+        }
     }
 
     /// Whether the chat connection can make this game's login. It works in the game's region too, so no second sign-in
@@ -2820,6 +2859,21 @@ impl App {
         matches!(self.chat.link, crate::chat::Link::Online) && self.social.is_some() && login::same_accounts(&game.region, &self.cfg.settings.region)
     }
 
+    /// Notes which games the account does not have, for the library. A game whose rules are not known stays as it was.
+    fn mark_owned(&mut self) {
+        let Some(have) = &self.possessions else { return };
+        let before = self.cfg.settings.not_owned.clone();
+        for (family, rules) in &self.rules {
+            if crate::official::owned(family, rules, have, &self.cfg.settings.region) {
+                self.cfg.settings.not_owned.remove(family);
+            } else {
+                self.cfg.settings.not_owned.insert(family.clone());
+            }
+        }
+        if self.cfg.settings.not_owned != before {
+            self.save();
+        }
+    }
     /// The account's region was changed in the settings: chat and the shop move there.
     pub(crate) fn region_changed(&mut self) {
         self.drop_social();
