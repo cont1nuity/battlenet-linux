@@ -55,14 +55,20 @@ impl Install {
         rd.flatten().map(|e| e.path()).filter_map(|p| product(&p).map(|f| (p, f))).collect()
     }
 
-    /// The versions here that `.build.info` does not list: the official client drops those waiting for an update. One
-    /// without its game program was uninstalled.
+    /// The versions here that `.build.info` does not list with a build: the official client drops those waiting for an
+    /// update, and an interrupted update leaves none. One without its game program was uninstalled.
     pub fn unlisted(&self) -> Vec<String> {
-        let waits = |(dir, p): &(PathBuf, String)| !p.is_empty() && self.info.product(p).is_none() && crate::launch::find_exe(dir, p, None).is_ok();
+        let waits = |(dir, p): &(PathBuf, String)| !p.is_empty() && self.info.product(p).is_none_or(|r| r.build_key.is_empty()) && crate::launch::find_exe(dir, p, None).is_ok();
         let mut out: Vec<String> = self.flavors().into_iter().filter(waits).map(|(_, p)| p).collect();
         out.sort();
         out.dedup();
         out
+    }
+
+    /// The tags `game` was installed with, also when the official client has dropped its row since. A row without a build
+    /// does not count: earlier versions of this launcher listed every optional part there.
+    pub fn tags_of(&self, game: &crate::config::Game) -> Option<String> {
+        self.info.product(&game.product).filter(|r| !r.build_key.is_empty()).map(|r| &r.tags).filter(|t| !t.is_empty()).or(game.installed_tags.as_ref()).cloned()
     }
 
     /// Whether there is anything of `product` here, finished or not.
@@ -154,10 +160,8 @@ pub fn faugus_battlenet_prefix_with(home: &Path, log: &mut dyn FnMut(String)) ->
 pub fn products_of(root: &Path) -> Vec<String> {
     let Ok(install) = Install::open(root) else { return vec![] };
     let mut out = install.unlisted();
-    for row in &install.info.rows {
-        let finished = !row.build_key.is_empty();
-        // An update that was interrupted leaves no build, but the game is still there.
-        let there = if row.product.starts_with("wow") { install.game_dir(&row.product).is_some_and(|d| finished || crate::launch::find_exe(&d, &row.product, None).is_ok()) } else { finished };
+    for row in install.info.rows.iter().filter(|r| !r.build_key.is_empty()) {
+        let there = !row.product.starts_with("wow") || install.game_dir(&row.product).is_some();
         if there && !out.contains(&row.product) {
             out.push(row.product.clone());
         }
@@ -305,7 +309,17 @@ mod tests {
         assert_eq!(products_of(&root), ["wow", "wowf", "wow_beta"]);
         std::fs::write(root.join(".build.info"), build_info(&[("wow", "aa"), ("wowf", "bb"), ("wow_beta", "")])).unwrap();
         assert_eq!(products_of(&root), ["wow", "wowf", "wow_beta"], "its update was interrupted");
+        assert_eq!(Install::open(&root).unwrap().unlisted(), ["wow_beta"], "and it still waits for one");
         assert_eq!(inst.unlisted(), ["wow_beta"]);
+        let mut game: crate::config::Game = toml::from_str("product = 'wow_beta'\nroot = '/x'\nregion = 'eu'").unwrap();
+        assert_eq!((inst.tags_of(&game), inst.row("wow").unwrap().tags.is_empty()), (None, false), "never seen installed");
+        game.installed_tags = Some("Windows deDE HighRes".into());
+        assert_eq!(inst.tags_of(&game), game.installed_tags, "its row is gone");
+        let unfinished = Install::open(&root).unwrap();
+        assert!(!unfinished.row("wow_beta").unwrap().tags.is_empty());
+        assert_eq!(unfinished.tags_of(&game), game.installed_tags, "an unfinished row may list parts nobody chose");
+        game.product = "wow".into();
+        assert_eq!(inst.tags_of(&game).as_ref(), Some(&inst.row("wow").unwrap().tags), "what is listed is newer");
         // A copy of the folder and a damaged file add nothing.
         for (dir, product) in [("_beta_ copy", "wow_beta"), ("_old_", "")] {
             std::fs::create_dir_all(root.join(dir)).unwrap();

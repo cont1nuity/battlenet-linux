@@ -1554,7 +1554,7 @@ fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str,
 /// Lists the products of the install folder (or the usual WoW ones), keeping the chosen one, or `prefer`, selected.
 fn refresh_products(w: &MainWindow, m: &Models, prefer: Option<&str>) {
     let root = typed_path(&w.get_add_root());
-    let from_info: Vec<String> = Install::open(&root).map(|i| i.info.rows.iter().map(|r| r.product.clone()).chain(i.unlisted()).collect()).unwrap_or_default();
+    let from_info: Vec<String> = Install::open(&root).map(|i| i.info.rows.iter().map(|r| r.product.clone()).chain(i.unlisted().into_iter().filter(|p| i.info.product(p).is_none())).collect()).unwrap_or_default();
     let ids: Vec<String> = if from_info.is_empty() { PRODUCTS.iter().map(|p| p.to_string()).collect() } else { from_info };
     let chosen = prefer.map(str::to_string).or_else(|| m.product_ids.borrow().get(w.get_add_product_index() as usize).cloned());
     let index = chosen.and_then(|c| ids.iter().position(|p| *p == c)).unwrap_or(0);
@@ -3095,6 +3095,12 @@ mod tests {
             queue(bnet_core::config::DownloadKind::Update);
             tell(offer(true));
             assert!(app.borrow().cfg.queue.is_empty() && !app.borrow().cfg.downloads.contains_key("beta"), "its update ends too");
+            tell(offer(false));
+            queue(bnet_core::config::DownloadKind::Update);
+            app.borrow_mut().pause("beta");
+            tell(offer(true));
+            assert!(app.borrow().cfg.downloads["beta"].held, "a paused update must not start by itself later");
+            app.borrow_mut().cfg.downloads.clear();
             app.borrow_mut().states.entry("beta".into()).or_default().check = Check::Done(bnet_core::update::Status { local_version: "1".into(), remote_version: "2".into(), up_to_date: false });
             app.borrow_mut().cfg.games.get_mut("beta").unwrap().update_mode = Some(UpdateMode::Keep);
             tell(offer(false));
@@ -3104,6 +3110,42 @@ mod tests {
             tell(offer(true));
             assert!(app.borrow().cfg.queue.is_empty() && app.borrow().cfg.downloads["beta"].held, "an unfinished install can still be deleted");
             app.borrow_mut().cfg.downloads.clear();
+            {
+                // What it is installed with is known after its row in `.build.info` goes.
+                let mut a = app.borrow_mut();
+                let ended = std::mem::take(&mut a.cfg.settings.unavailable);
+                let tell = |a: &mut App, msg| {
+                    a.sender()(msg);
+                    a.drain();
+                    a.cfg.games["beta"].installed_tags.clone().unwrap()
+                };
+                assert_eq!(tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some("Windows deDE HighRes".into()))), "Windows deDE HighRes");
+                assert_eq!(tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some(String::new()))), "Windows deDE HighRes");
+                // An update that is about to fail for the missing row is left alone until it has.
+                a.enqueue("beta", bnet_core::config::DownloadKind::Update);
+                a.states.get_mut("beta").unwrap().updating = Some(Default::default());
+                tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some(String::new())));
+                assert!(a.cfg.downloads["beta"].kind == bnet_core::config::DownloadKind::Update);
+                a.sender()(crate::controller::Msg::UpdateDone("beta".into(), Err("not in .build.info".into())));
+                tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some(String::new())));
+                a.error = None;
+                let p = &a.cfg.downloads["beta"];
+                assert!(p.kind == bnet_core::config::DownloadKind::Install && !p.held && p.error.is_none());
+                assert_eq!(a.cfg.queue, ["beta"], "it goes on by itself");
+                assert!(a.outdated("beta"));
+                a.pause("beta");
+                a.cfg.downloads.get_mut("beta").unwrap().full = 10;
+                assert!(a.outdated("beta"), "paused half way, it still needs its update");
+                // The official launcher finished what was paused here.
+                a.enqueue("beta", bnet_core::config::DownloadKind::Install);
+                a.pause("beta");
+                assert!(a.cfg.downloads["beta"].held);
+                let done = bnet_core::update::Status { local_version: "2".into(), remote_version: "2".into(), up_to_date: true };
+                assert_eq!(tell(&mut a, crate::controller::Msg::Status("beta".into(), Ok(done), "Windows frFR".into())), "Windows frFR");
+                assert!(a.cfg.downloads.is_empty());
+                a.states.remove("beta");
+                a.cfg.settings.unavailable = ended;
+            }
             {
                 let mut a = app.borrow_mut();
                 let (dir, games) = (std::env::temp_dir().join("bnet-ended-install"), a.cfg.games.len());

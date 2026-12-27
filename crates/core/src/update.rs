@@ -528,6 +528,8 @@ fn rewrite_build_info(inst: &Install, game: &Game, root: &Path, v: &VersionEntry
     row.cdn_path = cdn.path.clone();
     row.cdn_hosts = cdn.hosts.clone();
     row.cdn_servers = cdn.servers.clone();
+    // Another version's unfinished install would keep this one from starting; that comes back when it is done.
+    info.rows.retain(|r| !r.build_key.is_empty());
     let path = inst.root.join(".build.info");
     // The install folder itself may be read-only (Battle.net installs on NTFS often are), so the backup goes to the storage.
     let _ = std::fs::copy(&path, root.join(".build.info.bnr-bak"));
@@ -834,7 +836,7 @@ mod tests {
         std::fs::write(root.join(".product.db"), &db.0).unwrap();
         std::fs::create_dir_all(root.join("Data")).unwrap();
         let inst = Install::open(root).unwrap();
-        let game = Game { product: "fenris".into(), root: root.into(), region: "us".into(), prefix: None, runtime: None, launcher: crate::config::Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None };
+        let game = Game { product: "fenris".into(), root: root.into(), region: "us".into(), prefix: None, runtime: None, launcher: crate::config::Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None };
         let v = VersionEntry { region: "us".into(), build_config: "cc".into(), cdn_config: "dd".into(), key_ring: None, build_id: 2, versions_name: "2.0".into(), product_config: None };
         let cdn = CdnEntry { name: "us".into(), path: "tpr/fenris".into(), hosts: vec!["h".into()], servers: vec![], config_path: String::new() };
         rewrite_build_info(&inst, &game, &root.join("Data"), &v, &cdn).unwrap();
@@ -848,9 +850,11 @@ mod tests {
         rewrite_build_info(&inst, &game, &root.join("Data"), &v, &cdn).unwrap();
         assert!(is_current(Install::open(root).unwrap().row("fenris").unwrap(), &v, &game));
 
-        // One that was not listed while it was installed is added.
+        // One that was not listed while it was installed is added, and another's unfinished install goes.
         let mut inst = Install::open(root).unwrap();
-        inst.info.rows.push(bnet_ngdp::buildinfo::BuildInfoRow { product: "fenrisb".into(), build_key: String::new(), ..inst.info.rows[0].clone() });
+        for p in ["fenrisb", "fenrisc"] {
+            inst.info.rows.push(bnet_ngdp::buildinfo::BuildInfoRow { product: p.into(), build_key: String::new(), ..inst.info.rows[0].clone() });
+        }
         let game = Game { product: "fenrisb".into(), modify: None, ..game };
         rewrite_build_info(&inst, &game, &root.join("Data"), &v, &cdn).unwrap();
         let rows = Install::open(root).unwrap().info.rows;

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 pub(crate) const PRODUCTS: &[&str] = &["wow", "wow_classic", "wow_classic_era", "wowt", "wowxptr", "wow_beta"];
 
 pub(crate) enum Msg {
-    Status(String, Result<update::Status, String>),
+    /// Of an installed game, with the tags it was installed with.
+    Status(String, Result<update::Status, String>, String),
     Progress(String, usize, usize, u64, u64, Flow),
     UpdateDone(String, Result<(), String>),
     /// The folder of a cancelled install could not be emptied.
@@ -43,7 +44,7 @@ pub(crate) enum Msg {
     Gifts(Result<usize, String>),
     Lookup(String, Result<(), String>),
     /// The game, whether something of it is in its folder, and whether `.build.info` leaves that out.
-    NotInstalled(String, bool),
+    NotInstalled(String, Option<String>),
     /// None if they could not be read.
     InstallSizes(String, Option<bnet_core::fresh::FileSizes>),
     FreeSpace(PathBuf, Option<u64>),
@@ -528,7 +529,7 @@ fn chat_log(e: &social::Event) {
 
 /// Stands in for a game when there is none: chat and the shop need only the region of the account.
 pub(crate) fn account_game(region: String) -> Game {
-    Game { product: "wow".into(), root: PathBuf::new(), region, prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None }
+    Game { product: "wow".into(), root: PathBuf::new(), region, prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None }
 }
 
 /// Finishes a login with the token: the game's login when there is a game, else the account's alone.
@@ -740,6 +741,14 @@ impl App {
         }
     }
 
+    /// Keeps the tags WoW is installed with, for when its row in `.build.info` goes.
+    fn remember_tags(&mut self, name: &str, tags: &str) {
+        if let Some(g) = self.cfg.games.get_mut(name).filter(|g| g.product.starts_with("wow") && !tags.is_empty() && g.installed_tags.as_deref() != Some(tags)) {
+            g.installed_tags = Some(tags.into());
+            self.save();
+        }
+    }
+
     pub(crate) fn check(&mut self, name: &str) {
         // The tests do not ask Blizzard.
         if cfg!(test) {
@@ -751,11 +760,11 @@ impl App {
         let name = name.to_string();
         std::thread::spawn(move || {
             let inst = Install::open(&game.root).ok();
-            let finished = inst.as_ref().and_then(|i| i.info.product(&game.product)).is_some_and(|r| !r.build_key.is_empty());
-            if !finished {
-                send(Msg::NotInstalled(name, inst.is_some_and(|i| i.unlisted().contains(&game.product))));
+            let finished = inst.as_ref().and_then(|i| i.info.product(&game.product)).filter(|r| !r.build_key.is_empty()).map(|r| r.tags.clone());
+            let Some(tags) = finished else {
+                send(Msg::NotInstalled(name, inst.filter(|i| i.unlisted().contains(&game.product)).map(|i| i.tags_of(&game).unwrap_or_default())));
                 return;
-            }
+            };
             let r = (|| -> anyhow::Result<update::Status> {
                 let inst = Install::open(&game.root)?;
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -768,7 +777,7 @@ impl App {
                 }
                 rt.block_on(update::status(&inst, &game))
             })();
-            send(Msg::Status(name, r.map_err(|e| format!("{e:#}"))));
+            send(Msg::Status(name, r.map_err(|e| format!("{e:#}")), tags));
         });
     }
 
@@ -1589,10 +1598,18 @@ impl App {
             any = true;
             match m {
                 Msg::ShowWindow => self.show_window(),
-                Msg::Status(n, r) => {
+                Msg::Status(n, r, tags) => {
                     // Only an installed game gets here, whoever finished the install: it is no longer the launcher's to clear.
                     if self.cfg.games.get_mut(&n).and_then(|g| g.install.take()).is_some() {
                         self.save();
+                    }
+                    self.remember_tags(&n, &tags);
+                    // Nothing is left to install, only to update.
+                    if self.states.get(&n).is_none_or(|s| s.updating.is_none())
+                        && let Some(p) = self.cfg.downloads.get_mut(&n).filter(|p| p.kind == DownloadKind::Install)
+                    {
+                        p.kind = DownloadKind::Update;
+                        p.held &= p.error.take().is_none();
                     }
                     // A newer build than the one a partial was for frees it from a pause or failure.
                     if let Ok(s) = &r
@@ -1919,16 +1936,25 @@ impl App {
                     }
                 }
                 Msg::NotInstalled(n, unlisted) => {
-                    // What was chosen for an install is there until that is done: one cancelled at the end only looks like an old version.
-                    let begun = self.cfg.games.get(&n).is_some_and(|g| g.install.is_some()) && self.cfg.downloads.get(&n).is_none_or(|p| p.kind == DownloadKind::Install);
-                    let unlisted = unlisted && !begun;
-                    if let Some(g) = self.cfg.games.get_mut(&n)
+                    let waiting = unlisted.filter(|_| !self.cfg.games.get(&n).is_some_and(|g| dl::begun(g, self.cfg.downloads.get(&n))));
+                    let unlisted = waiting.is_some();
+                    self.remember_tags(&n, waiting.as_deref().unwrap_or_default());
+                    let failed = |a: &Self| a.cfg.downloads.get(&n).is_some_and(|p| p.error.is_some());
+                    let had_failed = failed(self);
+                    // While its download still runs, that would report its own end over this. It checks again after that.
+                    if self.states.get(&n).is_none_or(|s| s.updating.is_none())
+                        && let Some(g) = self.cfg.games.get_mut(&n)
                         && dl::not_installed(g, self.cfg.downloads.get_mut(&n), unlisted)
                     {
                         self.save();
                     }
-                    let st = self.states.entry(n).or_default();
+                    let retry = had_failed && !failed(self);
+                    let st = self.states.entry(n.clone()).or_default();
                     (st.check, st.unlisted) = (Check::NotInstalled, unlisted);
+                    // It failed for the missing entry, which an install does not need.
+                    if retry && !self.unavailable(&n) {
+                        self.enqueue(&n, DownloadKind::Install);
+                    }
                 }
                 Msg::ModifyInfo(name, r) => {
                     if let Some(f) = self.modify.as_mut().filter(|f| f.name == name && (f.content.is_none() || f.counting))
@@ -2186,7 +2212,7 @@ impl App {
                 let name = self.free_name(&Self::game_name(product));
                 self.cfg.games.insert(
                     name.clone(),
-                    Game { product: product.clone(), root: root.clone(), region: region.into(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None },
+                    Game { product: product.clone(), root: root.clone(), region: region.into(), prefix: Some(prefix.clone()), runtime: None, launcher: Launcher::Proton, launcher_login: product.starts_with("wow"), launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None },
                 );
                 self.cfg.apply_settings();
                 login::note_import(&format!(
@@ -2321,6 +2347,7 @@ impl App {
                     locale: None,
                     speech: None,
                     modify: None,
+                    installed_tags: None,
                 };
                 self.cfg.games.insert(f.name.clone(), game);
                 self.cfg.apply_settings();
@@ -2568,10 +2595,10 @@ impl App {
         }
     }
 
-    /// Ends the downloads of games that are not available. An unfinished install stays paused: its record is what tells
-    /// that its folder may be deleted.
+    /// Ends the downloads of games that are not available. A paused one stays paused: an update would start by itself once
+    /// the game is back, and the record of an install tells that its folder may be deleted.
     fn end_unavailable(&mut self) {
-        let ends = |n: &String, p: &bnet_core::config::Partial| self.unavailable(n) && (p.kind != DownloadKind::Install || !p.held || p.error.is_some());
+        let ends = |n: &String, p: &bnet_core::config::Partial| self.unavailable(n) && (!p.held || p.error.is_some());
         let gone: Vec<(String, DownloadKind)> = self.cfg.downloads.iter().filter(|(n, p)| ends(n, p)).map(|(n, p)| (n.clone(), p.kind)).collect();
         if gone.is_empty() {
             return;
@@ -2767,7 +2794,7 @@ impl App {
 
     /// Its files are there, but without an entry in `.build.info`, so it has to be updated before it can be played.
     pub(crate) fn outdated(&self, name: &str) -> bool {
-        self.states.get(name).is_some_and(|s| s.unlisted && matches!(s.check, Check::NotInstalled)) && !dl::installing(self.cfg.downloads.get(name))
+        self.states.get(name).is_some_and(|s| s.unlisted && matches!(s.check, Check::NotInstalled))
     }
 
     /// The set-up games that could be downloaded and are not queued: the paused ones, last started first, then the
@@ -2874,9 +2901,9 @@ impl App {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
         self.forget_modify();
         let choice = game.install.clone().unwrap_or_else(|| {
-            // The languages of the versions installed beside it.
+            // For a version never seen installed: the languages of those beside it.
             let tags = Install::open(&game.root).ok().and_then(|i| i.info.rows.iter().map(|r| r.tags.clone()).find(|t| !t.is_empty())).unwrap_or_default();
-            let (locale, speech) = if tags.is_empty() { dl::wow_locales(&game) } else { login::locales_with(&game, &tags) };
+            let (locale, speech) = if tags.is_empty() && game.product.starts_with("wow") { dl::wow_locales(&game) } else { login::locales_with(&game, &tags) };
             // A language picked for the game goes before what is installed.
             let (locale, speech) = (game.locale.clone().unwrap_or(locale), game.speech.clone().unwrap_or(speech));
             bnet_core::config::InstallChoice { locale, speech: Some(speech), skip: None, own_folder: false, own_prefix: false }

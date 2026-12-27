@@ -349,6 +349,9 @@ pub struct Game {
     /// The `.build.info` tags picked in Modify Install, until an update has brought them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modify: Option<String>,
+    /// The `.build.info` tags WoW was last seen with: the official client drops the row of a version waiting for an update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_tags: Option<String>,
 }
 
 impl Game {
@@ -364,8 +367,9 @@ pub struct InstallChoice {
     /// The spoken language, if not that of the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech: Option<String>,
-    /// Optional packages left out; `None` if nobody chose, which leaves out those the game does not tick itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional packages left out; `None` if nobody chose, which goes by what was installed or what the game ticks itself.
+    /// Only a choice is saved, and older versions left the field out when everything was ticked.
+    #[serde(default = "all_ticked", skip_serializing_if = "Option::is_none")]
     pub skip: Option<Vec<String>>,
     /// The folder was empty when the install started, so all in it came from the install.
     #[serde(default)]
@@ -373,6 +377,10 @@ pub struct InstallChoice {
     /// The launcher made the Wine prefix for this install.
     #[serde(default)]
     pub own_prefix: bool,
+}
+
+fn all_ticked() -> Option<Vec<String>> {
+    Some(vec![])
 }
 
 fn default_region() -> String {
@@ -679,7 +687,7 @@ mod tests {
     }
 
     fn game(product: &str, prefix: Option<&str>) -> Game {
-        Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: prefix.map(Into::into), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: BTreeMap::new(), install: None, update_mode: None, locale: None, speech: None, modify: None }
+        Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: prefix.map(Into::into), runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: BTreeMap::new(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None }
     }
 
     #[test]
@@ -770,10 +778,10 @@ mod tests {
     }
 
     #[test]
-    fn ticking_everything_is_told_from_not_choosing() {
-        let none: InstallChoice = toml::from_str("locale = \"enUS\"").unwrap();
-        assert_eq!(none.skip, None);
-        for c in [InstallChoice { skip: Some(vec![]), ..none.clone() }, none] {
+    fn an_install_an_older_version_saved_with_everything_ticked_goes_on_that_way() {
+        let old: InstallChoice = toml::from_str("locale = \"enUS\"").unwrap();
+        assert_eq!(old.skip, Some(vec![]));
+        for c in [InstallChoice { skip: Some(vec!["hd".into()]), ..old.clone() }, old] {
             assert_eq!(toml::from_str::<InstallChoice>(&toml::to_string(&c).unwrap()).unwrap(), c);
         }
     }
@@ -837,6 +845,7 @@ mod tests {
                 locale: None,
                 speech: None,
                 modify: None,
+                installed_tags: None,
                 args: vec![],
                 env: BTreeMap::new(),
             },

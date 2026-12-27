@@ -173,9 +173,9 @@ pub(crate) fn move_waiting(q: &mut [String], running: &[String], name: &str, to:
     }
 }
 
-/// An install that already got some way; one that only waits leaves an outdated version what it is.
-pub(crate) fn installing(p: Option<&Partial>) -> bool {
-    p.is_some_and(|p| p.kind == DownloadKind::Install && p.full > 0)
+/// Whether an install chosen in the launcher is not done yet, which only looks like an old version.
+pub(crate) fn begun(g: &Game, p: Option<&Partial>) -> bool {
+    g.install.is_some() && p.is_some_and(|p| p.kind == DownloadKind::Install)
 }
 
 /// Brings what is saved about a game in line with a check that found it not installed; true when that changed something.
@@ -193,6 +193,8 @@ pub(crate) fn not_installed(g: &mut Game, p: Option<&mut Partial>, unlisted: boo
     let mut changed = g.install.take().is_some();
     if let Some(p) = p {
         (p.kind, p.full, p.done) = (DownloadKind::Install, 0, 0);
+        // It may have failed for the missing entry only; one the user paused stays paused.
+        p.held &= p.error.take().is_none();
         changed = true;
     }
     changed
@@ -248,16 +250,16 @@ mod tests {
 
         // A real install keeps everything.
         let mut p = part(DownloadKind::Install, 10);
-        assert!(installing(Some(&p)));
         assert!(!not_installed(&mut g, Some(&mut p), true) && g.install.is_some() && p.full == 10);
 
-        // Not started yet: it still only waits for an update.
-        assert!(!installing(Some(&part(DownloadKind::Install, 0))) && !installing(Some(&part(DownloadKind::Update, 10))) && !installing(None));
+        // Older launchers kept the choice after the install was done.
+        assert!(begun(&g, Some(&part(DownloadKind::Install, 0))) && !begun(&g, None) && !begun(&g, Some(&part(DownloadKind::Update, 10))));
+        assert!(!begun(&crate::controller::account_game("eu".into()), Some(&part(DownloadKind::Install, 10))), "an old version that is brought up to date");
 
         // An update cannot work without the entry, and the old choice says nothing about the files there now.
-        let mut p = part(DownloadKind::Update, 10);
+        let mut p = Partial { held: true, error: Some("no entry".into()), ..part(DownloadKind::Update, 10) };
         assert!(not_installed(&mut g, Some(&mut p), true));
-        assert_eq!((p.kind, p.full, p.done, g.install.is_none()), (DownloadKind::Install, 0, 0, true));
+        assert_eq!((p.kind, p.full, p.done, p.held, p.error, g.install.is_none()), (DownloadKind::Install, 0, 0, false, None, true));
         assert!(!not_installed(&mut g, None, true), "nothing left to change");
 
         // Nothing there at all: the choice stays, the folder and prefix are not only the launcher's any more.

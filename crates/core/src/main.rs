@@ -165,7 +165,7 @@ async fn main() -> Result<()> {
             cfg.follow_prefix(&product, &prefix);
             cfg.games.insert(
                 name.clone(),
-                Game { product, root, region, prefix: Some(prefix), runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None, update_mode: None, locale: None, speech: None, modify: None },
+                Game { product, root, region, prefix: Some(prefix), runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None },
             );
             cfg.apply_settings();
             cfg.save(&path)?;

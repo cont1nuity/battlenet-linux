@@ -325,16 +325,21 @@ pub struct Offer {
     pub bytes: u64,
 }
 
-/// `root` is the install folder, `skip_packages` are ids of optional packages left out, if someone chose.
-pub async fn offer(remote: &Remote, root: Option<&Path>, region: &str, locale: &str, speech: Option<&str>, skip_packages: Option<&[String]>) -> Result<Offer> {
+/// `root` is the install folder, `skip_packages` are ids of optional packages left out, if someone chose. Else it
+/// goes by the tags `before` of what was installed there, languages included.
+pub async fn offer(remote: &Remote, root: Option<&Path>, region: &str, locale: &str, speech: Option<&str>, skip_packages: Option<&[String]>, before: Option<&str>) -> Result<Offer> {
     let info = product_info(remote).await?;
     let files = FileSizes::fetch(remote, &info, root, None).await?;
-    let skip = skip_packages.map_or_else(|| default_skip(&info.packages), <[String]>::to_vec);
-    if skip_packages.is_none() {
-        // This happens outside the install dialog, which is the place to choose.
-        check_choice(&files.tags, &info.packages, &skip).map_err(|e| anyhow::anyhow!("{e}: remove it from the launcher and install it again from there"))?;
-    }
-    let tags = pick_tags(&files.tags, &info, region, locale, speech, &skip)?;
+    let tags = match (skip_packages, before) {
+        (Some(chosen), _) => pick_tags(&files.tags, &info, region, locale, speech, chosen)?,
+        (None, Some(tags)) => tags.to_string(),
+        (None, None) => {
+            let skip = default_skip(&info.packages);
+            // This happens outside the install dialog, which is the place to choose.
+            check_choice(&files.tags, &info.packages, &skip).map_err(|e| anyhow::anyhow!("{e}: remove it from the launcher and install it again from there"))?;
+            pick_tags(&files.tags, &info, region, locale, speech, &skip)?
+        }
+    };
     let (_, bytes) = files.size(&tags);
     Ok(Offer { info, version: remote.version.versions_name.clone(), tags, bytes })
 }
@@ -395,6 +400,7 @@ pub fn new_game(product: &str, root: &Path, region: &str, prefix: Option<std::pa
         speech: choice.speech.clone().or(Some(choice.locale.clone())),
         install: Some(choice),
         modify: None,
+        installed_tags: None,
     }
 }
 
@@ -456,13 +462,14 @@ fn make_version_folder(inst: &Install, product: &str, subfolder: &str) -> Result
 
 /// Installs `game.product` into `game.root`, or finishes an install that was interrupted.
 pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &Options, rep: Reporter<'_>) -> Result<()> {
-    let existing = Install::open(&game.root).ok().and_then(|i| i.info.product(&game.product).cloned());
-    if existing.as_ref().is_some_and(|r| !r.build_key.is_empty()) {
+    let there = Install::open(&game.root).ok();
+    if there.as_ref().and_then(|i| i.info.product(&game.product)).is_some_and(|r| !r.build_key.is_empty()) {
         bail!("{} is already installed in {}", game.product, game.root.display());
     }
     rep(Event::Log(format!("looking up {}", game.product)));
     let remote = fetch_remote(&game.region, &game.product).await?;
-    let offer = offer(&remote, Some(&game.root), &game.region, &choice.locale, choice.speech.as_deref(), choice.skip.as_deref()).await?;
+    let before = there.map_or_else(|| game.installed_tags.clone(), |i| i.tags_of(game));
+    let offer = offer(&remote, Some(&game.root), &game.region, &choice.locale, choice.speech.as_deref(), choice.skip.as_deref(), before.as_deref()).await?;
     // Warcraft III and StarCraft: Remastered name no folder.
     let name = if offer.info.dirname.is_empty() { crate::catalog::display_name(&game.product) } else { &offer.info.dirname };
     rep(Event::Log(format!("{name} {}: {:.1} GiB to download", offer.version, offer.bytes as f64 / 1073741824.0)));
@@ -694,7 +701,7 @@ mod tests {
                 let named = serde_json::from_slice::<serde_json::Value>(&raw)?["all"]["config"]["data_dir"].as_str().unwrap_or("Data").trim_end_matches('/').to_string();
                 let info = ProductInfo::parse(&raw)?;
                 let files = update::install_manifest(&remote.cdn, &remote.bc, &remote.keys).await?;
-                offer(&remote, None, "us", "enUS", None, None).await?;
+                offer(&remote, None, "us", "enUS", None, None, None).await?;
                 anyhow::Ok((info, named, files.entries.into_iter().map(|f| f.name.replace('\\', "/")).collect::<Vec<_>>()))
             };
             let (info, named, files) = match checked.await {
