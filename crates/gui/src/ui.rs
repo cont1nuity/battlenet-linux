@@ -3170,6 +3170,18 @@ mod tests {
             assert_eq!(choose(&format!(" {enter}"), None), chosen.as_str());
             assert_eq!(choose(&format!("nope{enter}{}", char::from(Key::Escape)), None), chosen.as_str());
             assert_eq!(choose(&format!("warcraft iii{enter}"), None), "Warcraft III: Reforged");
+            // The arrow keys go on from the first match, or from the chosen game, and stop at the ends.
+            let (up, down) = (char::from(Key::UpArrow), char::from(Key::DownArrow));
+            let found = super::games_named("warcraft iii");
+            assert_eq!(choose(&format!("warcraft iii{down}{enter}"), None), found[1].as_str());
+            assert_eq!(choose(&format!("warcraft iii{down}{up}{up}{enter}"), None), found[0].as_str());
+            let place = |name: &str| bnet_core::catalog::CATALOG.iter().position(|e| e.name == name).unwrap();
+            let from = place(&found[0]);
+            click(256.);
+            settle();
+            keys(&format!("{down}{down}{up}{enter}"));
+            settle();
+            assert_eq!(place(&w.get_inst_game()), from + 1);
             let all = bnet_core::catalog::CATALOG;
             let last = all[all.len() - 1].name;
             assert_eq!(choose(&format!("{last}{enter}"), None), last);

@@ -2387,10 +2387,6 @@ impl App {
         let sibling = f.sibling_root().map(Path::to_path_buf);
         let send = self.sender();
         let (product, region) = (product.to_string(), region.to_string());
-        // The tests only open the dialog.
-        if cfg!(test) {
-            return;
-        }
         std::thread::spawn(move || {
             let r = guarded(|| {
                 tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
