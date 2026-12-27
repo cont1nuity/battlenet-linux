@@ -154,8 +154,10 @@ pub fn faugus_battlenet_prefix_with(home: &Path, log: &mut dyn FnMut(String)) ->
 pub fn products_of(root: &Path) -> Vec<String> {
     let Ok(install) = Install::open(root) else { return vec![] };
     let mut out = install.unlisted();
-    for row in install.info.rows.iter().filter(|r| !r.build_key.is_empty()) {
-        let there = !row.product.starts_with("wow") || install.game_dir(&row.product).is_some();
+    for row in &install.info.rows {
+        let finished = !row.build_key.is_empty();
+        // An update that was interrupted leaves no build, but the game is still there.
+        let there = if row.product.starts_with("wow") { install.game_dir(&row.product).is_some_and(|d| finished || crate::launch::find_exe(&d, &row.product, None).is_ok()) } else { finished };
         if there && !out.contains(&row.product) {
             out.push(row.product.clone());
         }
@@ -301,6 +303,8 @@ mod tests {
         // One waiting for an update is not listed, but its program is there.
         std::fs::write(root.join("_beta_/WowB.exe"), "").unwrap();
         assert_eq!(products_of(&root), ["wow", "wowf", "wow_beta"]);
+        std::fs::write(root.join(".build.info"), build_info(&[("wow", "aa"), ("wowf", "bb"), ("wow_beta", "")])).unwrap();
+        assert_eq!(products_of(&root), ["wow", "wowf", "wow_beta"], "its update was interrupted");
         assert_eq!(inst.unlisted(), ["wow_beta"]);
         // A copy of the folder and a damaged file add nothing.
         for (dir, product) in [("_beta_ copy", "wow_beta"), ("_old_", "")] {

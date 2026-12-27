@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn a_version_the_official_launcher_dropped_is_installed_anew() {
         let part = |kind, full| Partial { kind, held: false, error: None, build: String::new(), full, done: full / 2, started: 0 };
-        let choice = InstallChoice { locale: "frFR".into(), speech: None, skip: vec!["HighRes".into()], own_folder: true, own_prefix: true };
+        let choice = InstallChoice { locale: "frFR".into(), speech: None, skip: Some(vec!["HighRes".into()]), own_folder: true, own_prefix: true };
         let mut g = Game { install: Some(choice.clone()), ..crate::controller::account_game("eu".into()) };
 
         // A real install keeps everything.

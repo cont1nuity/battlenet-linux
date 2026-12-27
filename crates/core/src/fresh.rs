@@ -63,6 +63,8 @@ pub struct ProductInfo {
     pub containerless: bool,
     /// Extra content the user may leave out (e.g. high-resolution assets).
     pub packages: Vec<Package>,
+    /// The tags of the packages that may not be left out.
+    pub required: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -85,6 +87,8 @@ impl ProductInfo {
         if locales.is_empty() {
             locales = strings(&all["display_locales"]);
         }
+        let listed = all["opaque_complex_data"]["tags_config_uri"]["install_packages"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let (required, optional): (Vec<_>, Vec<_>) = listed.iter().partition(|p| p["required"].as_bool() == Some(true));
         Ok(ProductInfo {
             dirname: all["form"]["game_dir"]["dirname"].as_str().unwrap_or_default().to_string(),
             storage: all["data_dir"].as_str().map(|d| d.trim_end_matches('/')).filter(|d| d.split('/').all(is_folder_name)).unwrap_or("Data").to_string(),
@@ -94,20 +98,17 @@ impl ProductInfo {
             exe,
             args: strings(&game["launch_arguments"]),
             containerless: all["update_method"].as_str().is_some_and(|m| m.contains("containerless")),
-            packages: all["opaque_complex_data"]["tags_config_uri"]["install_packages"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter(|p| p["required"].as_bool() != Some(true) && !strings(&p["tags"]).is_empty())
-                        .map(|p| Package {
-                            id: p["package_id"].as_str().unwrap_or_default().to_string(),
-                            title: p["title_string"]["default"].as_str().unwrap_or_default().to_string(),
-                            tags: strings(&p["tags"]),
-                            default_checked: p["default_checked"].as_bool().unwrap_or(false),
-                        })
-                        .collect()
+            required: required.iter().flat_map(|p| strings(&p["tags"])).collect(),
+            packages: optional
+                .into_iter()
+                .filter(|p| !strings(&p["tags"]).is_empty())
+                .map(|p| Package {
+                    id: p["package_id"].as_str().unwrap_or_default().to_string(),
+                    title: p["title_string"]["default"].as_str().unwrap_or_default().to_string(),
+                    tags: strings(&p["tags"]),
+                    default_checked: p["default_checked"].as_bool().unwrap_or(false),
                 })
-                .unwrap_or_default(),
+                .collect(),
         })
     }
 }
@@ -237,6 +238,11 @@ pub fn check_choice(manifest: &[(String, u16)], packages: &[Package], skip_packa
     Ok(())
 }
 
+/// The packages to leave out when nobody chose: those the game does not tick itself.
+pub fn default_skip(packages: &[Package]) -> Vec<String> {
+    packages.iter().filter(|p| !p.default_checked).map(|p| p.id.clone()).collect()
+}
+
 /// The `.build.info` tags of an install without the packages of `skip_packages` (by id).
 pub fn pick_tags(manifest: &[(String, u16)], info: &ProductInfo, region: &str, locale: &str, speech: Option<&str>, skip_packages: &[String]) -> Result<String> {
     check_choice(manifest, &info.packages, skip_packages)?;
@@ -244,7 +250,7 @@ pub fn pick_tags(manifest: &[(String, u16)], info: &ProductInfo, region: &str, l
     let skip: Vec<String> = skipped.iter().flat_map(|p| p.tags.clone()).collect();
     let mut tags = choose_tags(manifest, &info.tags, &skip, region, locale)?;
     let optional = |t: &&String| manifest.iter().any(|(n, k)| n == *t && k & crate::select::OPTIONAL_KIND != 0);
-    tags.extend(ticked.iter().flat_map(|p| &p.tags).filter(optional).cloned());
+    tags.extend(info.required.iter().chain(ticked.iter().flat_map(|p| &p.tags)).filter(optional).cloned());
     Ok(install_tags(tags, locale, speech))
 }
 
@@ -319,11 +325,16 @@ pub struct Offer {
     pub bytes: u64,
 }
 
-/// `root` is the install folder, `skip_packages` are ids of optional packages left out.
-pub async fn offer(remote: &Remote, root: Option<&Path>, region: &str, locale: &str, speech: Option<&str>, skip_packages: &[String]) -> Result<Offer> {
+/// `root` is the install folder, `skip_packages` are ids of optional packages left out, if someone chose.
+pub async fn offer(remote: &Remote, root: Option<&Path>, region: &str, locale: &str, speech: Option<&str>, skip_packages: Option<&[String]>) -> Result<Offer> {
     let info = product_info(remote).await?;
     let files = FileSizes::fetch(remote, &info, root, None).await?;
-    let tags = pick_tags(&files.tags, &info, region, locale, speech, skip_packages)?;
+    let skip = skip_packages.map_or_else(|| default_skip(&info.packages), <[String]>::to_vec);
+    if skip_packages.is_none() {
+        // This happens outside the install dialog, which is the place to choose.
+        check_choice(&files.tags, &info.packages, &skip).map_err(|e| anyhow::anyhow!("{e}: remove it from the launcher and install it again from there"))?;
+    }
+    let tags = pick_tags(&files.tags, &info, region, locale, speech, &skip)?;
     let (_, bytes) = files.size(&tags);
     Ok(Offer { info, version: remote.version.versions_name.clone(), tags, bytes })
 }
@@ -424,7 +435,7 @@ pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &
     }
     rep(Event::Log(format!("looking up {}", game.product)));
     let remote = fetch_remote(&game.region, &game.product).await?;
-    let offer = offer(&remote, Some(&game.root), &game.region, &choice.locale, choice.speech.as_deref(), &choice.skip).await?;
+    let offer = offer(&remote, Some(&game.root), &game.region, &choice.locale, choice.speech.as_deref(), choice.skip.as_deref()).await?;
     // Warcraft III and StarCraft: Remastered name no folder.
     let name = if offer.info.dirname.is_empty() { crate::catalog::display_name(&game.product) } else { &offer.info.dirname };
     rep(Event::Log(format!("{name} {}: {:.1} GiB to download", offer.version, offer.bytes as f64 / 1073741824.0)));
@@ -510,6 +521,9 @@ mod tests {
         let info = ProductInfo { tags: vec!["Windows".into()], packages: vec![Package { id: "hd".into(), title: String::new(), tags: vec!["HighRes".into()], default_checked: false }], ..Default::default() };
         assert_eq!(pick_tags(&m, &info, "eu", "enUS", None, &[]).unwrap(), "Windows enUS HighRes");
         assert_eq!(pick_tags(&m, &info, "eu", "enUS", None, &["hd".into()]).unwrap(), "Windows enUS");
+        assert_eq!(default_skip(&info.packages), ["hd"], "58 GB nobody asked for");
+        let info = ProductInfo { required: vec!["Alternate".into()], ..info };
+        assert_eq!(pick_tags(&m, &info, "eu", "enUS", None, &["hd".into()]).unwrap(), "Windows enUS Alternate", "not left out with it");
     }
 
     #[test]
@@ -520,6 +534,7 @@ mod tests {
         let info = ProductInfo { tags: vec!["Windows".into()], packages: vec![part("cp"), part("mp")], ..Default::default() };
         assert!(pick_tags(&m, &info, "eu", "enUS", None, &["zeus-cp".into(), "zeus-mp".into()]).is_err());
         assert_eq!(pick_tags(&m, &info, "eu", "enUS", None, &["zeus-cp".into()]).unwrap(), "Windows enUS mp");
+        assert!(pick_tags(&m, &info, "eu", "enUS", None, &default_skip(&info.packages)).is_err(), "nothing is chosen, so it asks and does not take all");
     }
 
     #[test]
@@ -616,7 +631,7 @@ mod tests {
                 let named = serde_json::from_slice::<serde_json::Value>(&raw)?["all"]["config"]["data_dir"].as_str().unwrap_or("Data").trim_end_matches('/').to_string();
                 let info = ProductInfo::parse(&raw)?;
                 let files = update::install_manifest(&remote.cdn, &remote.bc, &remote.keys).await?;
-                offer(&remote, None, "us", "enUS", None, &[]).await?;
+                offer(&remote, None, "us", "enUS", None, None).await?;
                 anyhow::Ok((info, named, files.entries.into_iter().map(|f| f.name.replace('\\', "/")).collect::<Vec<_>>()))
             };
             let (info, named, files) = match checked.await {
@@ -654,7 +669,7 @@ mod tests {
         let remote = fetch_remote("us", "drtl").await.unwrap();
         let info = product_info(&remote).await.unwrap();
         assert!(info.containerless);
-        let game = new_game("drtl", d.path(), "us", None, &info, crate::config::InstallChoice { locale: "enUS".into(), speech: None, skip: vec![], own_folder: false, own_prefix: false });
+        let game = new_game("drtl", d.path(), "us", None, &info, crate::config::InstallChoice { locale: "enUS".into(), speech: None, skip: None, own_folder: false, own_prefix: false });
         let total = std::sync::atomic::AtomicUsize::new(0);
         let rep = |e: Event| match e {
             Event::Log(l) => println!("{l}"),
@@ -698,11 +713,12 @@ mod tests {
 
     #[test]
     fn product_configuration_is_read() {
-        let json = br#"{"all":{"config":{"form":{"game_dir":{"dirname":"Diablo III"}},"supported_locales":["enUS","deDE"],"update_method":"ngdp","opaque_complex_data":{"tags_config_uri":{"install_packages":[{"package_id":"d-base","required":true},{"package_id":"d-hd","default_checked":true,"tags":["hires"],"title_string":{"default":"High-Resolution Assets"}}]}}}},
+        let json = br#"{"all":{"config":{"form":{"game_dir":{"dirname":"Diablo III"}},"supported_locales":["enUS","deDE"],"update_method":"ngdp","opaque_complex_data":{"tags_config_uri":{"install_packages":[{"package_id":"d-base","required":true,"tags":["base"]},{"package_id":"d-hd","default_checked":true,"tags":["hires"],"title_string":{"default":"High-Resolution Assets"}}]}}}},
             "platform":{"win":{"config":{"tags":["Windows"],"binaries":{"game":{"launch_arguments":["-launch"],"relative_path":"Diablo III.exe","relative_path_64":"x64/Diablo III64.exe"}}}}}}"#;
         let p = ProductInfo::parse(json).unwrap();
         assert_eq!((p.dirname.as_str(), p.exe.as_deref(), p.containerless), ("Diablo III", Some("x64/Diablo III64.exe"), false));
         assert_eq!(p.packages, vec![Package { id: "d-hd".into(), title: "High-Resolution Assets".into(), tags: vec!["hires".into()], default_checked: true }]);
+        assert_eq!(p.required, ["base"]);
         assert_eq!((p.locales, p.tags, p.args), (vec!["enUS".to_string(), "deDE".into()], vec!["Windows".to_string()], vec!["-launch".to_string()]));
     }
 }

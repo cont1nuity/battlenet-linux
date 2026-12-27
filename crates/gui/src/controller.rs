@@ -2502,7 +2502,7 @@ impl App {
             n += 1;
         }
         // Whose folder it is shows when the download starts.
-        let choice = bnet_core::config::InstallChoice { locale: req.locale, speech: req.speech, skip: req.skip, own_folder: false, own_prefix };
+        let choice = bnet_core::config::InstallChoice { locale: req.locale, speech: req.speech, skip: Some(req.skip), own_folder: false, own_prefix };
         let game = bnet_core::fresh::new_game(&req.product, &root, &req.region, Some(prefix), &info, choice);
         // The first game of its kind: without settings of its own, those of another game would be shown and saved for it.
         self.cfg.game_settings.entry(bnet_core::catalog::family_id(&req.product).to_string()).or_insert_with(|| bnet_core::config::GameSettings::of(&game));
@@ -2869,7 +2869,7 @@ impl App {
             let (locale, speech) = if tags.is_empty() { dl::wow_locales(&game) } else { login::locales_with(&game, &tags) };
             // A language picked for the game goes before what is installed.
             let (locale, speech) = (game.locale.clone().unwrap_or(locale), game.speech.clone().unwrap_or(speech));
-            bnet_core::config::InstallChoice { locale, speech: Some(speech), skip: vec![], own_folder: false, own_prefix: false }
+            bnet_core::config::InstallChoice { locale, speech: Some(speech), skip: None, own_folder: false, own_prefix: false }
         });
         let limiter = self.limiter.clone();
         let send = Arc::new(self.sender());

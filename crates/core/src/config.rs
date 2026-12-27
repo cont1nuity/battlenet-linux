@@ -364,9 +364,9 @@ pub struct InstallChoice {
     /// The spoken language, if not that of the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech: Option<String>,
-    /// Optional packages left out.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skip: Vec<String>,
+    /// Optional packages left out; `None` if nobody chose, which leaves out those the game does not tick itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<Vec<String>>,
     /// The folder was empty when the install started, so all in it came from the install.
     #[serde(default)]
     pub own_folder: bool,
@@ -770,9 +770,18 @@ mod tests {
     }
 
     #[test]
+    fn ticking_everything_is_told_from_not_choosing() {
+        let none: InstallChoice = toml::from_str("locale = \"enUS\"").unwrap();
+        assert_eq!(none.skip, None);
+        for c in [InstallChoice { skip: Some(vec![]), ..none.clone() }, none] {
+            assert_eq!(toml::from_str::<InstallChoice>(&toml::to_string(&c).unwrap()).unwrap(), c);
+        }
+    }
+
+    #[test]
     fn a_prefix_set_during_an_install_is_not_the_one_made_for_it() {
         let mut c = Config::default();
-        let choice = InstallChoice { locale: "enUS".into(), speech: None, skip: vec![], own_folder: false, own_prefix: true };
+        let choice = InstallChoice { locale: "enUS".into(), speech: None, skip: Some(vec![]), own_folder: false, own_prefix: true };
         c.games.insert("w3".into(), Game { install: Some(choice), ..game("w3", Some("/made")) });
         c.apply_settings();
         let own = |c: &Config| c.games["w3"].install.as_ref().unwrap().own_prefix;
