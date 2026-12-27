@@ -365,31 +365,69 @@ component LibTab inherits Rectangle {
 /// One game of the library.
 component LibCard inherits Rectangle {
     in property <LibRow> game;
+    // how far the card is from its place while one is dragged, this one or another
+    in property <length> dx;
+    in property <length> dy;
+    in property <bool> dragging;
+    in property <bool> drag-active;
     callback open();
     callback star();
+    callback drag-by(length, length);
+    callback drag-end();
+    callback drag-cancel();
     width: 188px; height: 306px;
-    Rectangle {
-        x: 0; y: 0; height: 250px; border-radius: 3px; clip: true;
-        background: #171b24;
-        border-width: ta.has-hover ? 2px : 0px; border-color: P.accent;
-        if root.game.has-art: Image { source: root.game.art; width: parent.width; height: parent.height; image-fit: cover; }
-        if !root.game.has-art: Rectangle { background: @linear-gradient(180deg, #0e111718 0%, #0e1117b8 100%); }
-        // A game that is not installed is dimmed.
-        Rectangle { background: #0e1117; opacity: root.game.installed ? 0 : 0.35; }
-        if !root.game.has-art: Tile {
-            x: (parent.width - self.width) / 2; y: parent.height - self.height - 34px; width: 84px; height: 84px;
-            icon: root.game.icon; has-icon: root.game.has-icon; tint: root.game.tint; initials: root.game.initials;
+    // the picture and the text move, the area for the pointer stays: the distance is measured in it
+    body := Rectangle {
+        x: root.dx; y: root.dy; width: parent.width; height: parent.height;
+        animate x, y { duration: root.drag-active && !root.dragging ? Motion.quick : 0ms; easing: ease-out; }
+        Rectangle {
+            x: 0; y: 0; height: 250px; border-radius: 3px; clip: true;
+            background: #171b24;
+            border-width: ta.has-hover ? 2px : 0px; border-color: P.accent;
+            if root.game.has-art: Image { source: root.game.art; width: parent.width; height: parent.height; image-fit: cover; }
+            if !root.game.has-art: Rectangle { background: @linear-gradient(180deg, #0e111718 0%, #0e1117b8 100%); }
+            // A game that is not installed is dimmed.
+            Rectangle { background: #0e1117; opacity: root.game.installed ? 0 : 0.35; }
+            if !root.game.has-art: Tile {
+                x: (parent.width - self.width) / 2; y: parent.height - self.height - 34px; width: 84px; height: 84px;
+                icon: root.game.icon; has-icon: root.game.has-icon; tint: root.game.tint; initials: root.game.initials;
+            }
         }
-        ta := TouchArea { mouse-cursor: MouseCursor.pointer; pointer-event(e) => { if e.kind == PointerEventKind.down { FocusCtl.tick += 1; } } clicked => { root.open(); } }
-        if root.game.can-favorite: Rectangle {
-            x: 8px; y: 8px; width: 28px; height: 28px; border-radius: 3px;
-            background: star-ta.has-hover ? #000000a0 : #00000070;
-            Text { text: root.game.favorite ? "★" : "☆"; color: root.game.favorite ? P.warn : white; font-size: 16px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
-            star-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.star(); } }
+        Text { x: 0; y: 258px; width: parent.width; text: root.game.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 600; overflow: elide; }
+        Text { x: 0; y: 278px; width: parent.width; text: root.game.status; color: root.game.status-color; font-size: 12px * Fonts.scale; overflow: elide; }
+    }
+    ta := TouchArea {
+        height: 250px; y: 0;
+        // where the button went down in the window: a list that still scrolls moves the card, which is no drag
+        property <length> down-x;
+        property <length> down-y;
+        mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
+        clicked => { if !root.dragging { root.open(); } }
+        moved => {
+            // `pressed` is the left button only
+            if self.pressed && (root.dragging || abs(self.absolute-position.x + self.mouse-x - self.down-x) > 8px || abs(self.absolute-position.y + self.mouse-y - self.down-y) > 8px) {
+                root.drag-by(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                FocusCtl.tick += 1;
+                if e.button == PointerEventButton.left {
+                    self.down-x = self.absolute-position.x + self.mouse-x;
+                    self.down-y = self.absolute-position.y + self.mouse-y;
+                }
+            }
+            if root.dragging && e.kind == PointerEventKind.cancel { root.drag-cancel(); }
+            // of any button: the card hears of no more moves then
+            if root.dragging && e.kind == PointerEventKind.up { root.drag-end(); }
         }
     }
-    Text { x: 0; y: 258px; width: parent.width; text: root.game.title; color: P.text; font-size: 14px * Fonts.scale; font-weight: 600; overflow: elide; }
-    Text { x: 0; y: 278px; width: parent.width; text: root.game.status; color: root.game.status-color; font-size: 12px * Fonts.scale; overflow: elide; }
+    if root.game.can-favorite: Rectangle {
+        x: body.x + 8px; y: body.y + 8px; width: 28px; height: 28px; border-radius: 3px;
+        background: star-ta.has-hover ? #000000a0 : #00000070;
+        Text { text: root.game.favorite ? "★" : "☆"; color: root.game.favorite ? P.warn : white; font-size: 16px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
+        star-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.star(); } }
+    }
 }
 
 component Dialog inherits Rectangle {
@@ -612,6 +650,8 @@ export component MainWindow inherits Window {
     callback toggle-favorite(string);
     // moves a favorite to a place (an index in the favorites strip)
     callback move-favorite(string, int);
+    // moves the game of one product to the place of another's in the library
+    callback move-in-library(string, string);
     property <bool> fav-drag;
     property <int> fav-from: -1;
     property <int> fav-to: -1;
@@ -978,21 +1018,20 @@ export component MainWindow inherits Window {
                                         mouse-cursor: root.fav-from == i ? MouseCursor.grabbing : MouseCursor.pointer;
                                         clicked => { if !root.fav-drag { root.select-game(f.name); } }
                                         moved => {
-                                            if !root.fav-drag && abs(self.mouse-x - self.pressed-x) > 8px { root.fav-drag = true; root.fav-from = i; root.fav-to = i; }
+                                            if self.pressed && !root.fav-drag && abs(self.mouse-x - self.pressed-x) > 8px { root.fav-drag = true; root.fav-from = i; root.fav-to = i; }
                                             if root.fav-drag && root.fav-from == i {
                                                 root.fav-to = Math.max(0, Math.min(root.favorites.length - 1, i + Math.round((self.mouse-x - self.pressed-x) / 58px)));
                                             }
                                         }
                                         pointer-event(e) => {
                                             if e.kind == PointerEventKind.down { FocusCtl.tick += 1; }
-                                            if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.fav-drag {
+                                            if e.kind == PointerEventKind.up && root.fav-drag {
                                                 // no animation on the way out: the model reorders at the same moment
                                                 root.fav-drag = false;
                                                 root.fav-from = -1;
                                                 if root.fav-to != i { root.move-favorite(f.name, root.fav-to); }
                                                 root.fav-to = -1;
-                                            }
-                                            if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                                            } else if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
                                                 Menu.show(fav-ta.absolute-position.x + fav-ta.mouse-x, fav-ta.absolute-position.y + fav-ta.mouse-y, 210px, "game", f.name, "", true, false, -1);
                                             }
                                         }
@@ -1178,14 +1217,48 @@ export component MainWindow inherits Window {
                                 vertical-stretch: 1;
                                 property <length> gap: 22px;
                                 property <int> cols: Math.max(1, Math.floor((self.width - 32px + self.gap) / (188px + self.gap)));
-                                property <int> rows: Math.ceil(root.library.length / self.cols);
+                                property <int> count: root.library.length;
+                                property <int> rows: Math.ceil(self.count / self.cols);
+                                // a card being dragged: its place, the place it would land in, how far the pointer took it
+                                property <int> from: -1;
+                                property <int> to: -1;
+                                property <length> drag-x;
+                                property <length> drag-y;
+                                pure function cell-x(i: int) -> length { return 16px + Math.mod(i, self.cols) * (188px + self.gap); }
+                                pure function cell-y(i: int) -> length { return 20px + Math.floor(i / self.cols) * (306px + self.gap); }
+                                // the place a card has while another is dragged over it
+                                pure function aside(i: int) -> int {
+                                    return self.from < 0 ? i : i > self.from && i <= self.to ? i - 1 : i < self.from && i >= self.to ? i + 1 : i;
+                                }
+                                // the cards are made anew then, so the dragged one never hears of the button's release
+                                changed count => { self.from = -1; }
                                 ScrollView {
                                     width: parent.width; height: parent.height;
                                     content-height: area.rows * (306px + area.gap) + 40px;
                                     for r[i] in root.library: LibCard {
-                                        x: 16px + Math.mod(i, area.cols) * (188px + area.gap);
-                                        y: 20px + Math.floor(i / area.cols) * (306px + area.gap);
+                                        x: area.cell-x(i);
+                                        y: area.cell-y(i);
+                                        // the dragged one rides on top
+                                        z: self.dragging ? 10 : 0;
                                         game: r;
+                                        dragging: area.from == i;
+                                        drag-active: area.from >= 0;
+                                        dx: self.dragging ? area.drag-x : area.cell-x(area.aside(i)) - area.cell-x(i);
+                                        dy: self.dragging ? area.drag-y : area.cell-y(area.aside(i)) - area.cell-y(i);
+                                        drag-by(x, y) => {
+                                            area.drag-x = x;
+                                            area.drag-y = y;
+                                            area.to = Math.clamp(
+                                                Math.max(0, Math.floor(i / area.cols) + Math.round(y / (306px + area.gap))) * area.cols
+                                                    + Math.clamp(Math.mod(i, area.cols) + Math.round(x / (188px + area.gap)), 0, area.cols - 1),
+                                                0, area.count - 1);
+                                            area.from = i;
+                                        }
+                                        drag-end => {
+                                            area.from = -1;
+                                            if area.to != i { root.move-in-library(r.product, root.library[area.to].product); }
+                                        }
+                                        drag-cancel => { area.from = -1; }
                                         open => { if r.name != "" { root.select-game(r.name); } else { root.install-product(r.product); } }
                                         star => { root.toggle-favorite(r.name); }
                                     }

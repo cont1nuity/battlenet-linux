@@ -180,6 +180,9 @@ pub struct Settings {
     /// Other versions of the game shown next to the one on the page, by product.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_by_side: Vec<String>,
+    /// The order of the games in the library, once one was moved; a game that is not in here comes last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_order: Vec<String>,
     /// Fades and slides between states.
     #[serde(default = "yes")]
     pub animations: bool,
@@ -260,6 +263,7 @@ impl Default for Settings {
             tile_width: default_tile_width(),
             tile_height: 0,
             side_by_side: vec![],
+            library_order: vec![],
             animations: true,
             check_for_updates: true,
             show_whats_new: true,
