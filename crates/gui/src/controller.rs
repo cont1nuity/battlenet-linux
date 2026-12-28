@@ -861,7 +861,7 @@ impl App {
             std::thread::spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
                 rt.block_on(async move {
-                    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                    let client = crate::official::client(bnet_client_webproto::APP_USER_AGENT);
                     for p in missing {
                         if let Some(svg) = crate::icons::game_svg(&client, p).await {
                             send(Msg::GameSvg(format!("web:{p}"), svg));
@@ -903,7 +903,7 @@ impl App {
                 std::thread::spawn(move || {
                     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
                     rt.block_on(async move {
-                        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                        let client = crate::official::client(bnet_client_webproto::APP_USER_AGENT);
                         let mut newest = true;
                         for (product, want) in jobs {
                             let art = crate::official::fetch(&client, &product, want).await;
@@ -952,7 +952,7 @@ impl App {
                 std::thread::spawn(move || {
                     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
                     rt.block_on(async move {
-                        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                        let client = crate::official::client(bnet_client_webproto::USER_AGENT);
                         let items = crate::news::fetch(&client, &base, &slug).await;
                         send(Msg::News(slug, items));
                     });
@@ -1941,7 +1941,7 @@ impl App {
                                 let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
                                 rt.block_on(async move {
                                     crate::news::prune();
-                                    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                                    let client = crate::official::client(bnet_client_webproto::USER_AGENT);
                                     for (key, url, width) in jobs {
                                         send(Msg::Icon(key, crate::news::thumb(&client, &url, width).await));
                                     }

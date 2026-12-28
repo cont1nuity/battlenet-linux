@@ -11,7 +11,7 @@ fn main() {
         .args(["-O2", "-s", "-mwindows", "-o"])
         .arg(&out)
         .arg("helper/bnet-token.c")
-        .args(["-lcrypt32", "-ladvapi32"])
+        .args(["-lcrypt32", "-ladvapi32", "-liphlpapi"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);

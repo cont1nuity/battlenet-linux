@@ -309,7 +309,7 @@ pub enum Launcher {
     Umu,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Game {
     pub product: String,
     pub root: PathBuf,

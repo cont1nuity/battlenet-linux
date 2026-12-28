@@ -279,8 +279,8 @@ pub struct Credentials {
     pub platform: String,
     pub locale: String,
     pub challenge: Option<Challenge>,
-    /// Identifies this installation to the service, which remembers it once a security check was passed.
-    pub device_id: String,
+    /// The name the user logged in with, when it is known. Never printed.
+    pub email: Option<String>,
     /// Where the newest saved token is read from at every (re)connect, so a reconnect never uses an old one.
     pub token_source: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
@@ -688,8 +688,10 @@ async fn session<W: AsyncWrite + Unpin>(c: &mut Conn<W>, creds: &Credentials, cm
     logon.varint(4, creds.build);
     logon.message(10, |w| {
         w.string(1, &creds.token);
-        if !creds.device_id.is_empty() {
-            w.string(3, &creds.device_id);
+        // The official client sends the name and where the account is from, and leaves the other fields out.
+        if let Some(email) = &creds.email {
+            w.string(10, email);
+            w.string(12, "BNET");
         }
     });
     lost!(c.call(SVC_AUTHENTICATION, 1, &logon.0, Pending::Silent("logon")).await);
@@ -1644,7 +1646,7 @@ mod tests {
     }
 
     fn creds() -> Credentials {
-        Credentials { token: TOKEN.into(), region: "eu".into(), build: 1234, program: bgs::program_code("App"), platform: "Win".into(), locale: "enUS".into(), challenge: None, device_id: String::new(), token_source: None }
+        Credentials { token: TOKEN.into(), region: "eu".into(), build: 1234, program: bgs::program_code("App"), platform: "Win".into(), locale: "enUS".into(), challenge: None, email: Some("me@example.com".into()), token_source: None }
     }
 
     fn friend(id: u64, tag: &str) -> Vec<u8> {
@@ -1727,7 +1729,10 @@ mod tests {
         assert_eq!((h.method, h.hash), (1, Some(SVC_AUTHENTICATION)));
         let m = Msg::parse(&body).unwrap();
         assert_eq!(m.bytes(2).unwrap(), b"Win");
-        assert_eq!(m.message(10).unwrap().bytes(1).unwrap(), TOKEN.as_bytes());
+        let options = m.message(10).unwrap();
+        assert_eq!(options.bytes(1).unwrap(), TOKEN.as_bytes());
+        assert_eq!((options.bytes(10).unwrap(), options.bytes(12).unwrap()), (&b"me@example.com"[..], &b"BNET"[..]));
+        assert!(!options.has(2) && !options.has(3), "the official client names no user agent or device here");
         s.write_all(&response(h.token, 0, &[])).await.unwrap();
         let mut res = Writer::default();
         if logon_status != 0 {

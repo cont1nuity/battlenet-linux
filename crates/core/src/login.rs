@@ -41,7 +41,7 @@ pub struct Saved {
 /// One helper at a time: concurrent Proton runs on one prefix fight over it and over their output.
 static HELPER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn state_dir() -> PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
@@ -50,12 +50,23 @@ fn state_dir() -> PathBuf {
 }
 
 /// The state directory, owner-only: the helper may leave a token here for a moment.
-fn private_state_dir() -> Result<PathBuf> {
+pub(crate) fn private_state_dir() -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let dir = state_dir();
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     Ok(dir)
+}
+
+/// Replaces a file in the state directory whole, readable by the owner only.
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    private_state_dir()?;
+    let tmp = path.with_extension("tmp");
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?.write_all(data)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
 }
 
 fn saved_path(name: &str) -> PathBuf {
@@ -203,7 +214,7 @@ fn helper_log_tail(log: &Path) -> String {
 }
 
 /// Runs the helper inside the game's prefix and returns what it reported.
-fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String> {
+pub(crate) fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String> {
     if HELPER.is_empty() {
         bail!("this build has no token helper (x86_64-w64-mingw32-gcc was missing when it was compiled)");
     }
@@ -220,6 +231,9 @@ fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Result<String>
     cmd.env("BNET_CLIENT_OUT", format!("Z:{}", out.display().to_string().replace('/', "\\")));
     if let Some(t) = token {
         cmd.env("BNET_CLIENT_TOKEN", t);
+    }
+    if let Some(id) = crate::device::identity() {
+        cmd.env("BNET_CLIENT_IDENTITY", id);
     }
     // What Proton says goes to a file: when it fails, that is the only place that tells why.
     let log = logs_dir().join("helper.log");
@@ -335,20 +349,46 @@ pub fn save_chat_token(region: &str, token: &str) {
 }
 
 fn write_chat_token(region: &str, token: &str) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    private_state_dir()?;
     let path = chat_token_path(region);
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    f.write_all(token.as_bytes())?;
-    drop(f);
-    std::fs::rename(tmp, &path)?;
+    write_private(&path, token.as_bytes())?;
     // The ones it replaces, which would run out unused.
     for old in app_logins_in(&state_dir(), region).into_iter().filter(|p| *p != path) {
         let _ = std::fs::remove_file(old);
     }
     Ok(())
+}
+
+/// The name the user logged in with (an email address, usually), out of the address the login ends in. The official
+/// client keeps it too and sends it along with the token.
+fn account_name(address: &str) -> Option<String> {
+    let query = address.trim().split_once('?')?.1;
+    let raw = query.split(['&', '#']).find_map(|p| p.strip_prefix("accountName="))?;
+    let name = percent_encoding::percent_decode_str(raw).decode_utf8().ok()?.to_lowercase();
+    (!name.is_empty() && name.len() <= 320 && !name.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(name)
+}
+
+fn account_name_path() -> PathBuf {
+    state_dir().join("account-name")
+}
+
+/// Keeps the account name with the number of the account it belongs to, so it never goes with another one's token.
+fn save_account_name(address: &str) {
+    if let (Some(name), Ok(token)) = (account_name(address), parse_token(address)) {
+        let _ = write_private(&account_name_path(), format!("{} {name}", account_of(&token)).as_bytes());
+    }
+}
+
+fn saved_account_name(token: &str) -> Option<String> {
+    name_for(&std::fs::read_to_string(account_name_path()).ok()?, token)
+}
+
+fn name_for(saved: &str, token: &str) -> Option<String> {
+    saved.split_once(' ').filter(|(account, _)| *account == account_of(token)).map(|(_, name)| name.to_string())
+}
+
+/// The account number a login token ends with.
+fn account_of(token: &str) -> &str {
+    token.rsplit('-').next().unwrap_or_default()
 }
 
 /// The address of the login page to use for the single login.
@@ -366,6 +406,7 @@ pub fn login_all(game: &Game, name: &str) -> Result<Saved> {
 /// Takes the token (or the address it ends up in), keeps it for chat, and asks the service for the game's token.
 pub fn finish_login(game: &Game, name: &str, input: &str) -> Result<Saved> {
     let token = parse_token(input)?;
+    save_account_name(input);
     write_chat_token(&game.region, &token)?;
     let game_token = mint_game_token(game).inspect_err(|_| chat_logout(&game.region))?;
     if game_token.rsplit('-').next() != token.rsplit('-').next() {
@@ -384,6 +425,7 @@ fn region_of(token: &str) -> String {
 /// friends list and the shop need nothing else. A game's own login is made from it when the game starts.
 pub fn finish_app_login(input: &str) -> Result<()> {
     let token = parse_token(input)?;
+    save_account_name(input);
     write_chat_token(&region_of(&token), &token)
 }
 
@@ -396,7 +438,7 @@ fn clear_app_login_in(dir: &Path) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if (name.starts_with("chat-") && name.ends_with(".token")) || (name.starts_with("login-") && name.ends_with(".json")) {
+            if name == "account-name" || (name.starts_with("chat-") && name.ends_with(".token")) || (name.starts_with("login-") && name.ends_with(".json")) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -468,28 +510,6 @@ pub fn mint_game_token(game: &Game) -> Result<String> {
     parse_token(t.expose())
 }
 
-/// A random id for this installation, made once. The service ties a passed security check to it.
-fn device_id() -> Result<String> {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = state_dir().join("device-id");
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        let s = s.trim();
-        if s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            return Ok(s.to_string());
-        }
-    }
-    let mut b = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    b[6] = b[6] & 0x0f | 0x40;
-    b[8] = b[8] & 0x3f | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02X}")).collect();
-    let id = format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]);
-    private_state_dir()?;
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?.write_all(id.as_bytes())?;
-    Ok(id)
-}
-
 fn append_log(file: &str, line: &str) {
     use std::io::Write;
     let path = logs_dir().join(file);
@@ -538,7 +558,8 @@ pub fn chat_credentials(game: &Game) -> Result<crate::social::Credentials> {
         write_chat_token(&region, &fresh)?;
         Ok(fresh)
     });
-    Ok(crate::social::Credentials { token, region: game.region.clone(), build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locales_of(game).0, challenge: Some(challenge), device_id: device_id()?, token_source: Some(source) })
+    let email = saved_account_name(&token);
+    Ok(crate::social::Credentials { token, region: game.region.clone(), build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locales_of(game).0, challenge: Some(challenge), email, token_source: Some(source) })
 }
 
 /// Asks the game service who the saved login belongs to and which WoW licenses the account has, and remembers the answer.
@@ -758,20 +779,23 @@ fn redact_tokens(text: &str) -> String {
 /// Shows Blizzard's login page in a window and returns the token once the page redirects to `localhost:0`.
 /// No browser is involved, so the restricted port never matters.
 pub fn web_login(url: &str) -> Result<String> {
-    run_login_window(url, false)
+    run_login_window(url, false, crate::device::description())
 }
 
 /// Like `web_login`, for a security check: the window stays hidden unless the page needs the user.
 pub fn web_check(url: &str) -> Result<String> {
-    run_login_window(url, true)
+    run_login_window(url, true, crate::device::description())
 }
 
-fn run_login_window(url: &str, silent: bool) -> Result<String> {
+fn run_login_window(url: &str, silent: bool, device: Option<String>) -> Result<String> {
     let helper = webview_helper().context("login window helper (bnet-client-login) not found")?;
     private_state_dir()?;
     let mut cmd = std::process::Command::new(helper);
     if silent {
         cmd.arg("--silent");
+    }
+    if let Some(d) = device {
+        cmd.env("BNET_CLIENT_LOGIN_DEVICE", d);
     }
     // Whatever the toolkit complains about goes into the same log as the helper's own notes: when the window
     // stays blank on someone's machine, that is the only trace.
@@ -790,7 +814,9 @@ fn run_login_window(url: &str, silent: bool) -> Result<String> {
         let _ = std::fs::write(&log, redact_tokens(&text));
     }
     // A captured token counts even if the helper then exited badly.
-    if let Ok(t) = parse_token(String::from_utf8_lossy(&out.stdout).trim()) {
+    let address = String::from_utf8_lossy(&out.stdout);
+    if let Ok(t) = parse_token(&address) {
+        save_account_name(&address);
         return Ok(t);
     }
     if out.status.code() == Some(4) {
@@ -870,7 +896,7 @@ mod tests {
         assert_eq!(region_of(TOKEN), "eu");
         assert_eq!(region_of("US-0123456789abcdef0123456789abcdef-1"), "us");
         let d = tempfile::tempdir().unwrap();
-        for f in ["chat-us.token", "chat-eu.tmp", "login-wow.json", "chat.log"] {
+        for f in ["chat-us.token", "chat-eu.tmp", "login-wow.json", "account-name", "chat.log"] {
             std::fs::write(d.path().join(f), "x").unwrap();
         }
         assert_eq!(app_logins_in(d.path(), "us"), [d.path().join("chat-us.token")]);
@@ -880,6 +906,18 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["chat-eu.tmp", "chat.log"], "tokens, saved logins and the web session go; logs stay");
+    }
+
+    #[test]
+    fn the_account_name_is_read_from_the_login_and_kept_for_its_account_only() {
+        let at = |q: &str| account_name(&format!("http://localhost:0/?ST={TOKEN}{q}"));
+        assert_eq!(at("&accountName=Some.One%2Bwow%40Example.com&rememberMe=true").as_deref(), Some("some.one+wow@example.com"));
+        assert_eq!(at(""), None);
+        assert_eq!(at("&accountName="), None);
+        assert_eq!(at("&accountName=a%0Ab"), None);
+        assert_eq!(account_name(TOKEN), None, "a bare token names nobody");
+        assert_eq!(name_for("123456789 a@b.c", TOKEN).as_deref(), Some("a@b.c"));
+        assert_eq!(name_for("987654321 a@b.c", TOKEN), None, "another account's name does not go with this token");
     }
 
     #[test]
@@ -902,13 +940,14 @@ mod tests {
         for f in [&ok, &failed, &closed] {
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let login = || run_login_window("https://x", false, None);
         // The env var is process-wide, so all cases share one test.
         unsafe { std::env::set_var("BNET_CLIENT_LOGIN_BIN", &ok) };
-        assert_eq!(web_login("https://x").unwrap(), TOKEN);
+        assert_eq!(login().unwrap(), TOKEN);
         unsafe { std::env::set_var("BNET_CLIENT_LOGIN_BIN", &failed) };
-        assert!(web_login("https://x").unwrap_err().to_string().contains("without a login"));
+        assert!(login().unwrap_err().to_string().contains("without a login"));
         unsafe { std::env::set_var("BNET_CLIENT_LOGIN_BIN", &closed) };
-        assert!(web_login("https://x").unwrap_err().is::<WindowClosed>());
+        assert!(login().unwrap_err().is::<WindowClosed>());
         unsafe { std::env::remove_var("BNET_CLIENT_LOGIN_BIN") };
     }
 

@@ -3,6 +3,7 @@
 pub mod bgs;
 pub mod catalog;
 pub mod config;
+pub mod device;
 pub mod fresh;
 pub mod import;
 pub mod install;

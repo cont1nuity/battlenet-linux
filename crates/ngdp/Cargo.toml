@@ -7,6 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bnet-client-webproto = { path = "../webproto" }
 bytes.workspace = true
 hex.workspace = true
 md-5.workspace = true

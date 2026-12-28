@@ -18,6 +18,18 @@ pub const OFFICIAL_CHROME_VERSION: &str = "108.0.5359.125";
 /// it in step with the two versions above.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Battle.net/2.54.2.18141 (retail) Chrome/108.0.5359.125 Safari/537.36";
 
+/// What the official app calls itself when it fetches something without its browser.
+pub const APP_USER_AGENT: &str = "Battle.net/2.54.2.18141 (retail)";
+
+/// The version of the official downloader (the Agent), checked daily like the app's.
+pub const OFFICIAL_AGENT_VERSION: &str = "2.42.2.9922";
+
+/// What the official downloader calls itself to the version service and the CDN.
+pub const AGENT_USER_AGENT: &str = "agent/2.42.2.9922";
+
+/// What the official app's login window adds to the pages it opens, besides the `Device-Id`.
+pub const LOGIN_HEADERS: [(&str, &str); 3] = [("x-bnet-sso", "false"), ("create-account-rel-attribute", "internal"), ("external-login-supported", "true")];
+
 /// The headers with which the official app asks the login service to sign a page in with the session ticket.
 pub const SSO_HEADERS: [(&str, &str); 2] = [("x-bnet-sso", "true"), ("x-bnet-sso-redirect", "true")];
 
@@ -273,6 +285,8 @@ pub fn recv(sock: impl AsFd) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
 mod tests {
     #[test]
     fn the_user_agent_carries_the_official_versions() {
+        assert_eq!(super::APP_USER_AGENT, format!("Battle.net/{} (retail)", super::OFFICIAL_CLIENT_VERSION));
+        assert_eq!(super::AGENT_USER_AGENT, format!("agent/{}", super::OFFICIAL_AGENT_VERSION));
         assert_eq!(super::USER_AGENT, format!("Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Battle.net/{} (retail) Chrome/{} Safari/537.36", super::OFFICIAL_CLIENT_VERSION, super::OFFICIAL_CHROME_VERSION));
     }
 

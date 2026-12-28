@@ -21,6 +21,7 @@ bnet-ngdp = { path = "../ngdp" }
 bnet-tact = { path = "../tact" }
 bnet-casc = { path = "../casc" }
 bnet-proton = { path = "../proton" }
+percent-encoding = "2"
 anyhow.workspace = true
 tokio.workspace = true
 futures-util.workspace = true

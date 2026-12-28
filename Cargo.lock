@@ -739,6 +739,7 @@ dependencies = [
  "hex",
  "iana-time-zone",
  "md-5",
+ "percent-encoding",
  "regex",
  "serde",
  "serde_json",
@@ -780,6 +781,7 @@ dependencies = [
 name = "bnet-client-login"
 version = "0.1.1"
 dependencies = [
+ "bnet-client-webproto",
  "gdk",
  "glib",
  "gtk",
@@ -816,6 +818,7 @@ dependencies = [
 name = "bnet-ngdp"
 version = "0.1.1"
 dependencies = [
+ "bnet-client-webproto",
  "bytes",
  "hex",
  "md-5",

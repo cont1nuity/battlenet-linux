@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CDN: &str = "https://us.cdn.blizzard.com/tpr/catalogs";
-const VERSIONS: &str = "http://us.patch.battle.net:1119/catalogs/versions";
+const VERSIONS: &str = "https://us.version.battle.net/v2/products/catalogs/versions";
 const MAX_FILE: usize = 16_000_000;
 /// How long the newest database found is trusted before asking again.
 const FRESH_SECS: u64 = 6 * 3600;
@@ -227,6 +227,11 @@ fn dir() -> Option<PathBuf> {
 
 fn valid_hash(h: &str) -> bool {
     h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// For what the launcher fetches from Blizzard on its own: under the name of the official app or of its browser.
+pub(crate) fn client(user_agent: &str) -> reqwest::Client {
+    reqwest::Client::builder().user_agent(user_agent).timeout(std::time::Duration::from_secs(30)).build().unwrap_or_default()
 }
 
 async fn get(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {

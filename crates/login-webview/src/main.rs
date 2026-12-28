@@ -2,6 +2,7 @@
 //!
 //! No browser can open that address (port 0 is restricted), so it is caught as a navigation here,
 //! the same way the official client's embedded browser does.
+use bnet_client_webproto::{LOGIN_HEADERS, USER_AGENT};
 use std::io::Write;
 use std::sync::OnceLock;
 use tao::event::{Event, WindowEvent};
@@ -34,6 +35,22 @@ fn safe(url: &str) -> &str {
 
 fn is_callback(url: &str) -> bool {
     url.starts_with("http://localhost:0/") || url.starts_with("http://localhost:0?")
+}
+
+/// Blizzard's own sites, which are asked the way the official client asks them.
+fn blizzard(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    u.scheme() == "https" && u.host_str().is_some_and(|h| ["battle.net", "battlenet.com.cn", "blizzard.com"].iter().any(|d| h.strip_suffix(d).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))))
+}
+
+/// What the official client's login window sends with the page it opens.
+fn login_headers(device: Option<String>) -> wry::http::HeaderMap {
+    use wry::http::{HeaderMap, HeaderName, HeaderValue};
+    let mut headers: HeaderMap = LOGIN_HEADERS.iter().map(|(k, v)| (HeaderName::from_static(k), HeaderValue::from_static(v))).collect();
+    if let Some(v) = device.and_then(|d| HeaderValue::from_str(&d).ok()) {
+        headers.insert("device-id", v);
+    }
+    headers
 }
 
 /// WebKit does not save session cookies, and the login lives in them. Give them an expiry so the next window
@@ -302,12 +319,23 @@ fn main() {
     // without one nothing from the login stays on disk.
     let profile = std::env::var_os("BNET_CLIENT_LOGIN_DATA").map(std::path::PathBuf::from);
     let mut context = wry::WebContext::new(profile.clone());
-    let webview = WebViewBuilder::new_with_web_context(&mut context)
-        .with_url(&url)
+    let official = !browse && blizzard(&url);
+    // The address first: setting it drops headers given before.
+    let mut builder = WebViewBuilder::new_with_web_context(&mut context).with_url(&url);
+    if official {
+        builder = builder.with_user_agent(USER_AGENT).with_headers(login_headers(std::env::var("BNET_CLIENT_LOGIN_DEVICE").ok()));
+    }
+    let settings: std::rc::Rc<std::cell::OnceCell<webkit2gtk::Settings>> = Default::default();
+    let nav_settings = settings.clone();
+    let webview = builder
         .with_incognito(profile.is_none())
         // Script- and link-driven navigations.
         .with_navigation_handler(move |u| {
             log(&format!("navigate {}", safe(&u)));
+            // Google, Apple and the others turn away a browser that is not the one it says it is.
+            if let (true, Some(s)) = (official, nav_settings.get()) {
+                s.set_user_agent(blizzard(&u).then_some(USER_AGENT));
+            }
             if is_callback(&u) {
                 r1(&u);
                 return false;
@@ -325,8 +353,11 @@ fn main() {
         .expect("webview");
     // A server-side 302 skips the handler above: WebKit reports it as a redirect, then fails to load the address.
     let wk = webview.webview();
-    if let (true, Some(s)) = (std::env::var_os("BNET_CLIENT_LOGIN_GPU").is_none(), webkit2gtk::WebViewExt::settings(&wk)) {
-        s.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
+    if let Some(s) = webkit2gtk::WebViewExt::settings(&wk) {
+        if std::env::var_os("BNET_CLIENT_LOGIN_GPU").is_none() {
+            s.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
+        }
+        let _ = settings.set(s);
     }
     let shown = window.clone();
     wk.connect_uri_notify(move |w| {
@@ -388,4 +419,28 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_blizzards_own_sites_get_the_official_headers() {
+        for u in ["https://account.battle.net/login/en/login.app?app=app", "https://eu.account.battle.net/login/challenge/1", "https://account.battlenet.com.cn/login/en/"] {
+            assert!(blizzard(u), "{u}");
+        }
+        for u in ["https://accounts.google.com/", "https://battle.net.example/login/", "https://notbattle.net/", "http://account.battle.net/login/", "http://localhost:0/?ST=x"] {
+            assert!(!blizzard(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn the_device_is_left_out_when_it_is_not_known() {
+        let device = r#"{ "RGKY" : 1, "MAC" : 2 }"#;
+        let h = login_headers(Some(device.into()));
+        assert_eq!((h.len(), h["device-id"].to_str().unwrap(), h["x-bnet-sso"].to_str().unwrap()), (4, device, "false"));
+        assert_eq!(login_headers(None).len(), 3);
+        assert_eq!(login_headers(Some("a\nb".into())).len(), 3);
+    }
 }

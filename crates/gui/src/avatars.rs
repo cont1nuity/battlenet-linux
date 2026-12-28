@@ -113,7 +113,7 @@ pub(crate) fn spawn(done: impl Fn(u32, Option<RawIcon>) + Send + Sync + 'static)
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() else { return };
         rt.block_on(async move {
-            let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+            let client = crate::official::client(bnet_client_webproto::APP_USER_AGENT);
             let hashes: Arc<tokio::sync::OnceCell<Option<HashMap<u32, String>>>> = Arc::default();
             let gate = Arc::new(tokio::sync::Semaphore::new(8));
             let done = Arc::new(done);

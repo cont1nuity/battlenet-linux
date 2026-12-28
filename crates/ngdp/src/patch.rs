@@ -20,7 +20,7 @@ pub struct CdnEntry {
     pub config_path: String,
 }
 
-/// Client for the HTTP v1 patch service (`<region>.patch.battle.net:1119`).
+/// Client for the version service the official downloader asks (`<region>.version.battle.net`).
 #[derive(Debug, Clone)]
 pub struct PatchClient {
     client: reqwest::Client,
@@ -68,7 +68,7 @@ impl PatchClient {
     async fn get(&self, region: &str, product: &str, endpoint: &str) -> Result<String, Error> {
         let url = match &self.base {
             Some(base) => format!("{}/{}/{}", base.trim_end_matches('/'), product, endpoint),
-            None => format!("http://{}.patch.battle.net:1119/{}/{}", region, product, endpoint),
+            None => service_url(region, product, endpoint),
         };
         let resp = self.client.get(&url).send().await?;
         let status = resp.status();
@@ -81,6 +81,11 @@ impl PatchClient {
         }
         Ok(text)
     }
+}
+
+fn service_url(region: &str, product: &str, endpoint: &str) -> String {
+    let domain = if region == "cn" { "battlenet.com.cn" } else { "battle.net" };
+    format!("https://{region}.version.{domain}/v2/products/{product}/{endpoint}")
 }
 
 pub fn parse_versions(text: &str) -> Result<Vec<VersionEntry>, Error> {
@@ -173,10 +178,20 @@ mod tests {
         assert_eq!(us.servers[0], "http://level3.blizzard.com/?maxhosts=4");
     }
 
+    #[test]
+    fn the_service_has_a_host_per_region() {
+        assert_eq!(service_url("eu", "wow", "versions"), "https://eu.version.battle.net/v2/products/wow/versions");
+        assert_eq!(service_url("cn", "wow", "cdns"), "https://cn.version.battlenet.com.cn/v2/products/wow/cdns");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn versions_with_base_filters_region() {
         let body = fixture("versions.bpsv");
-        let addr = crate::test_http::spawn(move |_req| (200, vec![], body.clone().into_bytes())).await;
+        let addr = crate::test_http::spawn(move |req| {
+            assert_eq!(req.header("user-agent"), Some("agent/2.42.2.9922"));
+            (200, vec![], body.clone().into_bytes())
+        })
+        .await;
 
         let client = PatchClient::with_base(format!("http://{addr}"));
         let entries = client.versions("eu", "agent").await.unwrap();
