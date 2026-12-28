@@ -43,6 +43,8 @@ pub(crate) enum Msg {
     Web(crate::web::WebEvent),
     Gifts(Result<usize, String>),
     Lookup(String, Result<(), String>),
+    /// The game that kept a lookup from being made has ended.
+    LookupAgain(String),
     /// The game, whether something of it is in its folder, and whether `.build.info` leaves that out.
     NotInstalled(String, Option<String>),
     /// None if they could not be read.
@@ -1536,7 +1538,15 @@ impl App {
                     if let Some(t) = &minted {
                         let _ = login::store_minted_game_login(&game, &name, t.expose());
                     }
+                    let running = login::version_running(&game);
                     let r = login::lookup_account(&game, &name).map(|_| ()).map_err(|e| format!("{e:#}"));
+                    // It is refused while a version of the game runs. By the time that ends, this game or its login may be gone.
+                    if r.is_err() && (running || login::version_running(&game)) {
+                        while login::version_running(&game) {
+                            std::thread::sleep(Duration::from_secs(10));
+                        }
+                        return send(Msg::LookupAgain(name));
+                    }
                     send(Msg::Lookup(name, r));
                 });
             }
@@ -1912,6 +1922,12 @@ impl App {
                     if let Some(img) = img {
                         let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.w, img.h);
                         self.icons.insert(key, slint::Image::from_rgba8(buf));
+                    }
+                }
+                Msg::LookupAgain(n) => {
+                    // The open page asks again if it still needs to.
+                    if let Some(st) = self.states.get_mut(&n) {
+                        (st.lookup_busy, st.lookup_tried, st.dev_lookup_tried) = (false, false, false);
                     }
                 }
                 Msg::Lookup(n, r) => {

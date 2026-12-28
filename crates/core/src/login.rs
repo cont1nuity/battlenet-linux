@@ -224,8 +224,7 @@ pub(crate) fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Res
     if std::fs::read(&exe).map(|b| b != HELPER).unwrap_or(true) {
         std::fs::write(&exe, HELPER)?;
     }
-    let out = dir.join(format!("helper-out-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    let out = new_answer_file(&dir);
     let mut cmd = launch::build(game, exe.clone(), Some(dir.clone()), args.iter().map(|s| s.to_string()).collect())?;
     // Proton drops the console; the helper writes its result here instead.
     cmd.env("BNET_CLIENT_OUT", format!("Z:{}", out.display().to_string().replace('/', "\\")));
@@ -237,34 +236,66 @@ pub(crate) fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Res
     }
     // What Proton says goes to a file: when it fails, that is the only place that tells why.
     let log = logs_dir().join("helper.log");
+    // The Proton of an earlier call can still be writing to the old one.
+    let _ = std::fs::remove_file(&log);
     match std::fs::File::create(&log).and_then(|f| f.try_clone().map(|c| (f, c))) {
         Ok((f, f2)) => cmd.stdout(f).stderr(f2),
         Err(_) => cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()),
     };
-    let mut child = cmd.spawn().context("starting the token helper through Proton")?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let child = cmd.spawn().context("starting the token helper through Proton")?;
+    helper_answer(child, &out, &log, Duration::from_secs(90))
+}
+
+/// A file of its own for each answer: a helper given up on can still write later, and its answer, which may be a login
+/// token, must not count for the next call. Such files are deleted here, also those of a launcher that has ended.
+fn new_answer_file(dir: &Path) -> PathBuf {
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let me = std::process::id().to_string();
+    for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = old.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("helper-out-").and_then(|n| n.split(['-', '.']).next()) else { continue };
+        if pid == me || !Path::new("/proc").join(pid).exists() {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    dir.join(format!("helper-out-{me}-{}.txt", CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// What the helper writes to `out`. Proton itself stays until every program in the prefix has ended, a running game
+/// included, so it is not waited for.
+fn helper_answer(mut child: std::process::Child, out: &Path, log: &Path, limit: Duration) -> Result<String> {
+    let mut deadline = std::time::Instant::now() + limit;
+    let mut ended = false;
     loop {
-        if let Some(st) = child.try_wait()? {
-            if !st.success() {
-                bail!("token helper failed ({st}){}", helper_log_tail(&log));
+        // Every answer ends with a line break, so a part of one does not count.
+        if let Some(s) = std::fs::read_to_string(out).ok().filter(|s| s.ends_with('\n')) {
+            let _ = std::fs::remove_file(out);
+            // With nothing else running it ends by itself now, before the game starts in the same prefix.
+            let grace = std::time::Instant::now() + Duration::from_secs(3);
+            while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < grace {
+                std::thread::sleep(Duration::from_millis(100));
             }
-            break;
+            // Nobody else would clear it away once it ends.
+            std::thread::spawn(move || child.wait());
+            return Ok(s.trim().to_string());
+        }
+        if !ended && let Some(st) = child.try_wait()? {
+            if !st.success() {
+                bail!("token helper failed ({st}){}", helper_log_tail(log));
+            }
+            // The helper's file may land a moment after the process exits.
+            (ended, deadline) = (true, std::time::Instant::now() + Duration::from_secs(5));
         }
         if std::time::Instant::now() > deadline {
+            if ended {
+                bail!("token helper reported nothing");
+            }
             let _ = child.kill();
-            bail!("token helper timed out{}", helper_log_tail(&log));
+            let _ = child.wait();
+            bail!("token helper timed out{}", helper_log_tail(log));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    // The helper's file may land a moment after the process exits.
-    for _ in 0..20 {
-        if let Some(s) = std::fs::read_to_string(&out).ok().filter(|s| !s.trim().is_empty()) {
-            let _ = std::fs::remove_file(&out);
-            return Ok(s.trim().to_string());
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    bail!("token helper reported nothing")
 }
 
 /// Stores the token for the game, which logs in with it at its next start.
@@ -275,7 +306,7 @@ fn store_game_token(game: &Game, name: &str, token: &str) -> Result<Saved> {
     let ((text, speech), (keep_text, keep_speech)) = (locales_with(game, &tags), locales_to_keep(game, &tags));
     let r = run_helper(game, &["write", &key, &region, &text, &speech, &keep_text, &keep_speech], Some(token))?;
     if r != "ok" {
-        bail!("token helper said: {r}");
+        bail!("token helper could not store the login");
     }
     let account_id = token.rsplit('-').next().unwrap_or("").to_string();
     // A fresh token for the same account keeps what was looked up before.
@@ -562,13 +593,24 @@ pub fn chat_credentials(game: &Game) -> Result<crate::social::Credentials> {
     Ok(crate::social::Credentials { token, region: game.region.clone(), build, program: crate::bgs::program_code("App"), platform: "Win".into(), locale: locales_of(game).0, challenge: Some(challenge), email, token_source: Some(source) })
 }
 
+/// Whether this game or another version of it runs, whoever started it. Looks at every process.
+pub fn version_running(game: &Game) -> bool {
+    let cfg = crate::config::Config::load(&crate::config::config_path()).unwrap_or_default();
+    !crate::update::running_in(version_folders(&cfg, game).into_iter()).is_empty()
+}
+
+fn version_folders<'a>(cfg: &'a crate::config::Config, game: &'a Game) -> Vec<&'a Path> {
+    let family = crate::catalog::family_id(&game.product);
+    let others = cfg.games.values().filter(|g| crate::catalog::family_id(&g.product) == family);
+    others.chain([game]).map(|g| g.root.as_path()).collect()
+}
+
 /// Asks the game service who the saved login belongs to and which WoW licenses the account has, and remembers the answer.
 ///
-/// This is a game session of its own, so it is refused while the game runs.
+/// This is a game session of its own, so it is refused while the game or another version of it runs.
 pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
-    if launch::game_running_for(game) {
-        bail!("close the game first: looking up accounts is a game session of its own");
-    }
+    let refuse_while_running = || if version_running(game) { Err(anyhow::anyhow!("close the game first: looking up accounts is a game session of its own")) } else { Ok(()) };
+    refuse_while_running()?;
     let mut saved = account_login(game, name).context("not logged in")?;
     let token = match export_token(game) {
         Ok(t) => t,
@@ -584,6 +626,8 @@ pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
     let build = rt.block_on(crate::update::remote_version(&game.region, &game.product))?.build_id;
     let (locale, _) = locales_of(game);
     let ask = |token: &str| {
+        // Getting here can take minutes, and a game may have started meanwhile.
+        refuse_while_running()?;
         rt.block_on(crate::bgs::lookup(
             &game.region,
             &crate::bgs::Params { token, build: u64::from(build), program: crate::bgs::program_code(&key), platform: "Wn64", locale: &locale, region_id: crate::bgs::endpoint(&game.region)?.1 },
@@ -613,7 +657,7 @@ pub fn clear_login(game: &Game, _name: &str) -> Result<()> {
     let key = launch_key(game)?;
     let r = run_helper(game, &["clear", &key], None)?;
     if r != "ok" {
-        bail!("token helper said: {r}");
+        bail!("token helper could not remove the login");
     }
     // The one login covers every game, so it goes for all of them.
     clear_app_login();
@@ -632,7 +676,7 @@ pub fn set_game_account(game: &Game, name: &str) -> Result<()> {
     }
     let r = run_helper(game, &["set", &launch_key(game)?, "GAME_ACCOUNT", name], None)?;
     if r != "ok" {
-        bail!("token helper said: {r}");
+        bail!("token helper could not store the game account");
     }
     Ok(())
 }
@@ -665,10 +709,11 @@ impl Saved {
         if crate::catalog::is_test_realm(product) { &self.dev_licenses } else { &self.licenses }
     }
 
-    /// The license picked for a version, if it still exists.
+    /// The license picked for a version, if it still exists. Before the first lookup nothing is known to be gone.
     pub fn choice(&self, product: &str) -> Option<String> {
         let pick = all_choices().get(&self.account_id)?.get(product)?.clone();
-        self.licenses_for(product).iter().any(|l| l.name == pick).then_some(pick)
+        let list = self.licenses_for(product);
+        (list.is_empty() || list.iter().any(|l| l.name == pick)).then_some(pick)
     }
 
     /// The license a version plays with: the one picked; else for a development build the first test license; else the
@@ -864,6 +909,44 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "EU-0123456789abcdef0123456789abcdef-123456789";
+
+    #[test]
+    fn a_running_version_in_another_folder_counts() {
+        let mut cfg: crate::config::Config = toml::from_str("[games]\nwow = { product = \"wow\", root = \"/games/wow\", region = \"eu\" }\nera = { product = \"wow_classic_era\", root = \"/games/era\", region = \"eu\" }\nd4 = { product = \"fenris\", root = \"/games/d4\", region = \"eu\" }\n").unwrap();
+        let era = cfg.games.remove("era").unwrap();
+        assert_eq!(version_folders(&cfg, &era), [Path::new("/games/wow"), Path::new("/games/era")]);
+    }
+
+    #[test]
+    fn a_late_answer_does_not_count_for_the_next_call() {
+        let d = tempfile::tempdir().unwrap();
+        let first = new_answer_file(d.path());
+        let (ended, other) = (d.path().join("helper-out-4294967295.txt"), d.path().join("helper-out-1-0.txt"));
+        for f in [&first, &ended, &other] {
+            std::fs::write(f, "EU-token\n").unwrap();
+        }
+        let second = new_answer_file(d.path());
+        assert_ne!(first, second);
+        assert!(!first.exists() && !second.exists() && !ended.exists());
+        assert!(other.exists(), "another launcher or the command line waits for it");
+    }
+
+    #[test]
+    fn the_helpers_answer_is_taken_while_proton_still_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let (out, log) = (d.path().join("out"), d.path().join("log"));
+        let run = |script: &str| {
+            let child = std::process::Command::new("sh").args(["-c", script]).current_dir(d.path()).spawn().unwrap();
+            helper_answer(child, &out, &log, Duration::from_secs(3))
+        };
+        // Another game keeps the prefix in use.
+        let start = std::time::Instant::now();
+        assert_eq!(run("printf Wo > out; sleep 1; printf 'W2\\r\\n' >> out; exec sleep 60").unwrap(), "WoW2", "not half of it");
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert!(!out.exists(), "the next one must not read it");
+        assert!(run("exec sleep 60").unwrap_err().to_string().contains("timed out"));
+        assert!(run("exit 3").unwrap_err().to_string().contains("failed"));
+    }
 
     #[test]
     fn logs_never_keep_a_login_token() {
