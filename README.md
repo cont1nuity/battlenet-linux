@@ -7,6 +7,8 @@
 **An unofficial Battle.net launcher for Linux, written in Rust.**<br>
 Install, update and start Blizzard games through Proton, with friends, chat, shop and news in one window.
 
+**Not made or approved by Blizzard, and [against their EULA](#blizzards-eula). Using it can cost you your account.**
+
 [![CI](https://github.com/muleyo/battlenet-linux/actions/workflows/ci.yml/badge.svg)](https://github.com/muleyo/battlenet-linux/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/muleyo/battlenet-linux?color=148eff)](https://github.com/muleyo/battlenet-linux/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-informational)](#license)
@@ -16,6 +18,14 @@ Install, update and start Blizzard games through Proton, with friends, chat, sho
 <img src="docs/screenshots/main.png" alt="The launcher with the games library and the friends list" width="820">
 
 </div>
+
+> [!WARNING]
+> **Using this launcher breaks Blizzard's End User License Agreement.** The EULA does not allow connecting to
+> Battle.net with programs Blizzard has not authorized, and Blizzard has not authorized this one. They can suspend or
+> close your Battle.net account for it, with everything on it and without a refund.
+>
+> Read [what the EULA says](#blizzards-eula) before you log in. If you can't afford to lose your account, use the
+> official Battle.net app.
 
 ---
 
@@ -107,6 +117,7 @@ Keep `bnet-client-gui`, `bnet-client-web` and `bnet-client-login` in the same di
 1. Start the launcher (`bnet-client-gui`, or "Battle.net" in your application menu).
 2. **Add a game**: pick an existing install folder, or install one from Blizzard's servers.
 3. **Log in** with the button in the top bar. Do it once; the launcher renews the game login itself.
+   This is the step that puts your account at risk, see [Blizzard's EULA](#blizzards-eula).
 4. Press **Play**.
 
 The same from a terminal:
@@ -147,16 +158,40 @@ Settings live in `~/.config/bnet-client/config.toml`, state (login, logs) in `~/
   itself: a little more work for the processor, the same page.
   A session with both set uses Wayland; start it with `env -u WAYLAND_DISPLAY bnet-client` to use X11 (through Xwayland).
   `BNET_CLIENT_WEB_STATS=1` logs how many pictures the page makes per second on Wayland.
+- **What Blizzard sees.** The launcher signs in the way the official app does, and under its name. That includes the
+  app's description of your PC, sent with the login page: a random id and short hashes of the computer and user name,
+  language, time zone, Windows version, processor, memory and network card. World of Warcraft has the same check
+  built in.
 - **Groups** in the chat window are not implemented yet; whispers and friends are.
 - The first version has only been used with World of Warcraft in daily life. Other games install and launch through
   the same code, but are less tested. Reports are welcome.
 
+## Blizzard's EULA
+
+You accepted the [Blizzard End User License Agreement](https://www.blizzard.com/en-us/legal/fba4d00f-c7e4-4883-b8b9-1b4500a402ea/blizzard-end-user-license-agreement)
+when you made your Battle.net account. Section 1.C lists what it does not allow. These parts are about programs like
+this one (quoted from the version of March 21, 2024):
+
+- "any connection using third-party programs or tools not expressly authorized by Blizzard"
+- to "intercept, emulate or redirect the communication protocols used by Blizzard in any way, for any purpose"
+- to "reverse engineer, derive source code from, modify, disassemble, decompile" the platform, which includes the
+  Battle.net app
+
+What that means for you:
+
+- Blizzard may suspend or end your account and your game licenses, with or without a warning. You lose access to your
+  games, characters, items and Battle.net balance, and there is no refund.
+- The launcher is no cheat: it does not read or change a running game. The EULA forbids it all the same.
+- We cannot tell you how likely a ban is, and we cannot help you get an account back.
+
+This is our reading and not legal advice. The EULA changes, and yours may differ by region, so read the current one.
+
 ## Disclaimer
 
 This is an independent project. It is **not affiliated with, endorsed by or connected to Blizzard Entertainment**.
-Battle.net, World of Warcraft and the other game names are trademarks of Blizzard Entertainment, Inc. The launcher
-uses your own Battle.net account and your own game files, and ships no Blizzard assets. Use it at your own risk;
-check Blizzard's terms of service before you do.
+Battle.net, its logo, World of Warcraft and the other game names are trademarks of Blizzard Entertainment, Inc. The
+launcher uses your own Battle.net account and downloads the games from Blizzard's servers; it comes with no game files.
+You use it at your own risk.
 
 ## Contributing
 
