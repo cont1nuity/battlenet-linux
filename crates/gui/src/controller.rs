@@ -583,7 +583,13 @@ impl App {
         let cfg_path = config_path();
         let (mut cfg, error) = match Config::load(&cfg_path) {
             Ok(c) => (c, None),
-            Err(e) => (Config::default(), Some(format!("{e:#}"))),
+            Err(e) => {
+                // The error bar has one line; where the file is broken is for the terminal.
+                eprintln!("{e:#}");
+                let kept = Config::keep_unreadable(&cfg_path).ok().and_then(|p| Some(p.file_name()?.display().to_string()));
+                let text = kept.map_or_else(|| format!("{e:#}"), |k| format!("Your settings cannot be read, so the defaults are used. Quit the launcher before you repair {k} and put it back."));
+                (Config::default(), Some(text))
+            }
         };
         cfg.fill_region();
         // After an update the changes are shown once; a config that could not be read is not written over.

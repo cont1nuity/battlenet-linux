@@ -531,17 +531,20 @@ fn rewrite_build_info(inst: &Install, game: &Game, root: &Path, v: &VersionEntry
     Ok(())
 }
 
-/// Replaces a file by writing a temporary one next to it and renaming; when the folder does not allow new files,
-/// the existing file is rewritten in place instead.
+/// Replaces a file by writing a temporary one next to it and renaming; when the folder does not allow new files or
+/// the file is a mount of its own, the existing file is rewritten in place instead.
 pub(crate) fn write_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("bnr-tmp");
-    match std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && path.is_file() => {
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::write(path, bytes)
-        }
-        r => r,
-    }
+    let replaced = std::fs::write(&tmp, bytes).and_then(|()| {
+        // Who may read it stays as it was; not every drive knows permissions.
+        let _ = path.metadata().and_then(|m| std::fs::set_permissions(&tmp, m.permissions()));
+        std::fs::rename(&tmp, path)
+    });
+    let Err(e) = replaced else { return Ok(()) };
+    let _ = std::fs::remove_file(&tmp);
+    // A file mounted on its own can sit in a read-only folder.
+    let in_place = matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::ReadOnlyFilesystem);
+    if in_place && path.is_file() { std::fs::write(path, bytes) } else { Err(e) }
 }
 
 fn md5_file(p: &Path) -> std::io::Result<Key> {
