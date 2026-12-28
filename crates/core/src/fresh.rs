@@ -332,16 +332,35 @@ pub async fn offer(remote: &Remote, root: Option<&Path>, region: &str, locale: &
     let files = FileSizes::fetch(remote, &info, root, None).await?;
     let tags = match (skip_packages, before) {
         (Some(chosen), _) => pick_tags(&files.tags, &info, region, locale, speech, chosen)?,
-        (None, Some(tags)) => tags.to_string(),
+        (None, Some(tags)) => in_region(tags, &files.tags, region),
         (None, None) => {
+            // The language comes from another version in the folder or from the system: this one may not have it.
+            let offered = offered_locales(info.locales.clone(), &files.tags);
+            let (locale, speech) = (&one_of(&offered, locale), speech.map(|s| one_of(&offered, s)));
             let skip = default_skip(&info.packages);
             // This happens outside the install dialog, which is the place to choose.
             check_choice(&files.tags, &info.packages, &skip).map_err(|e| anyhow::anyhow!("{e}: remove it from the launcher and install it again from there"))?;
-            pick_tags(&files.tags, &info, region, locale, speech, &skip)?
+            pick_tags(&files.tags, &info, region, locale, speech.as_deref(), &skip)?
         }
     };
     let (_, bytes) = files.size(&tags);
     Ok(Offer { info, version: remote.version.versions_name.clone(), tags, bytes })
+}
+
+fn one_of(offered: &[String], locale: &str) -> String {
+    if offered.is_empty() || offered.iter().any(|l| l == locale) { locale.to_string() } else { default_locale(offered) }
+}
+
+/// The remembered `tags` for `region`: another one may have been set since.
+fn in_region(tags: &str, manifest: &[(String, u16)], region: &str) -> String {
+    let (upper, separator) = (region.to_uppercase(), [' ', ':', '?']);
+    let kind = |tag: &str| manifest.iter().find(|(t, _)| t == tag).map(|(_, k)| k);
+    let Some(regions) = kind(&upper) else { return tags.to_string() };
+    let word = |w: &str| {
+        let name = w.trim_end_matches(separator);
+        if kind(name) == Some(regions) { w.replacen(name, &upper, 1) } else { w.to_string() }
+    };
+    tags.split_inclusive(separator).map(word).collect()
 }
 
 /// Free bytes on the filesystem holding `dir` (or its nearest existing parent).
@@ -546,6 +565,22 @@ mod tests {
         assert_eq!(offered(&["enUS", "enGB", "deDE"], &[("Win64", 1), ("deDE", 3), ("enUS", 3)]), "enUS deDE");
         assert_eq!(offered(&[], &[("Windows", 1), ("deDE", 2), ("plPL", 2)]), "deDE plPL");
         assert_eq!(offered(&["enUS", "deDE"], &[("Windows", 1)]), "enUS deDE", "the files do not say");
+    }
+
+    #[test]
+    fn a_language_a_version_does_not_have_gives_way_to_one_it_has() {
+        let offered = ["deDE", "enUS"].map(String::from);
+        assert_eq!(one_of(&offered, "deDE"), "deDE");
+        assert!(offered.contains(&one_of(&offered, "itIT")), "Retail beside it may be Italian");
+        assert_eq!(one_of(&[], "itIT"), "itIT", "nothing tells what it has");
+    }
+
+    #[test]
+    fn remembered_tags_follow_the_region() {
+        let files = tags(&[("EU", 5), ("US", 5), ("enUS", 3), ("HighRes", 6)]);
+        let kept = "Windows EU? enUS speech?:Windows EU enUS text? HighRes";
+        assert_eq!(in_region(kept, &files, "us"), "Windows US? enUS speech?:Windows US enUS text? HighRes");
+        assert_eq!((in_region(kept, &files, "eu").as_str(), in_region(kept, &files, "tw").as_str()), (kept, kept));
     }
 
     #[test]

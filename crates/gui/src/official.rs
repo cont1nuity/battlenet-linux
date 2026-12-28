@@ -6,13 +6,21 @@ use bnet_core::social::Possessions;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CDN: &str = "https://us.cdn.blizzard.com/tpr/catalogs";
 const VERSIONS: &str = "http://us.patch.battle.net:1119/catalogs/versions";
 const MAX_FILE: usize = 16_000_000;
 /// How long the newest database found is trusted before asking again.
-pub(crate) const FRESH_SECS: u64 = 6 * 3600;
+const FRESH_SECS: u64 = 6 * 3600;
+/// The newest database could not be asked for, so an old one is in use.
+static OUTDATED: AtomicBool = AtomicBool::new(false);
+
+/// How long what the database says is good for: a little longer than the saved one, or until the network may be back.
+pub(crate) fn good_for() -> Duration {
+    Duration::from_secs(if OUTDATED.load(Ordering::Relaxed) { 300 } else { FRESH_SECS + 600 })
+}
 
 /// What to fetch for a game.
 #[derive(Clone, Copy, Default)]
@@ -275,6 +283,7 @@ async fn root_hash(client: &reqwest::Client) -> Option<String> {
         config.lines().find_map(|l| l.strip_prefix("root = ")).map(|h| h.trim().to_string()).filter(|h| valid_hash(h))
     }
     .await;
+    OUTDATED.store(fresh.is_none(), Ordering::Relaxed);
     match fresh {
         Some(h) => {
             let _ = std::fs::create_dir_all(pointer.parent()?);

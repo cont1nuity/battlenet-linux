@@ -867,8 +867,8 @@ impl App {
         if self.avatar_tx.is_some() {
             use crate::official::Want;
             let mut jobs: Vec<(String, Want)> = Vec::new();
-            // Betas end and test realms open while the launcher runs. A little later than the saved database goes stale.
-            let offer = self.offers_asked.is_none_or(|t| t.elapsed() > Duration::from_secs(crate::official::FRESH_SECS + 600));
+            // Betas end and test realms open while the launcher runs.
+            let offer = self.offers_asked.is_none_or(|t| t.elapsed() > crate::official::good_for());
             if offer {
                 self.offers_asked = Some(Instant::now());
             }
