@@ -60,6 +60,8 @@ pub(crate) enum Msg {
     Upgrade(String, Option<crate::official::Upgrade>),
     /// What the product database says about who has a game.
     Offer(String, crate::official::Offer),
+    /// All offers were asked for; whether each came from the newest database.
+    OffersAsked(bool),
     AppRelease(Result<Option<crate::selfupdate::Release>, String>),
     AppProgress(u8),
     AppInstalled(Result<(), String>),
@@ -382,7 +384,7 @@ pub(crate) struct App {
     pub(crate) upgrades: HashMap<String, crate::official::Upgrade>,
     /// Who has which game, by the first product of its family, and what the account has, once the service said it.
     pub(crate) offers: HashMap<String, crate::official::Offer>,
-    offers_asked: Option<Instant>,
+    offers_due: Instant,
     possessions: Option<social::Possessions>,
     pub(crate) app_update: AppUpdate,
     /// The window about the launcher's update is open, and the result of a check the user asked for is awaited.
@@ -672,7 +674,7 @@ impl App {
             gifts_busy: false,
             upgrades: HashMap::new(),
             offers: HashMap::new(),
-            offers_asked: None,
+            offers_due: Instant::now(),
             possessions: None,
             app_update: AppUpdate::Idle,
             update_popup: false,
@@ -868,9 +870,10 @@ impl App {
             use crate::official::Want;
             let mut jobs: Vec<(String, Want)> = Vec::new();
             // Betas end and test realms open while the launcher runs.
-            let offer = self.offers_asked.is_none_or(|t| t.elapsed() > crate::official::good_for());
+            let offer = Instant::now() >= self.offers_due;
             if offer {
-                self.offers_asked = Some(Instant::now());
+                // Not again before `OffersAsked`: on a network that hangs this takes long.
+                self.offers_due = Instant::now() + Duration::from_secs(3600);
             }
             for f in bnet_core::catalog::families() {
                 let card = self.icon_requested.insert(format!("card:{f}"));
@@ -895,8 +898,10 @@ impl App {
                     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
                     rt.block_on(async move {
                         let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap_or_default();
+                        let mut newest = true;
                         for (product, want) in jobs {
                             let art = crate::official::fetch(&client, &product, want).await;
+                            newest &= !art.offer_failed;
                             if let Some(offer) = art.offer {
                                 send(Msg::Offer(product.clone(), offer));
                             }
@@ -915,6 +920,9 @@ impl App {
                                 send(Msg::Icon(format!("panel:{product}"), art.panel));
                                 send(Msg::Icon(format!("logo:{product}"), art.logo));
                             }
+                        }
+                        if offer {
+                            send(Msg::OffersAsked(newest));
                         }
                     });
                 });
@@ -1828,6 +1836,7 @@ impl App {
                         self.upgrades.remove(&product);
                     }
                 },
+                Msg::OffersAsked(newest) => self.offers_due = Instant::now() + crate::official::good_for(newest),
                 Msg::Offer(family, offer) => {
                     self.offers.insert(family, offer);
                     self.mark_owned();

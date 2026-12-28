@@ -209,6 +209,9 @@ async fn main() -> Result<()> {
             let entry = bnet_core::catalog::find(&product).with_context(|| format!("'{product}' is not in the catalog, see `bnet-client games`"))?;
             let remote = bnet_core::fresh::fetch_remote(&region, &product).await?;
             let (info, _) = bnet_core::fresh::installable(&remote).await?;
+            if let Some(id) = with.iter().chain(&skip).find(|id| !info.packages.iter().any(|p| p.id == **id)) {
+                bail!("{product} has no optional part '{id}'");
+            }
             skip.extend(bnet_core::fresh::default_skip(&info.packages).into_iter().filter(|id| !with.contains(id)));
             for p in info.packages.iter().filter(|p| skip.contains(&p.id)) {
                 eprintln!("not installed: {} (add it with --with {})", p.title, p.id);

@@ -6,7 +6,6 @@ use bnet_core::social::Possessions;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CDN: &str = "https://us.cdn.blizzard.com/tpr/catalogs";
@@ -14,12 +13,11 @@ const VERSIONS: &str = "http://us.patch.battle.net:1119/catalogs/versions";
 const MAX_FILE: usize = 16_000_000;
 /// How long the newest database found is trusted before asking again.
 const FRESH_SECS: u64 = 6 * 3600;
-/// The newest database could not be asked for, so an old one is in use.
-static OUTDATED: AtomicBool = AtomicBool::new(false);
 
-/// How long what the database says is good for: a little longer than the saved one, or until the network may be back.
-pub(crate) fn good_for() -> Duration {
-    Duration::from_secs(if OUTDATED.load(Ordering::Relaxed) { 300 } else { FRESH_SECS + 600 })
+/// How long offers are good for: an hour, as the saved database may be about to run out, or until the network may be back
+/// when not all of them came from the newest one.
+pub(crate) fn good_for(newest: bool) -> Duration {
+    Duration::from_secs(if newest { 3600 } else { 300 })
 }
 
 /// What to fetch for a game.
@@ -45,6 +43,8 @@ pub(crate) struct Art {
     pub icon: Option<Vec<u8>>,
     pub upgrade: Option<Upgrade>,
     pub offer: Option<Offer>,
+    /// The offer is missing or from an old database, since the newest one could not be had.
+    pub offer_failed: bool,
 }
 
 /// Which accounts have a game (see `owned`), and which of its versions can be played (see `unavailable`).
@@ -191,6 +191,7 @@ fn applies(condition: &Value, have: &Possessions, region: &str) -> Option<bool> 
     let any = |results: Vec<Option<bool>>, wanted: bool| {
         if results.contains(&Some(wanted)) { Some(true) } else if results.contains(&None) { None } else { Some(false) }
     };
+    let here = |r: &Value| r.as_str().is_some_and(|r| r.eq_ignore_ascii_case(region));
     let results = parts.iter().map(|(kind, v)| {
         let each = || v.as_array().into_iter().flatten().map(|c| applies(c, have, region)).collect();
         match kind.as_str() {
@@ -203,8 +204,14 @@ fn applies(condition: &Value, have: &Possessions, region: &str) -> Option<bool> 
                 licenses_in(condition, &mut ids);
                 Some(ids.iter().any(|id| have.licenses.contains(id)))
             }
-            "game_account" => v["program_id"].as_str().map(|p| have.programs.contains(&program_code(p))),
-            "account_region" => v.as_array().map(|r| r.iter().any(|r| r.as_str().is_some_and(|r| r.eq_ignore_ascii_case(region)))),
+            // One in another region is not known here.
+            "game_account" => v["program_id"].as_str().and_then(|p| match &v["region"] {
+                _ if !have.programs.contains(&program_code(p)) => Some(false),
+                Value::Null => Some(true),
+                Value::Array(regions) => regions.iter().any(here).then_some(true),
+                one => here(one).then_some(true),
+            }),
+            "account_region" => v.as_array().map(|r| r.iter().any(here)),
             // An internet café.
             "igr" => Some(*v == false),
             _ => None,
@@ -242,7 +249,9 @@ async fn blob(client: &reqwest::Client, hash: &str) -> Option<Vec<u8>> {
     }
     let b = get(client, &format!("{CDN}/data/{}/{}/{hash}", &hash[..2], &hash[2..4])).await?;
     let _ = std::fs::create_dir_all(file.parent()?);
-    let _ = std::fs::write(&file, &b);
+    // Whole or not at all: what is there is never fetched again.
+    let part = file.with_extension("part");
+    let _ = std::fs::write(&part, &b).and_then(|()| std::fs::rename(&part, &file));
     Some(b)
 }
 
@@ -250,18 +259,19 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The hash of the newest database's root file.
-async fn root_hash(client: &reqwest::Client) -> Option<String> {
+/// The hash of the newest database's root file, or of the last one known when that cannot be asked for, and whether it is
+/// the newest.
+async fn root_hash(client: &reqwest::Client) -> Option<(String, bool)> {
     let pointer = dir()?.join("root");
     let saved = std::fs::read_to_string(&pointer).ok().and_then(|s| {
         let (t, h) = s.trim().split_once(' ')?;
         Some((t.parse::<u64>().ok()?, h.to_string()))
     });
     if let Some((t, h)) = &saved
-        && now().saturating_sub(*t) < FRESH_SECS
+        && now().abs_diff(*t) < FRESH_SECS
         && valid_hash(h)
     {
-        return Some(h.clone());
+        return Some((h.clone(), true));
     }
     let fresh = async {
         let versions = String::from_utf8(get(client, VERSIONS).await?).ok()?;
@@ -283,19 +293,23 @@ async fn root_hash(client: &reqwest::Client) -> Option<String> {
         config.lines().find_map(|l| l.strip_prefix("root = ")).map(|h| h.trim().to_string()).filter(|h| valid_hash(h))
     }
     .await;
-    OUTDATED.store(fresh.is_none(), Ordering::Relaxed);
     match fresh {
         Some(h) => {
             let _ = std::fs::create_dir_all(pointer.parent()?);
             let _ = std::fs::write(&pointer, format!("{} {h}", now()));
-            Some(h)
+            Some((h, true))
         }
-        None => saved.map(|(_, h)| h).filter(|h| valid_hash(h)),
+        None => saved.map(|(_, h)| (h, false)).filter(|(h, _)| valid_hash(h)),
     }
 }
 
 async fn json(client: &reqwest::Client, hash: &str) -> Option<Value> {
-    serde_json::from_slice(&blob(client, hash).await?).ok()
+    let parsed = serde_json::from_slice(&blob(client, hash).await?).ok();
+    if parsed.is_none() {
+        // Half written by a version before this one, or the disk was full.
+        let _ = std::fs::remove_file(dir()?.join(hash));
+    }
+    parsed
 }
 
 /// The fragment (one game's part of the database) by name.
@@ -390,7 +404,9 @@ fn decode(bytes: &[u8], max: u32) -> Option<RawIcon> {
 pub(crate) async fn fetch(client: &reqwest::Client, product: &str, want: Want) -> Art {
     let mut art = Art::default();
     let Some(name) = fragment_name(product) else { return art };
-    let Some(root) = json(client, &root_hash(client).await.unwrap_or_default()).await else { return art };
+    art.offer_failed = want.offer;
+    let Some((hash, newest)) = root_hash(client).await else { return art };
+    let Some(root) = json(client, &hash).await else { return art };
     let Some(frag) = fragment(client, &root, name).await else { return art };
     let keys = if name == "world_of_warcraft" { wow_keys(product) } else { plain_keys(&frag) };
     if want.upgrade {
@@ -406,6 +422,7 @@ pub(crate) async fn fetch(client: &reqwest::Client, product: &str, want: Want) -
     }
     if want.offer {
         art.offer = offer_of(&frag);
+        art.offer_failed = !newest || art.offer.is_none();
     }
     if want.card
         && let Some(h) = file_hash(&frag, &keys.card)
@@ -482,6 +499,11 @@ mod tests {
             (r#"{"none_of": [{"something_new": 1}, {"license_id": 92204}]}"#, false),
             (r#"{"all_of": [{"something_new": 1}, {"license_id": 1}]}"#, false),
             (r#"{"account_region": "CN"}"#, true),
+            (r#"{"game_account": {"program_id": "Pro", "region": ["US", "EU"]}}"#, true),
+            (r#"{"not": {"game_account": {"program_id": "Pro", "region": "EU"}}}"#, false),
+            (r#"{"not": {"game_account": {"program_id": "Pro", "region": ["CN"]}}}"#, true),
+            (r#"{"game_account": {"program_id": "Pro", "region": ["CN"]}}"#, true),
+            (r#"{"game_account": {"program_id": "AUKS", "region": ["EU"]}}"#, false),
         ] {
             assert_eq!(owned(json(condition), "retail"), yes, "{condition}");
         }
@@ -509,6 +531,21 @@ mod tests {
         // A live version keeps Play, and so does one the database says nothing about.
         assert_eq!(all(Some(&have)), [true, false, true, false, false, false].map(Some));
         assert_eq!(all(None), [Some(true), None, None, Some(false), Some(false), Some(false)]);
+
+        // The Beta's own rule, for when Blizzard opens it again: a WoW account outside China with one of the licenses.
+        let beta = super::offer_of(&serde_json::json!({
+            "installs": {"wow_beta": {"tact_product": "wow_beta"}},
+            "products": [{"base": {"types": {"beta": {"uid": "wow_beta"}}}}],
+            "program_configuration": {"WoW": {"run_each_rule": [{
+                "actions": [{"add_product": {"level": "program", "product_id": {"id": "WoWX12", "type": "beta"}}}],
+                "match": {"all_of": [{"not": {"game_account": {"program_id": "WoW", "region": ["CN"]}}}, {"license_id": [1126660, 1106074]}]}}]}},
+        }))
+        .unwrap();
+        let blocked = |license: u64, region: &str| {
+            let have = Possessions { licenses: [license].into(), programs: [program_code("WoW")].into() };
+            super::unavailable("wow_beta", &beta, Some(&have), region).unwrap()
+        };
+        assert_eq!([blocked(1126660, "eu"), blocked(1, "eu"), blocked(1126660, "cn")], [false, true, true]);
     }
 
     #[test]
