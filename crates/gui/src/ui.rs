@@ -2208,6 +2208,9 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     });
     on!(on_cancel_answer, |a, win, delete, prefix| {
         a.cancel_install(delete, prefix);
+        if a.cancel_ask.is_some() {
+            win.set_cancel_changed(true);
+        }
     });
     on!(on_cancel_dismiss, |a, win| {
         a.cancel_ask = None;
@@ -3144,7 +3147,11 @@ mod tests {
                 std::fs::create_dir(root.join("Data")).unwrap();
                 a.sender()(crate::controller::Msg::New("my-d4".into(), vec!["Data".into()]));
                 a.drain();
-                a.cancel_install(true, false);
+                drop(a);
+                assert!(!w.get_cancel_changed());
+                w.invoke_cancel_answer(true, false);
+                assert!(w.get_cancel_open() && w.get_cancel_changed() && w.get_cancel_entries() == ".build.info, Data", "it says why it asks again");
+                let mut a = app.borrow_mut();
                 assert_eq!(a.cancel_ask.take().unwrap().2, [root.join(".build.info"), root.join("Data")], "the list grew meanwhile, so it asks again");
                 assert!(root.join(".build.info").exists() && a.cfg.games.contains_key("my-d4"));
 

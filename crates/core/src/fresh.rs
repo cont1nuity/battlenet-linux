@@ -534,7 +534,8 @@ pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &
         update::update(&inst, game, &forced, rep).await?;
         return Ok(());
     }
-    // Containerless: no storage to commit; record the finished build.
+    // Not after a cancel, which may delete the files. Containerless: no storage to commit; record the finished build.
+    update::check_cancel(opts)?;
     put_row(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, true))?;
     rep(Event::Log(format!("installed {}", offer.version)));
     Ok(())

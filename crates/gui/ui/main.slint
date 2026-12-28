@@ -791,8 +791,10 @@ export component MainWindow inherits Window {
     // the Wine prefix made for that install; empty when there is none that may go
     in property <string> cancel-prefix;
     property <bool> cancel-prefix-too;
+    // Asked again, because the list grew or shrank after it was shown.
+    in-out property <bool> cancel-changed;
     property <bool> cancel-live;
-    changed cancel-open => { if root.cancel-open { root.cancel-prefix-too = false; root.cancel-live = true; } }
+    changed cancel-open => { if root.cancel-open { root.cancel-prefix-too = false; root.cancel-changed = false; root.cancel-live = true; } }
     callback cancel-answer(delete: bool, prefix: bool);
     callback cancel-dismiss();
     callback start-login();
@@ -1721,7 +1723,7 @@ export component MainWindow inherits Window {
     // ===== cancelling an install =====
     if root.cancel-live: Dialog {
         open: root.cancel-open; faded-out => { root.cancel-live = false; }
-        heading: "Cancel install"; dialog-width: 540px; dialog-height: 150px + (root.cancel-prefix != "" ? 270px : 200px) * Fonts.scale; close-outside: true;
+        heading: "Cancel install"; dialog-width: 540px; dialog-height: 150px + ((root.cancel-prefix != "" ? 270px : 200px) + (root.cancel-changed ? 45px : 0px)) * Fonts.scale; close-outside: true;
         closed => { root.cancel-dismiss(); }
         VerticalLayout {
             padding: 22px; spacing: 12px;
@@ -1738,6 +1740,7 @@ export component MainWindow inherits Window {
             Text { text: root.cancel-removes ? "Keeping the files only removes the game from the launcher." : "Keeping the files also ends the install. Installing the game again later uses them."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
             if root.cancel-prefix != "": CheckBox { text: "When deleting, delete its Wine prefix too"; checked <=> root.cancel-prefix-too; }
             if root.cancel-prefix != "": Text { text: root.cancel-prefix; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+            if root.cancel-changed: Text { text: "Nothing was deleted yet: the list above has changed since it was shown."; color: P.warn; font-size: 13px * Fonts.scale; wrap: word-wrap; }
             HorizontalLayout {
                 spacing: 10px; alignment: end;
                 Btn { text: "Back"; width: 90px * Fonts.scale; clicked => { root.cancel-dismiss(); } }

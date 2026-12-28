@@ -509,6 +509,8 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     save_configs(&root, &remote, &bc_text, &cc_text)?;
     report_new(&inst.root, todo.iter().map(|(p, _)| p), rep);
     write_files(&Storage::open(&data)?, &cdn, (&bc, &keys), todo, opts, &mut prog, rep).await?;
+    // Once listed as installed, one whose files are about to be deleted could not be installed again.
+    check_cancel(opts)?;
     rewrite_build_info(inst, game, &root, &remote, entry)?;
     rep(Event::Log(format!("updated to {}", remote.versions_name)));
     Ok(())
