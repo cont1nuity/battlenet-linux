@@ -3151,6 +3151,10 @@ mod tests {
                 assert_eq!(tell(&mut a, crate::controller::Msg::Status("beta".into(), Ok(done), "Windows frFR".into())), "Windows frFR");
                 assert_eq!(tell(&mut a, crate::controller::Msg::Status("beta".into(), Err("offline".into()), "Windows deDE".into())), "Windows deDE", "known offline too");
                 assert!(a.cfg.downloads.is_empty());
+                // Diablo IV's and Call of Duty's optional parts are kept for the next install as well.
+                a.cfg.games.get_mut("beta").unwrap().product = "fenris".into();
+                assert_eq!(tell(&mut a, crate::controller::Msg::Status("beta".into(), Err("offline".into()), "Windows enUS HighRes".into())), "Windows enUS HighRes");
+                a.cfg.games.get_mut("beta").unwrap().product = "wow_beta".into();
                 let st = a.states.get_mut("beta").unwrap();
                 (st.check, st.unlisted, st.updating) = (Check::NotInstalled, true, Some(Default::default()));
                 assert_eq!(super::panel_row(&a, "", "", Some("beta"), "wow_beta").0.label, "Updating");

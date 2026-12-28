@@ -349,7 +349,7 @@ pub struct Game {
     /// The `.build.info` tags picked in Modify Install, until an update has brought them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modify: Option<String>,
-    /// The `.build.info` tags WoW was last seen with: the official client drops the row of a version waiting for an update.
+    /// The `.build.info` tags the game was last seen with: the official client drops the row of a WoW version waiting for an update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_tags: Option<String>,
 }

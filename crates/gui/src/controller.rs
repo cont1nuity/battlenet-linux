@@ -741,9 +741,9 @@ impl App {
         }
     }
 
-    /// Keeps the tags WoW is installed with, for when its row in `.build.info` goes.
+    /// Keeps the tags the game is installed with, for when its row in `.build.info` goes or it is installed again.
     fn remember_tags(&mut self, name: &str, tags: &str) {
-        if let Some(g) = self.cfg.games.get_mut(name).filter(|g| g.product.starts_with("wow") && !tags.is_empty() && g.installed_tags.as_deref() != Some(tags)) {
+        if let Some(g) = self.cfg.games.get_mut(name).filter(|g| !tags.is_empty() && g.installed_tags.as_deref() != Some(tags)) {
             g.installed_tags = Some(tags.into());
             self.save();
         }
@@ -2903,8 +2903,7 @@ impl App {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
         self.forget_modify();
         let choice = game.install.clone().unwrap_or_else(|| {
-            // For a version never seen installed: the languages of those beside it.
-            let tags = Install::open(&game.root).ok().and_then(|i| i.info.rows.iter().map(|r| r.tags.clone()).find(|t| !t.is_empty())).unwrap_or_default();
+            let tags = Install::open(&game.root).map_or_else(|_| game.installed_tags.clone(), |i| i.language_tags(&game)).unwrap_or_default();
             let (locale, speech) = dl::locales(&game, &tags);
             // A language picked for the game goes before what is installed.
             let (locale, speech) = (game.locale.clone().unwrap_or(locale), game.speech.clone().unwrap_or(speech));

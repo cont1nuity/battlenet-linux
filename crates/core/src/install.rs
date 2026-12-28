@@ -71,6 +71,12 @@ impl Install {
         self.info.product(&game.product).filter(|r| !r.build_key.is_empty()).map(|r| &r.tags).filter(|t| !t.is_empty()).or(game.installed_tags.as_ref()).cloned()
     }
 
+    /// The tags that say which languages `game` has. A version never seen installed gets those of one beside it.
+    pub fn language_tags(&self, game: &crate::config::Game) -> Option<String> {
+        let rows = self.info.product(&game.product).into_iter().chain(&self.info.rows);
+        self.tags_of(game).or_else(|| rows.map(|r| &r.tags).find(|t| !t.is_empty()).cloned())
+    }
+
     /// Whether there is anything of `product` here, finished or not.
     pub fn has(&self, product: &str) -> bool {
         self.info.product(product).is_some() || self.unlisted().iter().any(|p| p == product)
@@ -313,10 +319,15 @@ mod tests {
         assert_eq!(inst.unlisted(), ["wow_beta"]);
         let mut game: crate::config::Game = toml::from_str("product = 'wow_beta'\nroot = '/x'\nregion = 'eu'").unwrap();
         assert_eq!((inst.tags_of(&game), inst.row("wow").unwrap().tags.is_empty()), (None, false), "never seen installed");
+        assert_eq!(inst.language_tags(&game).as_ref(), Some(&inst.row("wow").unwrap().tags), "those of a version beside it");
         game.installed_tags = Some("Windows deDE HighRes".into());
+        assert_eq!(inst.language_tags(&game), game.installed_tags, "its own go first");
         assert_eq!(inst.tags_of(&game), game.installed_tags, "its row is gone");
         let unfinished = Install::open(&root).unwrap();
         assert!(!unfinished.row("wow_beta").unwrap().tags.is_empty());
+        let mut mixed = Install::open(&root).unwrap();
+        mixed.info.rows.iter_mut().find(|r| r.product == "wow_beta").unwrap().tags = "Windows frFR".into();
+        assert_eq!(mixed.language_tags(&crate::config::Game { installed_tags: None, ..game.clone() }).as_deref(), Some("Windows frFR"), "also from its unfinished row");
         assert_eq!(unfinished.tags_of(&game), game.installed_tags, "an unfinished row may list parts nobody chose");
         game.product = "wow".into();
         assert_eq!(inst.tags_of(&game).as_ref(), Some(&inst.row("wow").unwrap().tags), "what is listed is newer");
