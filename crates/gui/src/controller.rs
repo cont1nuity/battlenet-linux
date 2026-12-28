@@ -2599,13 +2599,15 @@ impl App {
     /// the game is back, and the record of an install tells that its folder may be deleted.
     fn end_unavailable(&mut self) {
         let ends = |n: &String, p: &bnet_core::config::Partial| self.unavailable(n) && (!p.held || p.error.is_some());
-        let gone: Vec<(String, DownloadKind)> = self.cfg.downloads.iter().filter(|(n, p)| ends(n, p)).map(|(n, p)| (n.clone(), p.kind)).collect();
+        // The update of a version without its entry in `.build.info` runs as an install, but nothing was chosen for it.
+        let chosen = |n: &String, p: &bnet_core::config::Partial| self.cfg.games.get(n).is_some_and(|g| dl::begun(g, Some(p)));
+        let gone: Vec<(String, bool)> = self.cfg.downloads.iter().filter(|(n, p)| ends(n, p)).map(|(n, p)| (n.clone(), chosen(n, p))).collect();
         if gone.is_empty() {
             return;
         }
-        for (n, kind) in gone {
+        for (n, install) in gone {
             self.halt(&n);
-            if kind != DownloadKind::Install {
+            if !install {
                 dl::finished(&mut self.cfg.queue, &mut self.cfg.downloads, &n);
             }
         }
@@ -2903,7 +2905,7 @@ impl App {
         let choice = game.install.clone().unwrap_or_else(|| {
             // For a version never seen installed: the languages of those beside it.
             let tags = Install::open(&game.root).ok().and_then(|i| i.info.rows.iter().map(|r| r.tags.clone()).find(|t| !t.is_empty())).unwrap_or_default();
-            let (locale, speech) = if tags.is_empty() && game.product.starts_with("wow") { dl::wow_locales(&game) } else { login::locales_with(&game, &tags) };
+            let (locale, speech) = dl::locales(&game, &tags);
             // A language picked for the game goes before what is installed.
             let (locale, speech) = (game.locale.clone().unwrap_or(locale), game.speech.clone().unwrap_or(speech));
             bnet_core::config::InstallChoice { locale, speech: Some(speech), skip: None, own_folder: false, own_prefix: false }

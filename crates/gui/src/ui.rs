@@ -381,7 +381,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     // The games the launcher knows, flat: the favorites strip and the "+" menu come from here.
     let status_of = |n: &String| match app.states.get(n) {
         Some(s) if s.running => ("Playing".to_string(), GOOD),
-        Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) => ("Installing".to_string(), ACCENT),
+        Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) && !app.outdated(n) => ("Installing".to_string(), ACCENT),
         Some(s) if s.updating.is_some() => ("Updating".to_string(), ACCENT),
         Some(_) if app.unavailable(n) => ("Not available".to_string(), WEAK),
         Some(_) if app.outdated(n) => ("Update available".to_string(), WARN),
@@ -588,7 +588,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         let (label, enabled) = if running {
             (if stopping { "Closing..." } else { "Close Game" }, !stopping)
         } else if updating {
-            (if not_installed { "Installing" } else { "Updating" }, false)
+            (if not_installed && !app.outdated(name) { "Installing" } else { "Updating" }, false)
         } else if app.cfg.queue.iter().any(|q| q == name) {
             ("Queued", true)
         } else if gone {
@@ -3108,8 +3108,15 @@ mod tests {
             app.borrow_mut().states.remove("beta");
             queue(bnet_core::config::DownloadKind::Install);
             tell(offer(true));
+            assert!(app.borrow().cfg.downloads.is_empty(), "the update of a version without its entry ends as well");
+            tell(offer(false));
+            let choice = bnet_core::config::InstallChoice { locale: "deDE".into(), speech: None, skip: None, own_folder: true, own_prefix: false };
+            app.borrow_mut().cfg.games.get_mut("beta").unwrap().install = Some(choice);
+            queue(bnet_core::config::DownloadKind::Install);
+            tell(offer(true));
             assert!(app.borrow().cfg.queue.is_empty() && app.borrow().cfg.downloads["beta"].held, "an unfinished install can still be deleted");
             app.borrow_mut().cfg.downloads.clear();
+            app.borrow_mut().cfg.games.get_mut("beta").unwrap().install = None;
             {
                 // What it is installed with is known after its row in `.build.info` goes.
                 let mut a = app.borrow_mut();
@@ -3142,10 +3149,16 @@ mod tests {
                 assert!(a.cfg.downloads["beta"].held);
                 let done = bnet_core::update::Status { local_version: "2".into(), remote_version: "2".into(), up_to_date: true };
                 assert_eq!(tell(&mut a, crate::controller::Msg::Status("beta".into(), Ok(done), "Windows frFR".into())), "Windows frFR");
+                assert_eq!(tell(&mut a, crate::controller::Msg::Status("beta".into(), Err("offline".into()), "Windows deDE".into())), "Windows deDE", "known offline too");
                 assert!(a.cfg.downloads.is_empty());
-                a.states.remove("beta");
+                let st = a.states.get_mut("beta").unwrap();
+                (st.check, st.unlisted, st.updating) = (Check::NotInstalled, true, Some(Default::default()));
+                assert_eq!(super::panel_row(&a, "", "", Some("beta"), "wow_beta").0.label, "Updating");
                 a.cfg.settings.unavailable = ended;
             }
+            page();
+            assert_eq!(w.get_primary_label(), "Updating", "the page says the same");
+            app.borrow_mut().states.remove("beta");
             {
                 let mut a = app.borrow_mut();
                 let (dir, games) = (std::env::temp_dir().join("bnet-ended-install"), a.cfg.games.len());

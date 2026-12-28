@@ -200,8 +200,11 @@ pub(crate) fn not_installed(g: &mut Game, p: Option<&mut Partial>, unlisted: boo
     changed
 }
 
-/// Text and speech for a WoW folder that no longer says which languages it has.
-pub(crate) fn wow_locales(game: &Game) -> (String, String) {
+/// Text and speech of a download when `tags` are installed beside it. A WoW folder may no longer say which languages it has.
+pub(crate) fn locales(game: &Game, tags: &str) -> (String, String) {
+    if !tags.is_empty() || !game.product.starts_with("wow") {
+        return bnet_core::login::locales_with(game, tags);
+    }
     let all = ["enUS", "koKR", "frFR", "deDE", "zhCN", "esES", "zhTW", "esMX", "ruRU", "ptBR", "itIT"].map(String::from);
     let of = |picked: &Option<String>| picked.clone().unwrap_or_else(|| bnet_core::fresh::default_locale(&all));
     (of(&game.locale), of(&game.speech))
@@ -270,8 +273,13 @@ mod tests {
 
     #[test]
     fn a_wow_folder_without_languages_gets_the_chosen_ones() {
-        let game = Game { locale: Some("deDE".into()), speech: Some("frFR".into()), ..crate::controller::account_game("eu".into()) };
-        assert_eq!(wow_locales(&game), ("deDE".into(), "frFR".into()));
+        let mut game = Game { product: "wow_beta".into(), locale: Some("deDE".into()), speech: Some("frFR".into()), ..crate::controller::account_game("eu".into()) };
+        assert_eq!(locales(&game, ""), ("deDE".into(), "frFR".into()));
+        let tags = "Windows enUS speech?:Windows enUS text?";
+        assert_eq!(locales(&game, tags), ("enUS".into(), "enUS".into()), "only what is there");
+        game.product = "fenris".into();
+        assert_eq!(locales(&game, ""), bnet_core::login::locales_with(&game, ""), "other games have other languages");
+        assert_ne!(locales(&game, "").0, "deDE");
     }
 
     fn v(s: &[&str]) -> Vec<String> {
