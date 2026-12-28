@@ -375,17 +375,21 @@ struct Keys {
     icon: Option<String>,
 }
 
-/// Every WoW version has its own art in the one fragment.
-fn wow_keys(product: &str) -> Keys {
-    let k = |s: &str| Some(format!("world_of_warcraft#{s}"));
-    match product {
-        "wowf" => Keys { panel: k("WOW_BACKGROUND_FOREVER"), logo: k("WOW_FOREVER_LOGO"), card: k("WOW_FOREVER_KEY_ART"), icon: k("WOW_FOREVER_ICON_SVG") },
-        "wow_classic" | "wow_classic_ptr" | "wow_classic_beta" => {
-            Keys { panel: k("WOW_BACKGROUND_CLASSIC_MOP"), logo: k("WOW_CLASSIC_MOP_LOGO"), card: k("WOW_CLASSIC_MOP_KEY_ART"), icon: k("WOW_CLASSIC_MOP_ICON_SVG") }
-        }
-        "wow_anniversary" => Keys { panel: k("WOW_BACKGROUND_CLASSIC_BC_ANNIVERSARY"), logo: k("WOW_CLASSIC_BC_ANNIVERSARY_LOGO"), card: None, icon: k("WOW_HUB_PLAY_SELECTOR_ICON_CLASSIC_BC_ANNIVERSARY") },
-        "wow_classic_era" | "wow_classic_era_ptr" => Keys { panel: k("WOW_BACKGROUND_CLASSIC_ERA_BASE"), logo: k("WOW_CLASSIC_LOGO"), card: None, icon: k("WOW_HUB_PLAY_SELECTOR_ICON_CLASSIC_ERA_BASE") },
-        _ => Keys { panel: k("WOW_BACKGROUND_MIDNIGHT"), logo: k("WOW_LOGO_MIDNIGHT"), card: k("WOW_KEY_ART_MIDNIGHT"), icon: k("WOW_ICON_SVG") },
+/// Every WoW version has its own art in the one fragment, which also says what a beta is of at the moment.
+fn wow_keys(frag: &Value, product: &str) -> Keys {
+    let products = || frag["products"].as_array().into_iter().flatten();
+    let wow = products().find(|p| p["id"] == "WoW").map_or(&Value::Null, |p| &p["base"]);
+    // The live game's entry has no id of its own.
+    let uid = bnet_core::catalog::launch_uid(product);
+    let types = || wow["types"].as_object().into_iter().flatten();
+    let (kind, version) = types().find(|(_, t)| t["uid"] == uid).map_or(("retail", &wow["types"]["retail"]), |(k, t)| (k.as_str(), t));
+    let tab = products().map(|p| &p["base"]).find(|b| b["default_product_type"] == kind).unwrap_or(&Value::Null);
+    let first = |of: &[&Value]| of.iter().find_map(|v| v.as_str()).map(str::to_string);
+    Keys {
+        panel: first(&[&version["background"], &wow["background"]]),
+        logo: first(&[&version["logo"], &wow["logo"]]),
+        card: first(&[&wow["key_art"]]),
+        icon: first(&[&tab["icon_svg"], &version["play_selector_icon"], &wow["icon_svg"]]),
     }
 }
 
@@ -413,7 +417,7 @@ pub(crate) async fn fetch(client: &reqwest::Client, product: &str, want: Want) -
     let Some((hash, newest)) = root_hash(client).await else { return art };
     let Some(root) = json(client, &hash).await else { return art };
     let Some(frag) = fragment(client, &root, name).await else { return art };
-    let keys = if name == "world_of_warcraft" { wow_keys(product) } else { plain_keys(&frag) };
+    let keys = if name == "world_of_warcraft" { wow_keys(&frag, product) } else { plain_keys(&frag) };
     if want.upgrade {
         art.upgrade = upgrade_type(product).and_then(|t| upgrade_of(&frag, t));
     }
@@ -554,12 +558,31 @@ mod tests {
     }
 
     #[test]
-    fn every_wow_version_has_its_own_panel_and_logo() {
-        let panel = |p: &str| wow_keys(p).panel;
-        assert_ne!(panel("wow"), panel("wowf"));
-        assert_ne!(panel("wowf"), panel("wow_classic"));
-        assert_ne!(panel("wow_classic"), panel("wow_classic_era"));
-        assert_eq!(panel("wow"), panel("wowt"));
+    fn a_wow_version_has_the_art_the_database_names_for_it() {
+        let frag = |beta: &str| {
+            serde_json::json!({"products": [
+                {"id": "WoWF", "base": {"default_product_type": "wowf", "icon_svg": "FOREVER_ICON"}},
+                {"id": "WoW", "base": {"default_product_type": "retail", "background": "OLD", "logo": "LOGO", "icon_svg": "ICON", "key_art": "ART", "types": {
+                    "retail": {"background": "MIDNIGHT", "play_selector_icon": "HUB_ICON"},
+                    "ptr": {"uid": "wow_ptr", "background": "MIDNIGHT"},
+                    "wowf": {"uid": "wowf", "background": "FOREVER", "logo": "FOREVER_LOGO", "play_selector_icon": "HUB_FOREVER"},
+                    "wow_anniversary": {"uid": "wow_classic_anniversary", "background": "ANNIVERSARY", "logo": "CLASSIC_LOGO"},
+                    "wow_classic_beta": {"uid": "wow_classic_beta", "background": beta, "logo": format!("{beta}_LOGO"), "play_selector_icon": format!("HUB_{beta}")},
+                }}},
+            ]})
+        };
+        let keys = |beta, product| {
+            let k = wow_keys(&frag(beta), product);
+            [k.panel, k.logo, k.icon, k.card].map(Option::unwrap_or_default)
+        };
+        assert_eq!(keys("FOREVER", "wow"), ["MIDNIGHT", "LOGO", "ICON", "ART"]);
+        assert_eq!(keys("FOREVER", "wowt"), ["MIDNIGHT", "LOGO", "ICON", "ART"]);
+        assert_eq!(keys("FOREVER", "wowf"), ["FOREVER", "FOREVER_LOGO", "FOREVER_ICON", "ART"]);
+        // The beta is of whatever Blizzard tests at the moment.
+        assert_eq!(keys("FOREVER", "wow_classic_beta")[..3], ["FOREVER", "FOREVER_LOGO", "HUB_FOREVER"]);
+        assert_eq!(keys("MOP", "wow_classic_beta")[..3], ["MOP", "MOP_LOGO", "HUB_MOP"]);
+        assert_eq!(keys("MOP", "wow_anniversary")[..2], ["ANNIVERSARY", "CLASSIC_LOGO"], "found by the name the database has for it");
+        assert_eq!(wow_keys(&serde_json::json!({}), "wow").logo, None, "a database without it");
         assert_eq!(fragment_name("wowf"), Some("world_of_warcraft"));
         assert_eq!(fragment_name("nope"), None);
     }
