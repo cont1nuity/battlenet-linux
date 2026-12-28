@@ -96,6 +96,7 @@ export struct PanelRow {
     has-art: bool,
     logo: image,
     label: string,
+    hover-label: string,
     enabled: bool,
     version-text: string,
     version-warn: bool,
@@ -225,7 +226,7 @@ component GamePanel inherits FadeIn {
         HorizontalLayout {
             spacing: 2px; height: 50px;
             Btn {
-                horizontal-stretch: 1; height: 50px; text: root.p.label; primary: !root.p.running; text-color: root.p.running ? P.bad : P.text; font-size: 20px * Fonts.scale;
+                horizontal-stretch: 1; height: 50px; text: root.p.label; hover-text: root.p.hover-label; primary: !root.p.running; text-color: root.p.running ? P.bad : P.text; font-size: 20px * Fonts.scale;
                 enabled: root.p.enabled;
                 clicked => { root.act(); }
             }
@@ -666,6 +667,7 @@ export component MainWindow inherits Window {
     in property <string> version-text;
     in property <bool> version-warn;
     in property <string> primary-label: "Play";
+    in property <string> primary-hover;
     in property <bool> primary-enabled: true;
     // the primary button closes the running game instead of playing
     in property <bool> show-close-game;
@@ -1144,7 +1146,7 @@ export component MainWindow inherits Window {
                                                 // Beside Cancel, both words have to fit next to the cog.
                                                 property <length> label-size: root.show-cancel ? min(20px * Fonts.scale, (pg.tile - 8px) / 12) : 20px * Fonts.scale;
                                                 Btn {
-                                                    horizontal-stretch: 1; height: 50px; text: root.primary-label; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: parent.label-size;
+                                                    horizontal-stretch: 1; height: 50px; text: root.primary-label; hover-text: root.primary-hover; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: parent.label-size;
                                                     enabled: root.primary-enabled;
                                                     clicked => { if root.page-virtual { root.install-version(); } else if root.show-close-game { root.close-game(); } else { root.primary-clicked(); } }
                                                 }

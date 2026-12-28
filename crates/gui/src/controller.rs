@@ -121,6 +121,8 @@ pub(crate) struct GameState {
     pub(crate) stopping: bool,
     /// When its download started, so the scheduler knows which is the newest.
     pub(crate) started: Option<Instant>,
+    /// When its download last began or ended: the main button does something else since.
+    pub(crate) switched: Option<Instant>,
     /// Its download was told to stop and has not ended yet.
     pub(crate) cancelling: bool,
     /// The folder to empty once it has, and the Wine prefix to delete.
@@ -1743,10 +1745,13 @@ impl App {
                     st.updating = None;
                     st.progress = None;
                     st.started = None;
+                    st.switched = Some(Instant::now());
                     st.cancelling = false;
                     st.download_folder = None;
+                    let stopped = matches!(&r, Err(e) if e == "cancelled");
+                    let unfinished = r.is_err();
                     // One that was stopped and is still marked was started again before it ended.
-                    if !matches!(&r, Err(e) if e == "cancelled") {
+                    if !stopped {
                         self.forced.retain(|f| *f != n);
                     }
                     if r.is_ok()
@@ -1762,7 +1767,12 @@ impl App {
                         Err(e) => dl::hold(q, d, &n, Some(e)),
                     }
                     self.save();
+                    let before = self.states.get_mut(&n).filter(|_| unfinished).map(|s| std::mem::take(&mut s.check));
                     self.check(&n);
+                    // Paused or failed, it can still not be played: until the check answers, what the last one said holds.
+                    if let Some((s, check)) = self.states.get_mut(&n).zip(before) {
+                        s.check = check;
+                    }
                     self.prepare_modify();
                     self.pump();
                 }
@@ -3002,6 +3012,22 @@ impl App {
         out
     }
 
+    /// What a click on the game's main button does: pauses its download, starts one, or plays.
+    pub(crate) fn main_action(&mut self, name: &str) {
+        let st = self.states.entry(name.into()).or_default();
+        // The second click of a double click, or one meant for what the button said just before.
+        if st.cancelling || st.switched.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        if st.updating.is_some() {
+            return self.pause(name);
+        }
+        match self.download_kind(name) {
+            Some(kind) => self.start_now(name, kind),
+            None => self.play(name),
+        }
+    }
+
     /// What the page's main button downloads: the queued kind, an install or an update; `None` is Play.
     pub(crate) fn download_kind(&self, name: &str) -> Option<DownloadKind> {
         if self.cfg.queue.iter().any(|q| q == name) {
@@ -3114,6 +3140,7 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         st.updating = Some(cancel.clone());
         st.started = Some(Instant::now());
+        st.switched = st.started;
         st.cancelling = false;
         st.download_folder = Some(dl::folder_key(&game.root));
         st.progress = None;
