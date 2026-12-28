@@ -188,8 +188,15 @@ pub fn stop_game(game: &Game, grace: std::time::Duration) -> Result<()> {
 /// Starts the game, logging its output to `log` when given.
 pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<std::process::Child> {
     let mut cmd = command(game, extra_args)?;
-    if let Some((f, f2)) = log.and_then(|p| std::fs::File::create(p).ok()).and_then(|f| f.try_clone().ok().map(|c| (f, c))) {
+    let dropped = crate::fresh::drop_unfinished(&game.root);
+    if let Some((mut f, f2)) = log.and_then(|p| std::fs::File::create(p).ok()).and_then(|f| f.try_clone().ok().map(|c| (f, c))) {
+        // The game may start all the same.
+        if let Err(e) = dropped {
+            let _ = std::io::Write::write_all(&mut f, format!("repairing .build.info: {e:#}\n").as_bytes());
+        }
         cmd.stdout(f).stderr(f2);
+    } else if let Err(e) = dropped {
+        eprintln!("repairing .build.info: {e:#}");
     }
     cmd.spawn().context("starting the game")
 }
@@ -232,7 +239,7 @@ mod tests {
     fn games_start_with_the_arguments_the_official_client_passes() {
         let game = |product: &str, launcher_login: bool, args: &[&str]| {
             let args = args.iter().map(|a| a.to_string()).collect();
-            Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login, launch_key: None, exe: None, args, env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None }
+            Game { product: product.into(), root: "/g".into(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login, launch_key: None, exe: None, args, env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None }
         };
         let line = |product: &str, launcher_login: bool, args: &[&str]| start_args(&game(product, launcher_login, args)).join(" ");
         // As logged by the official client or by the games it started.
@@ -290,7 +297,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         // A process whose command line looks like a Windows exe under the root folder.
         let mut child = std::process::Command::new("bash").args(["-c", "exec -a 'Z:\\\\FakeGameRoot_7f3a\\\\Fake.exe' sleep 60"]).spawn().unwrap();
-        let game = Game { product: "wow".into(), root, region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None };
+        let game = Game { product: "wow".into(), root, region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None };
         let seen = (0..40).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(50));
             crate::update::game_running(&game.root)
@@ -316,7 +323,7 @@ mod tests {
         std::fs::write(root.join(".build.info"), "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0\neu|1|aa|bb||0|tpr/wow|h|s|tags||t|1.0||wow\n").unwrap();
         assert_eq!(Install::open(&root).unwrap().play_dir("wow"), root.join("_retail_"));
         std::fs::copy("/usr/bin/sleep", root.join("_retail_/Game.exe")).unwrap();
-        let game = Game { product: "wow".into(), root: root.clone(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None };
+        let game = Game { product: "wow".into(), root: root.clone(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None };
         let bash = |script: &str| std::process::Command::new("bash").args(["-c", script, "proton", "/games/Fake Root_9c1e/_retail_/Launcher.exe"]).current_dir(root.join("_retail_")).spawn().unwrap();
 
         // Proton has the game's path as an argument. The launcher in it starts the game by its bare name and closes;

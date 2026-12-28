@@ -949,7 +949,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let tags = "Windows EU? deDE text?:Windows EU? enUS speech?:Windows EU? enUS text?";
         std::fs::write(d.path().join(".build.info"), format!("Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0\neu|1|aa|bb||||||{tags}|||1.0||fenris\n")).unwrap();
-        let mut game = Game { product: "fenris".into(), root: d.path().into(), region: "eu".into(), prefix: None, runtime: None, launcher: Default::default(), launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None };
+        let mut game = Game { product: "fenris".into(), root: d.path().into(), region: "eu".into(), prefix: None, runtime: None, launcher: Default::default(), launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None };
         let default = crate::fresh::default_locale(&crate::modify::locales_in(tags, "text"));
         assert_eq!(locales_of(&game), (default.clone(), "enUS".into()));
         assert_eq!(locales_to_keep(&game, tags), ("deDE,enUS".into(), "enUS".into()), "one set elsewhere stays");

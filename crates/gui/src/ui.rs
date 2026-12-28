@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+const NOT_AVAILABLE: &str = "Not available right now";
 const WEAK: Color = Color::from_rgb_u8(0x8a, 0x93, 0xa3);
 const GOOD: Color = Color::from_rgb_u8(0x3d, 0xcf, 0x74);
 const ACCENT: Color = Color::from_rgb_u8(0x14, 0x8e, 0xff);
@@ -380,8 +381,10 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     // The games the launcher knows, flat: the favorites strip and the "+" menu come from here.
     let status_of = |n: &String| match app.states.get(n) {
         Some(s) if s.running => ("Playing".to_string(), GOOD),
-        Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) => ("Installing".to_string(), ACCENT),
+        Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) && !app.outdated(n) => ("Installing".to_string(), ACCENT),
         Some(s) if s.updating.is_some() => ("Updating".to_string(), ACCENT),
+        Some(_) if app.unavailable(n) => ("Not available".to_string(), WEAK),
+        Some(_) if app.outdated(n) => ("Update available".to_string(), WARN),
         Some(GameState { check: Check::NotInstalled, .. }) => ("Not installed".to_string(), WEAK),
         Some(GameState { check: Check::Done(c), .. }) if !c.up_to_date => ("Update available".to_string(), WARN),
         Some(GameState { check: Check::Done(c), .. }) => (c.local_version.clone(), WEAK),
@@ -422,7 +425,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         for fam in &fams {
             let members: Vec<&String> = ordered.iter().filter(|n| family_id(&app.cfg.games[*n].product) == fam).collect();
             let mine = !members.is_empty() || !app.cfg.settings.not_owned.contains(fam);
-            let installed: Vec<&String> = members.iter().copied().filter(|n| !matches!(app.states.get(*n).map(|s| &s.check), Some(Check::NotInstalled))).collect();
+            let installed: Vec<&String> = members.iter().copied().filter(|n| app.outdated(n) || !matches!(app.states.get(*n).map(|s| &s.check), Some(Check::NotInstalled))).collect();
             let lead = installed.first().or(members.first()).copied();
             let title = match lead {
                 Some(n) if family_name(fam) == fam.as_str() => game_title(app, n, &app.cfg.games[n].product),
@@ -432,7 +435,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
                 ("Playing".to_string(), GOOD)
             } else if members.iter().any(|n| app.states.get(*n).is_some_and(|s| s.updating.is_some())) {
                 ("Installing".to_string(), ACCENT)
-            } else if installed.iter().any(|n| matches!(app.states.get(*n).map(|s| &s.check), Some(Check::Done(c)) if !c.up_to_date)) {
+            } else if installed.iter().any(|n| !app.unavailable(n) && (app.outdated(n) || matches!(app.states.get(*n).map(|s| &s.check), Some(Check::Done(c)) if !c.up_to_date))) {
                 ("Update available".to_string(), WARN)
             } else if installed.len() > 1 {
                 (format!("{} Installed", installed.len()), GOOD)
@@ -496,8 +499,11 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         let game = &app.cfg.games[name];
         let st = app.states.get(name);
         let (running, updating, stopping) = st.map(|s| (s.running, s.updating.is_some(), s.stopping)).unwrap_or_default();
+        let gone = app.unavailable(name);
         let (version, can_update, checking) = match st.map(|s| &s.check) {
+            _ if gone => (NOT_AVAILABLE.into(), false, false),
             None | Some(Check::Unknown) => (String::new(), false, false),
+            Some(Check::NotInstalled) if app.outdated(name) => ("Needs an update".into(), true, false),
             Some(Check::NotInstalled) => ("Not installed".into(), false, false),
             Some(Check::Checking) => ("Checking for updates...".into(), false, true),
             Some(Check::Done(s)) if s.up_to_date => (format!("Version {}", s.local_version), false, false),
@@ -582,15 +588,17 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         let (label, enabled) = if running {
             (if stopping { "Closing..." } else { "Close Game" }, !stopping)
         } else if updating {
-            (if not_installed { "Installing" } else { "Updating" }, false)
+            (if not_installed && !app.outdated(name) { "Installing" } else { "Updating" }, false)
         } else if app.cfg.queue.iter().any(|q| q == name) {
             ("Queued", true)
+        } else if gone {
+            (if not_installed { "Install" } else { "Play" }, false)
         } else if app.folder_downloading(name) {
             ("Downloading", false)
-        } else if not_installed {
-            ("Install", true)
         } else if can_update {
             ("Update", true)
+        } else if not_installed {
+            ("Install", true)
         } else {
             ("Play", true)
         };
@@ -598,7 +606,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_primary_enabled(enabled);
         w.set_show_close_game(running);
         w.set_show_cancel(updating);
-        w.set_repair_enabled(!running && !updating && !not_installed);
+        w.set_repair_enabled(!running && !updating && !not_installed && !gone);
         w.set_check_enabled(!updating && !checking);
 
         w.set_progress_visible(updating);
@@ -609,12 +617,13 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         }
 
         if virt.is_some() {
+            let gone = app.cfg.settings.unavailable.contains(&product);
             w.set_primary_label(ss("Install"));
-            w.set_primary_enabled(true);
+            w.set_primary_enabled(!gone);
             w.set_show_close_game(false);
             w.set_show_cancel(false);
             w.set_progress_visible(false);
-            w.set_version_text(ss("Not installed"));
+            w.set_version_text(ss(if gone { NOT_AVAILABLE } else { "Not installed" }));
             w.set_version_warn(false);
         }
 
@@ -758,7 +767,7 @@ fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
                     row.status = ss(match saved.filter(|p| p.held) {
                         Some(p) if p.kind == DownloadKind::Repair => format!("Repair paused – {pct}%"),
                         Some(_) => format!("Paused – {pct}%"),
-                        None if matches!(st.map(|s| &s.check), Some(Check::NotInstalled)) => format!("Paused – {pct}%"),
+                        None if !app.outdated(n) && matches!(st.map(|s| &s.check), Some(Check::NotInstalled)) => format!("Paused – {pct}%"),
                         None => "Update Available".into(),
                     });
                     row.error = ss(download_error(app, n).unwrap_or_default());
@@ -783,7 +792,7 @@ fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
     w.set_dl_queued(queued.len() as i32);
     w.set_dl_available(available.len() as i32);
     w.set_dl_count((run.len() + queued.len()) as i32);
-    w.set_dl_updates(available.iter().any(|n| matches!(app.states.get(n).map(|s| &s.check), Some(Check::Done(s)) if !s.up_to_date)));
+    w.set_dl_updates(available.iter().any(|n| app.outdated(n) || matches!(app.states.get(n).map(|s| &s.check), Some(Check::Done(s)) if !s.up_to_date)));
     w.set_dl_active(!run.is_empty());
 }
 
@@ -796,7 +805,10 @@ fn download_error(app: &App, name: &str) -> Option<String> {
 fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &str) -> (PanelRow, Vec<PanelLicense>) {
     let st = game.and_then(|n| app.states.get(n));
     let (running, updating, stopping) = st.map(|s| (s.running, s.updating.is_some(), s.stopping)).unwrap_or_default();
+    let gone = app.cfg.settings.unavailable.contains(product);
     let (version, warn, installed, can_update) = match (game, st.map(|s| &s.check)) {
+        (_, check) if gone => (NOT_AVAILABLE.to_string(), false, game.is_some() && !matches!(check, Some(Check::NotInstalled)), false),
+        (Some(n), _) if app.outdated(n) => ("Needs an update".to_string(), true, true, true),
         (None, _) | (_, Some(Check::NotInstalled)) => ("Not installed".to_string(), false, false, false),
         (_, Some(Check::Done(s))) if s.up_to_date => (format!("Version {}", s.local_version), false, true, false),
         (_, Some(Check::Done(s))) => (update_text(s), true, true, true),
@@ -811,6 +823,8 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
         (if installed { "Updating" } else { "Installing" }, false)
     } else if game.is_some_and(|n| app.cfg.queue.iter().any(|q| q == n)) {
         ("Queued", true)
+    } else if gone {
+        (if installed { "Play" } else { "Install" }, false)
     } else if game.is_some_and(|n| app.folder_downloading(n)) {
         ("Downloading", false)
     } else if !installed {
@@ -1390,7 +1404,7 @@ fn load_family(app: &App, w: &MainWindow) {
         let name = name?;
         Some(GsVersion {
             keep: app.cfg.update_mode(&name) == UpdateMode::Keep,
-            installed: !matches!(app.states.get(&name).map(|s| &s.check), Some(Check::NotInstalled)),
+            installed: !app.unavailable(&name) && !matches!(app.states.get(&name).map(|s| &s.check), Some(Check::NotInstalled)),
             name: ss(name),
             title: ss(title),
         })
@@ -1488,10 +1502,10 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     }
 }
 
-/// The names of the games to install that hold every one of `words`.
-fn games_named(words: &str) -> Vec<SharedString> {
+/// The names of the games to install that hold every one of `words`, without the products in `gone`.
+fn games_named(words: &str, gone: &std::collections::BTreeSet<String>) -> Vec<SharedString> {
     let words = words.to_lowercase();
-    let mut names: Vec<&str> = bnet_core::catalog::CATALOG.iter().map(|e| e.name).filter(|n| words.split_whitespace().all(|w| n.to_lowercase().contains(w))).collect();
+    let mut names: Vec<&str> = bnet_core::catalog::CATALOG.iter().filter(|e| !gone.contains(e.product)).map(|e| e.name).filter(|n| words.split_whitespace().all(|w| n.to_lowercase().contains(w))).collect();
     // Enter takes the first: "Diablo" is not Diablo IV.
     names.sort_by_key(|n| n.to_lowercase() != words.trim());
     names.into_iter().map(ss).collect()
@@ -1540,7 +1554,7 @@ fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str,
 /// Lists the products of the install folder (or the usual WoW ones), keeping the chosen one, or `prefer`, selected.
 fn refresh_products(w: &MainWindow, m: &Models, prefer: Option<&str>) {
     let root = typed_path(&w.get_add_root());
-    let from_info: Vec<String> = Install::open(&root).map(|i| i.info.rows.iter().map(|r| r.product.clone()).collect()).unwrap_or_default();
+    let from_info: Vec<String> = Install::open(&root).map(|i| i.info.rows.iter().map(|r| r.product.clone()).chain(i.unlisted().into_iter().filter(|p| i.info.product(p).is_none())).collect()).unwrap_or_default();
     let ids: Vec<String> = if from_info.is_empty() { PRODUCTS.iter().map(|p| p.to_string()).collect() } else { from_info };
     let chosen = prefer.map(str::to_string).or_else(|| m.product_ids.borrow().get(w.get_add_product_index() as usize).cloned());
     let index = chosen.and_then(|c| ids.iter().position(|p| *p == c)).unwrap_or(0);
@@ -2082,7 +2096,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let waiting = matches!(a.states.get(&name).map(|s| &s.check), Some(Check::Done(c)) if !c.up_to_date);
             // One queued or running keeps its place, and a repair stays one.
             let taken = a.cfg.queue.contains(&name) || a.states.get(&name).is_some_and(|s| s.updating.is_some());
-            if keep && waiting && !taken {
+            if keep && waiting && !taken && !a.unavailable(&name) {
                 a.enqueue(&name, DownloadKind::Update);
             }
         });
@@ -2337,8 +2351,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         win.set_add_open(false);
     });
     {
-        let games = m.inst_games.clone();
-        w.on_inst_game_search(move |words| games.set_vec(games_named(&words)));
+        let (app, games) = (app.clone(), m.inst_games.clone());
+        w.on_inst_game_search(move |words| games.set_vec(games_named(&words, &app.borrow().cfg.settings.unavailable)));
     }
     {
         let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
@@ -2825,7 +2839,9 @@ mod tests {
 
     #[test]
     fn the_game_list_follows_the_words_searched() {
+        let games_named = |words| super::games_named(words, &Default::default());
         assert_eq!(games_named("").len(), bnet_core::catalog::CATALOG.len());
+        assert_eq!(super::games_named("", &["wow_beta".to_string()].into()).len(), bnet_core::catalog::CATALOG.len() - 1, "an ended one is not offered");
         assert_eq!(games_named(" over"), ["Overwatch"]);
         assert_eq!(games_named("anniversary WORLD"), ["World of Warcraft Classic Anniversary"]);
         assert!(games_named("nope").is_empty());
@@ -3043,10 +3059,14 @@ mod tests {
                 app.borrow().sender()(m);
                 app.borrow_mut().drain();
             };
-            let rules = |license: u32| serde_json::json!({"X": {"run_each_rule": [{"match": {"license_id": license}, "actions": [{"add_product": {"product_id": {"type": "retail"}}}]}]}});
+            let offer = |beta_ended: bool| {
+                let rules = serde_json::json!({"X": {"run_each_rule": [{"match": {"license_id": 7}, "actions": [{"add_product": {"product_id": {"type": "retail"}}}]}]}});
+                let frag = serde_json::json!({"program_configuration": rules, "installs": {"wow_beta": {"tact_product": "wow_beta", "deprecated": beta_ended}}});
+                crate::controller::Msg::Offer(families[0].into(), crate::official::offer_of(&frag).unwrap())
+            };
             let run = app.borrow().social_run;
             let has = |licenses: &[u64]| crate::controller::Msg::Social(run, Event::Possessions(Ok(Possessions { licenses: licenses.iter().copied().collect(), ..Default::default() })));
-            tell(crate::controller::Msg::Rules(families[0].into(), rules(7)));
+            tell(offer(false));
             assert_eq!(count(0), (0, 0), "what the account has is not known yet");
             tell(has(&[1]));
             assert_eq!((count(0), count(3)), ((1, 1), (0, 1)));
@@ -3057,6 +3077,119 @@ mod tests {
             tell(has(&[1]));
             app.borrow_mut().drop_social();
             assert_eq!(count(0), (0, 0), "logged out");
+
+            // An ended version that is still on disk is listed, but not started or updated; without files it is not offered.
+            let offered = || app.borrow().version_entries("wow").iter().any(|(_, _, p)| p == "wow_beta");
+            let page = || {
+                w.invoke_select_game("beta".into());
+                (w.get_version_text() == super::NOT_AVAILABLE, w.get_primary_enabled())
+            };
+            assert!(offered());
+            app.borrow_mut().cfg.games.insert("beta".into(), bnet_core::config::Game { product: "wow_beta".into(), ..crate::controller::account_game("eu".into()) });
+            assert_eq!(page(), (false, true));
+            let queue = |kind| {
+                let mut a = app.borrow_mut();
+                a.enqueue("beta", kind);
+                assert!(a.cfg.queue.contains(&"beta".to_string()) && a.error.is_none());
+            };
+            queue(bnet_core::config::DownloadKind::Update);
+            tell(offer(true));
+            assert!(app.borrow().cfg.queue.is_empty() && !app.borrow().cfg.downloads.contains_key("beta"), "its update ends too");
+            tell(offer(false));
+            queue(bnet_core::config::DownloadKind::Update);
+            app.borrow_mut().pause("beta");
+            tell(offer(true));
+            assert!(app.borrow().cfg.downloads["beta"].held, "a paused update must not start by itself later");
+            app.borrow_mut().cfg.downloads.clear();
+            app.borrow_mut().states.entry("beta".into()).or_default().check = Check::Done(bnet_core::update::Status { local_version: "1".into(), remote_version: "2".into(), up_to_date: false });
+            app.borrow_mut().cfg.games.get_mut("beta").unwrap().update_mode = Some(UpdateMode::Keep);
+            tell(offer(false));
+            assert_eq!(app.borrow().cfg.queue, ["beta"], "back again, it gets the update it missed");
+            app.borrow_mut().states.remove("beta");
+            queue(bnet_core::config::DownloadKind::Install);
+            tell(offer(true));
+            assert!(app.borrow().cfg.downloads.is_empty(), "the update of a version without its entry ends as well");
+            tell(offer(false));
+            let choice = bnet_core::config::InstallChoice { locale: "deDE".into(), speech: None, skip: None, own_folder: true, own_prefix: false };
+            app.borrow_mut().cfg.games.get_mut("beta").unwrap().install = Some(choice);
+            queue(bnet_core::config::DownloadKind::Install);
+            tell(offer(true));
+            assert!(app.borrow().cfg.queue.is_empty() && app.borrow().cfg.downloads["beta"].held, "an unfinished install can still be deleted");
+            app.borrow_mut().cfg.downloads.clear();
+            app.borrow_mut().cfg.games.get_mut("beta").unwrap().install = None;
+            {
+                // What it is installed with is known after its row in `.build.info` goes.
+                let mut a = app.borrow_mut();
+                let ended = std::mem::take(&mut a.cfg.settings.unavailable);
+                let tell = |a: &mut App, msg| {
+                    a.sender()(msg);
+                    a.drain();
+                    a.cfg.games["beta"].installed_tags.clone().unwrap()
+                };
+                assert_eq!(tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some("Windows deDE HighRes".into()))), "Windows deDE HighRes");
+                assert_eq!(tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some(String::new()))), "Windows deDE HighRes");
+                // An update that is about to fail for the missing row is left alone until it has.
+                a.enqueue("beta", bnet_core::config::DownloadKind::Update);
+                a.states.get_mut("beta").unwrap().updating = Some(Default::default());
+                tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some(String::new())));
+                assert!(a.cfg.downloads["beta"].kind == bnet_core::config::DownloadKind::Update);
+                a.sender()(crate::controller::Msg::UpdateDone("beta".into(), Err("not in .build.info".into())));
+                tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some(String::new())));
+                a.error = None;
+                let p = &a.cfg.downloads["beta"];
+                assert!(p.kind == bnet_core::config::DownloadKind::Install && !p.held && p.error.is_none());
+                assert_eq!(a.cfg.queue, ["beta"], "it goes on by itself");
+                assert!(a.outdated("beta"));
+                a.pause("beta");
+                a.cfg.downloads.get_mut("beta").unwrap().full = 10;
+                assert!(a.outdated("beta"), "paused half way, it still needs its update");
+                // The official launcher finished what was paused here.
+                a.enqueue("beta", bnet_core::config::DownloadKind::Install);
+                a.pause("beta");
+                assert!(a.cfg.downloads["beta"].held);
+                let done = bnet_core::update::Status { local_version: "2".into(), remote_version: "2".into(), up_to_date: true };
+                assert_eq!(tell(&mut a, crate::controller::Msg::Status("beta".into(), Ok(done), "Windows frFR".into())), "Windows frFR");
+                assert_eq!(tell(&mut a, crate::controller::Msg::Status("beta".into(), Err("offline".into()), "Windows deDE".into())), "Windows deDE", "known offline too");
+                assert!(a.cfg.downloads.is_empty());
+                // Diablo IV's and Call of Duty's optional parts are kept for the next install as well.
+                a.cfg.games.get_mut("beta").unwrap().product = "fenris".into();
+                assert_eq!(tell(&mut a, crate::controller::Msg::Status("beta".into(), Err("offline".into()), "Windows enUS HighRes".into())), "Windows enUS HighRes");
+                a.cfg.games.get_mut("beta").unwrap().product = "wow_beta".into();
+                let st = a.states.get_mut("beta").unwrap();
+                (st.check, st.unlisted, st.updating) = (Check::NotInstalled, true, Some(Default::default()));
+                assert_eq!(super::panel_row(&a, "", "", Some("beta"), "wow_beta").0.label, "Updating");
+                a.cfg.settings.unavailable = ended;
+            }
+            page();
+            assert_eq!(w.get_primary_label(), "Updating", "the page says the same");
+            app.borrow_mut().states.remove("beta");
+            {
+                let mut a = app.borrow_mut();
+                let (dir, games) = (std::env::temp_dir().join("bnet-ended-install"), a.cfg.games.len());
+                let folder = |d: &str| dir.join(d).display().to_string();
+                let req = crate::controller::InstallRequest { product: "wow_beta".into(), locale: "enUS".into(), speech: None, root: folder("game"), region: "eu".into(), prefix: folder("prefix"), skip: vec![] };
+                assert!(!a.install_confirm(req) && a.error.take().is_some_and(|e| e.ends_with("is not available right now.")));
+                assert!(a.cfg.games.len() == games && !dir.exists(), "nothing is made for it");
+            }
+            app.borrow_mut().drop_social();
+            assert_eq!(page(), (true, false), "ended for every account");
+            let offers = std::mem::take(&mut app.borrow_mut().offers);
+            app.borrow_mut().drop_social();
+            assert_eq!(page(), (true, false), "offline it stays ended");
+            app.borrow_mut().offers = offers;
+            {
+                let mut a = app.borrow_mut();
+                a.play("beta");
+                assert!(!a.states.get("beta").is_some_and(|s| s.running) && a.error.take().is_some_and(|e| e.ends_with("is not available right now.")));
+                a.enqueue("beta", bnet_core::config::DownloadKind::Update);
+                assert!(a.cfg.queue.is_empty() && a.error.take().is_some());
+            }
+            assert!(offered());
+            app.borrow_mut().cfg.games.clear();
+            assert!(!offered());
+            tell(offer(false));
+            assert!(offered(), "back again");
+            app.borrow_mut().selected = None;
         }
 
         // A moved game takes the place of the one it was dropped on, with games hidden between them too.
@@ -3204,7 +3337,7 @@ mod tests {
             assert_eq!(choose(&format!("warcraft iii{enter}"), None), "Warcraft III: Reforged");
             // The arrow keys go on from the first match, or from the chosen game, and stop at the ends.
             let (up, down) = (char::from(Key::UpArrow), char::from(Key::DownArrow));
-            let found = super::games_named("warcraft iii");
+            let found = super::games_named("warcraft iii", &Default::default());
             assert_eq!(choose(&format!("warcraft iii{down}{enter}"), None), found[1].as_str());
             assert_eq!(choose(&format!("warcraft iii{down}{up}{up}{enter}"), None), found[0].as_str());
             let place = |name: &str| bnet_core::catalog::CATALOG.iter().position(|e| e.name == name).unwrap();

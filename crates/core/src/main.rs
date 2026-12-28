@@ -81,6 +81,9 @@ enum Cmd {
         /// Leave out an optional package by id (e.g. fenris-hd)
         #[arg(long = "skip")]
         skip: Vec<String>,
+        /// Also install an optional package that the game does not include by default, by id (e.g. classic-hd)
+        #[arg(long = "with")]
+        with: Vec<String>,
         /// Only report what would be downloaded
         #[arg(long)]
         dry_run: bool,
@@ -162,7 +165,7 @@ async fn main() -> Result<()> {
             cfg.follow_prefix(&product, &prefix);
             cfg.games.insert(
                 name.clone(),
-                Game { product, root, region, prefix: Some(prefix), runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None, update_mode: None, locale: None, speech: None, modify: None },
+                Game { product, root, region, prefix: Some(prefix), runtime, exe, launcher, launcher_login, launch_key: None, args: vec![], env: env.into_iter().collect(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None },
             );
             cfg.apply_settings();
             cfg.save(&path)?;
@@ -198,7 +201,7 @@ async fn main() -> Result<()> {
                 println!("{:<12} {}", e.product, e.name);
             }
         }
-        Cmd::Install { product, dir, locale, region, prefix, name, skip, dry_run, jobs, limit_kbps } => {
+        Cmd::Install { product, dir, locale, region, prefix, name, mut skip, with, dry_run, jobs, limit_kbps } => {
             let region = region.unwrap_or_else(|| cfg.settings.region.clone());
             if jobs == 0 {
                 bail!("--jobs must be at least 1");
@@ -206,6 +209,13 @@ async fn main() -> Result<()> {
             let entry = bnet_core::catalog::find(&product).with_context(|| format!("'{product}' is not in the catalog, see `bnet-client games`"))?;
             let remote = bnet_core::fresh::fetch_remote(&region, &product).await?;
             let (info, _) = bnet_core::fresh::installable(&remote).await?;
+            if let Some(id) = with.iter().chain(&skip).find(|id| !info.packages.iter().any(|p| p.id == **id)) {
+                bail!("{product} has no optional part '{id}'");
+            }
+            skip.extend(bnet_core::fresh::default_skip(&info.packages).into_iter().filter(|id| !with.contains(id)));
+            for p in info.packages.iter().filter(|p| skip.contains(&p.id)) {
+                eprintln!("not installed: {} (add it with --with {})", p.title, p.id);
+            }
             let locale = locale.unwrap_or_else(|| bnet_core::fresh::default_locale(&info.locales));
             let root = dir.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Games").join(if info.dirname.is_empty() { entry.name } else { &info.dirname }));
             let prefix = prefix.or_else(|| cfg.default_prefix(&product)).unwrap_or_else(|| cfg.new_prefix(&product));
@@ -213,7 +223,7 @@ async fn main() -> Result<()> {
                 std::fs::create_dir_all(&prefix)?;
             }
             let prefix = Some(prefix);
-            let choice = bnet_core::config::InstallChoice { locale, speech: None, skip, own_folder: false, own_prefix: false };
+            let choice = bnet_core::config::InstallChoice { locale, speech: None, skip: Some(skip), own_folder: false, own_prefix: false };
             let game = bnet_core::fresh::new_game(&product, &root, &region, prefix, &info, choice.clone());
             let opts = update::Options { dry_run, force: true, concurrency: jobs, cancel: Default::default(), limiter: bnet_core::throttle::RateLimiter::new(limit_kbps * 1024) };
             bnet_core::fresh::install(&game, &choice, &opts, &update::stderr_reporter).await?;
