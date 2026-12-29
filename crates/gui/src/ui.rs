@@ -1258,15 +1258,18 @@ fn show_popout(app: &Rc<RefCell<App>>, main: &slint::Weak<MainWindow>, m: &Rc<Mo
             pw.on_close_window(move || {
                 app.borrow_mut().chat.show_chats = false;
                 if let Some(win) = weak.upgrade() {
-                    let _ = win.hide();
+                    hide_window(win.window());
                 }
             });
         }
         {
-            let app = app.clone();
+            let (weak, app) = (pw.as_weak(), app.clone());
             pw.window().on_close_requested(move || {
                 app.borrow_mut().chat.show_chats = false;
-                slint::CloseRequestResponse::HideWindow
+                if let Some(win) = weak.upgrade() {
+                    hide_window(win.window());
+                }
+                slint::CloseRequestResponse::KeepWindowShown
             });
         }
         *m.pop.borrow_mut() = Some(pw);
@@ -1681,6 +1684,16 @@ fn release_pointer<C: ComponentHandle + 'static>(win: &C, x: f32, y: f32) {
             w.window().dispatch_event(slint::platform::WindowEvent::PointerReleased { position: slint::LogicalPosition::new(x, y), button: slint::platform::PointerEventButton::Left });
         }
     });
+}
+
+/// Hides a window. On Wayland that empties Slint's text cache, and a text that changes later would keep its old width and be cut
+/// off. A new scale makes every text measure itself again.
+fn hide_window(w: &slint::Window) {
+    let _ = w.hide();
+    let scale = w.scale_factor();
+    for scale_factor in [scale * 2.0, scale] {
+        w.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor });
+    }
 }
 
 /// Builds the models, connects every callback, and starts the refresh timer. Keep the returned timer alive.
@@ -2679,13 +2692,18 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 (a.cfg.settings.close_to_tray && a.tray.is_some(), weak.upgrade())
             };
             match win {
-                Some(win) if to_tray => {
-                    let _ = win.hide();
-                }
+                Some(win) if to_tray => hide_window(win.window()),
                 _ => {
                     let _ = slint::quit_event_loop();
                 }
             }
+        });
+        let weak = w.as_weak();
+        w.window().on_close_requested(move || {
+            if let Some(win) = weak.upgrade() {
+                hide_window(win.window());
+            }
+            slint::CloseRequestResponse::KeepWindowShown
         });
     }
 
