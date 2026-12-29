@@ -712,6 +712,9 @@ export component MainWindow inherits Window {
     // 0 keep downloading, 1 pause all downloads
     in-out property <int> pause-while-playing;
     in property <[GsVersion]> gs-versions;
+    // where the open game is installed; more than one when its versions are apart
+    in property <[string]> gs-folders;
+    callback gs-open-folder(string);
     callback gs-update-mode(string, bool);
     // ---- the Modify Install window: of the named game, or the page's if it is empty
     callback modify-install(string);
@@ -1422,6 +1425,7 @@ export component MainWindow inherits Window {
                                 if i == root.gs-open: VerticalLayout {
                                     padding-left: 12px; padding-right: 12px; padding-bottom: 10px; spacing: 10px;
                                     Field { label: "Region"; ComboBox { width: 200px; model: root.regions; current-index <=> root.gs-region-index; selected(v) => { root.settings-changed(); } } }
+                                    for f[i] in root.gs-folders: Field { label: i == 0 ? "Install folder" : ""; Input { text: f; read-only: true; } Btn { text: "Open"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.gs-open-folder(f); } } }
                                     Field { label: "Wine prefix"; Input { text <=> root.gs-prefix; placeholder-text: root.gs-versions.length == 0 ? "chosen when you add it" : ""; edited(t) => { root.settings-changed(); } } Btn { text: "Browse"; width: 84px * Fonts.scale; font-size: 13px * Fonts.scale; clicked => { root.browse(3); } } }
                                     Field { label: "Proton runtime"; ComboBox { width: 260px; model: root.gs-runtimes; current-index <=> root.gs-runtime-index; selected(v) => { root.settings-changed(); } } }
                                     Field { label: "Launcher"; ComboBox { width: 160px; model: ["proton", "umu"]; current-index <=> root.gs-launcher-index; selected(v) => { root.settings-changed(); } } }

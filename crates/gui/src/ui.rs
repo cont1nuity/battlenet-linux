@@ -1429,6 +1429,8 @@ fn load_family(app: &App, w: &MainWindow) {
         })
     });
     w.set_gs_versions(ModelRc::new(VecModel::from(versions.collect::<Vec<_>>())));
+    let folders: std::collections::BTreeSet<String> = app.cfg.games.values().filter(|g| bnet_core::catalog::family_id(&g.product) == family).map(|g| g.root.display().to_string()).collect();
+    w.set_gs_folders(ModelRc::new(VecModel::from(folders.into_iter().map(ss).collect::<Vec<_>>())));
     w.set_gs_args_help(help_items(crate::help::args(family)));
     w.set_gs_env_help(help_items(crate::help::ENV));
 }
@@ -2050,6 +2052,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         bnet_core::login::open_browser(&url);
         win.set_report_status(ss(format!("The issue page is open. The log, with names and folders replaced, is on your clipboard and saved as {}", path.display())));
     });
+    w.on_gs_open_folder(|f| bnet_core::launch::open_with_desktop(f.as_str()));
     on!(on_show_files, |a, win| {
         if let Some(g) = a.selected.as_ref().and_then(|n| a.cfg.games.get(n)) {
             bnet_core::launch::open_with_desktop(&g.root);
@@ -3697,6 +3700,16 @@ mod tests {
             assert_eq!((w.get_inst_prefix_fixed(), w.get_inst_prefix().as_str()), (true, "/shared"));
             assert_eq!(choose(&format!("{last}{enter}"), None), last);
             assert!(!w.get_inst_prefix_fixed());
+            app.borrow_mut().cfg.games.clear();
+            // The settings show where a game is: once for versions that share a folder.
+            for (name, product, root) in [("wow", "wow", "/games/wow"), ("era", "wow_classic_era", "/games/wow"), ("ptr", "wowt", "/games/ptr"), ("d4", "fenris", "/games/d4")] {
+                let game = bnet_core::config::Game { product: product.into(), root: root.into(), ..crate::controller::account_game("eu".into()) };
+                app.borrow_mut().cfg.games.insert(name.into(), game);
+            }
+            app.borrow_mut().gs_open = Some("wow".into());
+            load_family(&app.borrow(), &w);
+            assert_eq!(w.get_gs_folders().iter().collect::<Vec<_>>(), ["/games/ptr", "/games/wow"]);
+            app.borrow_mut().gs_open = None;
             app.borrow_mut().cfg.games.clear();
             let near = choose("", Some(200.));
             assert!(all.iter().position(|e| e.name == near).unwrap() > all.len() - 12, "{near}");
