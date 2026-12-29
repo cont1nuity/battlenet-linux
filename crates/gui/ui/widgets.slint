@@ -130,6 +130,8 @@ export component Btn inherits Rectangle {
         color: root.enabled ? root.text-color : P.weak;
         font-size: root.font-size;
         font-weight: root.primary ? 700 : 400;
+        // Its own width can still be that of the text before, which cuts a longer one off.
+        width: 100%;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
