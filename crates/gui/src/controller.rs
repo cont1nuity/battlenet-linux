@@ -22,6 +22,8 @@ pub(crate) enum Msg {
     Status(String, Result<update::Status, String>, String),
     Progress(String, usize, usize, u64, u64, Flow),
     UpdateDone(String, Result<(), String>),
+    /// An install is about to make these in its folder.
+    New(String, Vec<String>),
     /// The folder of a cancelled install could not be emptied.
     ClearFailed(String),
     Started,
@@ -120,7 +122,7 @@ pub(crate) struct GameState {
     /// Its download was told to stop and has not ended yet.
     pub(crate) cancelling: bool,
     /// The folder to empty once it has, and the Wine prefix to delete.
-    pub(crate) clear: Option<(PathBuf, Option<PathBuf>)>,
+    pub(crate) clear: Option<(Game, Option<PathBuf>)>,
     /// The folder its download writes to, kept so it still counts after the game is removed.
     pub(crate) download_folder: Option<PathBuf>,
 }
@@ -154,15 +156,23 @@ pub(crate) struct AddForm {
     pub(crate) free_busy: std::cell::Cell<bool>,
     /// The product the dialog was opened for from an installed version of the game, and that version's folder.
     pub(crate) sibling: Option<(String, PathBuf)>,
+    /// The set-up game the dialog was opened to install, as it is saved.
+    pub(crate) set_up: Option<(String, Game)>,
     /// Gone once another game is picked or the dialog closes.
     pub(crate) picked: Arc<()>,
 }
 
 impl AddForm {
-    /// Where the other versions of the picked game are: the new one goes next to them.
+    /// The set-up game to install, unless another one was picked since.
+    pub(crate) fn again(&self) -> Option<&(String, Game)> {
+        self.set_up.as_ref().filter(|(_, g)| g.product == self.product)
+    }
+
+    /// Where the picked game is set up or its other versions are: the new one goes next to them.
     pub(crate) fn sibling_root(&self) -> Option<&Path> {
         let family = bnet_core::catalog::family_id;
-        self.sibling.as_ref().filter(|(p, _)| family(p) == family(&self.product)).map(|(_, root)| root.as_path())
+        let own = self.again().map(|(_, g)| g.root.as_path());
+        own.or_else(|| self.sibling.as_ref().filter(|(p, _)| family(p) == family(&self.product)).map(|(_, root)| root.as_path()))
     }
 }
 
@@ -298,7 +308,7 @@ pub(crate) struct App {
     pub(crate) add: Option<AddForm>,
     pub(crate) login: Option<LoginForm>,
     /// The unfinished install whose cancelling is being asked about, and whether the game goes either way.
-    pub(crate) cancel_ask: Option<(String, bool)>,
+    pub(crate) cancel_ask: Option<(String, bool, Vec<PathBuf>)>,
     pub(crate) settings: Option<Tab>,
     pub(crate) error: Option<String>,
     pub(crate) limiter: Arc<RateLimiter>,
@@ -1673,6 +1683,14 @@ impl App {
                     }
                 }
                 Msg::ClearFailed(e) => self.error = Some(e),
+                Msg::New(n, names) => {
+                    // One that is being cancelled may still make some.
+                    let clear = self.states.get_mut(&n).and_then(|s| s.clear.as_mut()).map(|(g, _)| g);
+                    if let Some(c) = clear.or(self.cfg.games.get_mut(&n)).and_then(|g| g.install.as_mut()) {
+                        c.own.extend(names);
+                        self.save();
+                    }
+                }
                 Msg::Executable(n, info) => {
                     if let Some(g) = self.cfg.games.get_mut(&n).filter(|g| g.exe.is_none()) {
                         let settings = self.cfg.game_settings.get_mut(bnet_core::catalog::family_id(&g.product));
@@ -1686,13 +1704,16 @@ impl App {
                     self.forget_modify();
                     let st = self.states.entry(n.clone()).or_default();
                     // The install was cancelled for good. It counts as stopping until its folder is gone.
-                    if let Some((root, prefix)) = st.clear.take() {
+                    if let Some((game, prefix)) = st.clear.take() {
                         let send = self.sender();
+                        let own = self.own_entries("", &game, self.busy_beside(&n, &game));
+                        self.hand_over(&game, &own);
+                        let root = game.root;
                         // A game added meanwhile may use the prefix.
                         let prefix = prefix.filter(|p| !self.uses(p, ""));
                         std::thread::spawn(move || {
                             let failed = |dir: &Path, e| send(Msg::ClearFailed(format!("could not delete everything in {}: {e}", dir.display())));
-                            if let Err(e) = dl::clear(&root) {
+                            if let Err(e) = dl::clear(&root, &own) {
                                 failed(&root, e);
                             }
                             if let Some(p) = prefix
@@ -1951,6 +1972,15 @@ impl App {
                     }
                 }
                 Msg::NotInstalled(n, unlisted) => {
+                    // A program that turns up later comes from elsewhere, unless the folder's drive is only missing.
+                    if unlisted.is_none()
+                        && self.states.get(&n).is_none_or(|s| s.updating.is_none())
+                        && let Some(g) = self.cfg.games.get_mut(&n).filter(|g| !dl::is_empty(&g.root))
+                        && let Some(c) = g.install.as_mut().filter(|c| c.cancelled)
+                    {
+                        c.cancelled = false;
+                        self.save();
+                    }
                     let waiting = unlisted.filter(|_| !self.cfg.games.get(&n).is_some_and(|g| dl::begun(g, self.cfg.downloads.get(&n))));
                     let unlisted = waiting.is_some();
                     self.remember_tags(&n, waiting.as_deref().unwrap_or_default());
@@ -1966,9 +1996,15 @@ impl App {
                     let retry = had_failed && !failed(self);
                     let st = self.states.entry(n.clone()).or_default();
                     (st.check, st.unlisted) = (Check::NotInstalled, unlisted);
+                    let idle = st.updating.is_none();
                     // It failed for the missing entry, which an install does not need.
                     if retry && !self.unavailable(&n) {
                         self.enqueue(&n, DownloadKind::Install);
+                    }
+                    if idle && !unlisted && self.cfg.games.get(&n).zip(self.cfg.downloads.get(&n)).is_some_and(|(g, p)| dl::outlived(g, p)) {
+                        dl::finished(&mut self.cfg.queue, &mut self.cfg.downloads, &n);
+                        self.save();
+                        self.pump();
                     }
                 }
                 Msg::ModifyInfo(name, r) => {
@@ -2472,9 +2508,14 @@ impl App {
 
     /// Asks the patch server and CDN about a product so the install dialog can offer its languages and options.
     pub(crate) fn fetch_install_info(&mut self, product: &str, region: &str) {
+        let waits = self.cfg.games.iter().find(|(n, g)| g.product == product && self.asks_install(n)).map(|(n, g)| (n.clone(), g.clone()));
         let Some(f) = self.add.as_mut() else { return };
         f.product = product.to_string();
         f.region = region.to_string();
+        // One that is set up already, picked here instead of on its page.
+        if f.again().is_none() && waits.is_some() {
+            f.set_up = waits;
+        }
         // Another version of the game is there already: this one goes in its folder.
         if f.sibling_root().is_none() {
             let family = bnet_core::catalog::family_id;
@@ -2538,27 +2579,48 @@ impl App {
         }
         let root = typed_path(&req.root);
         let finished = Install::open(&root).ok().and_then(|i| i.info.product(&req.product).map(|r| !r.build_key.is_empty())) == Some(true);
+        // One that is set up already keeps its name and what the user set for it.
+        let again = self.add.as_ref().and_then(|f| f.again()).map(|(n, _)| n.clone()).filter(|n| self.cfg.games.contains_key(n));
+        if finished && let Some(name) = again.as_ref().filter(|n| self.cfg.games[*n].root == root) {
+            // The official launcher installed it meanwhile.
+            self.check(name);
+            return true;
+        }
         if finished {
             self.error = Some(format!("{} is already installed there; use \"Add existing install\"", entry.name));
             return false;
         }
+        if self.cfg.games.iter().any(|(n, g)| Some(n) != again.as_ref() && g.product == req.product && dl::folder_key(&g.root) == dl::folder_key(&root)) {
+            self.error = Some(format!("{} is in the launcher already, in this folder", entry.name));
+            return false;
+        }
         let prefix = if req.prefix.trim().is_empty() { self.cfg.new_prefix(&req.product) } else { typed_path(&req.prefix) };
+        // One a game has already may hold more than this install brings, also when its drive is missing right now.
+        let own_prefix = dl::make_own(&prefix) && !self.uses(&prefix, "");
         self.cfg.follow_prefix(&req.product, &prefix);
-        let own_prefix = dl::is_empty(&prefix);
-        let _ = std::fs::create_dir_all(&prefix);
+        let old = again.as_ref().and_then(|n| self.cfg.games.get(n)).cloned();
         let base = bnet_core::catalog::slug(entry.name);
-        let mut name = base.clone();
+        let mut name = again.unwrap_or_else(|| base.clone());
         let mut n = 2;
-        while self.cfg.games.contains_key(&name) {
+        while old.is_none() && self.cfg.games.contains_key(&name) {
             name = format!("{base}-{n}");
             n += 1;
         }
-        // Whose folder it is shows when the download starts.
-        let choice = bnet_core::config::InstallChoice { locale: req.locale, speech: req.speech, skip: Some(req.skip), own_folder: false, own_prefix };
-        let game = bnet_core::fresh::new_game(&req.product, &root, &req.region, Some(prefix), &info, choice);
+        // Whose an empty folder is shows when the download starts.
+        // What a cancelled install left there can still be deleted with this one.
+        let own = old.as_ref().filter(|g| g.root == root).and_then(|g| g.install.as_ref()).map(|c| c.own.clone()).unwrap_or_default();
+        let choice = bnet_core::config::InstallChoice { locale: req.locale, speech: req.speech, skip: Some(req.skip), own_folder: false, own, own_prefix, cancelled: false };
+        let mut game = bnet_core::fresh::new_game(&req.product, &root, &req.region, Some(prefix), &info, choice);
+        if let Some(old) = old {
+            game = Game { root: game.root, region: game.region, prefix: game.prefix, locale: game.locale, speech: game.speech, install: game.install, modify: None, ..old };
+        }
         // The first game of its kind: without settings of its own, those of another game would be shown and saved for it.
-        self.cfg.game_settings.entry(bnet_core::catalog::family_id(&req.product).to_string()).or_insert_with(|| bnet_core::config::GameSettings::of(&game));
+        let settings = self.cfg.game_settings.entry(bnet_core::catalog::family_id(&req.product).to_string()).or_insert_with(|| bnet_core::config::GameSettings::of(&game));
+        // The region of the game was shown, so another one was picked on purpose.
+        settings.region.clone_from(&game.region);
         self.cfg.games.insert(name.clone(), game);
+        // The other versions of the game share its region.
+        self.cfg.apply_settings();
         self.selected = Some(name.clone());
         self.save();
         self.start_now(&name, DownloadKind::Install);
@@ -2611,7 +2673,7 @@ impl App {
     }
 
     /// Ends the downloads of games that are not available. A paused one stays paused: an update would start by itself once
-    /// the game is back, and the record of an install tells that its folder may be deleted.
+    /// the game is back, and Cancel can offer to delete the files of an install.
     fn end_unavailable(&mut self) {
         let ends = |n: &String, p: &bnet_core::config::Partial| self.unavailable(n) && (!p.held || p.error.is_some());
         // The update of a version without its entry in `.build.info` runs as an install, but nothing was chosen for it.
@@ -2670,17 +2732,39 @@ impl App {
         self.pump();
     }
 
-    /// The folder of an unfinished install, when all in it came from that install: cancelling may then delete it.
-    pub(crate) fn clearable(&self, name: &str) -> Option<PathBuf> {
-        let game = self.cfg.games.get(name).filter(|g| g.install.as_ref().is_some_and(|c| c.own_folder))?;
-        let alone = dl::only_unfinished(&game.root, &game.product) && !self.uses(&game.root, name) && !dl::any_in(&game.root, game.prefix.iter());
-        alone.then(|| game.root.clone())
+    /// What the unfinished install of `name` made in its folder: cancelling may delete it.
+    pub(crate) fn clearable(&self, name: &str) -> Vec<PathBuf> {
+        self.cfg.games.get(name).filter(|g| dl::unfinished(&g.root, &g.product)).map(|g| self.own_entries(name, g, self.busy_beside(name, g))).unwrap_or_default()
     }
 
-    /// The Wine prefix the launcher made for the install of `name`, when no other game uses it.
+    /// Whether another version is being installed or updated in the folder of `game`, which is or was called `name`.
+    fn busy_beside(&self, name: &str, game: &Game) -> bool {
+        let folder = Some(dl::folder_key(&game.root));
+        self.states.iter().any(|(n, s)| n != name && s.updating.is_some() && s.download_folder == folder)
+    }
+
+    /// The same as `clearable`, finished or not, without what games other than `name` or a Wine prefix need.
+    fn own_entries(&self, name: &str, game: &Game, busy: bool) -> Vec<PathBuf> {
+        let mut own = dl::own_entries(game, busy);
+        own.retain(|p| !self.uses(p, name) && !dl::any_in(p, game.prefix.iter()));
+        own
+    }
+
+    /// What stays of a deleted install for others that run in its folder goes with the last of them.
+    fn hand_over(&mut self, game: &Game, deleted: &[PathBuf]) {
+        let Some(c) = &game.install else { return };
+        let rest: Vec<String> = c.own.iter().filter(|n| !deleted.contains(&game.root.join(n))).cloned().collect();
+        let root = dl::folder_key(&game.root);
+        for c in self.cfg.games.values_mut().filter(|g| dl::folder_key(&g.root) == root).filter_map(|g| g.install.as_mut()) {
+            c.own.extend(rest.iter().cloned());
+        }
+        self.save();
+    }
+
+    /// The Wine prefix the launcher made for the install of `name`, when no other game uses it and no game lies in it.
     pub(crate) fn clearable_prefix(&self, name: &str) -> Option<PathBuf> {
         let game = self.cfg.games.get(name).filter(|g| g.install.as_ref().is_some_and(|c| c.own_prefix))?;
-        game.prefix.clone().filter(|p| !self.uses(p, name))
+        game.prefix.clone().filter(|p| !self.uses(p, name) && !dl::any_in(p, std::iter::once(&game.root)))
     }
 
     /// Whether a game other than `name` has its folder or its Wine prefix in `dir`.
@@ -2692,31 +2776,90 @@ impl App {
     /// Asks what to do with the files of an unfinished install; false when there is nothing to ask. `remove` is whether
     /// the game leaves the launcher even if they are kept.
     pub(crate) fn ask_cancel(&mut self, name: &str, remove: bool) -> bool {
-        let ask = self.clearable(name).is_some();
-        self.cancel_ask = ask.then(|| (name.to_string(), remove));
-        ask
+        let own = self.clearable(name);
+        self.cancel_ask = (!own.is_empty()).then(|| (name.to_string(), remove, own));
+        self.cancel_ask.is_some()
+    }
+
+    /// Stops the download of `name` for good. Files only its install put there are asked about first. An update just
+    /// pauses: one that is kept up to date would start again.
+    pub(crate) fn cancel(&mut self, name: &str) {
+        if self.ask_cancel(name, false) {
+            return;
+        }
+        self.end_download(name);
+    }
+
+    /// Stops the download of `name`: an install for good, while an update pauses.
+    fn end_download(&mut self, name: &str) {
+        let install = self.installs(name);
+        let own = self.clearable(name);
+        self.halt(name);
+        if install {
+            dl::finished(&mut self.cfg.queue, &mut self.cfg.downloads, name);
+            if let Some(c) = self.cfg.games.get_mut(name).and_then(|g| g.install.as_mut()) {
+                if c.own_folder {
+                    c.own = dl::names(&own);
+                }
+                // The Wine prefix may be used for anything from now on.
+                (c.cancelled, c.own_folder, c.own_prefix) = (true, false, false);
+            }
+        }
+        self.save();
+        self.pump();
+    }
+
+    /// An install of `name` runs, waits or is paused. The update of a version `.build.info` leaves out runs as one too,
+    /// but has no saved choice. Installs of earlier versions of this launcher may have none either.
+    pub(crate) fn installs(&self, name: &str) -> bool {
+        self.install_record(name) && (self.missing(name) || self.cfg.games.get(name).is_some_and(|g| g.install.is_some()))
+    }
+
+    /// Nothing of `name` is in its folder that could be played or updated.
+    fn missing(&self, name: &str) -> bool {
+        matches!(self.states.get(name).map(|s| &s.check), Some(Check::NotInstalled)) && !self.outdated(name)
+    }
+
+    /// What is left of an update says nothing about an install.
+    pub(crate) fn install_record(&self, name: &str) -> bool {
+        self.cfg.downloads.get(name).is_some_and(|p| p.kind == DownloadKind::Install)
+    }
+
+    /// Nothing of `name` is installed or on its way, so what to install is asked before it starts.
+    pub(crate) fn asks_install(&self, name: &str) -> bool {
+        self.missing(name) && !self.install_record(name) && !self.unavailable(name) && self.cfg.games.get(name).is_some_and(|g| bnet_core::catalog::find(&g.product).is_some())
     }
 
     /// The answer to `ask_cancel`; the Wine prefix goes only along with the files.
     pub(crate) fn cancel_install(&mut self, delete: bool, delete_prefix: bool) {
-        let Some((name, remove)) = self.cancel_ask.take() else { return };
+        let Some((name, remove, listed)) = self.cancel_ask.take() else { return };
         if !delete {
-            return if remove { self.remove_game(&name) } else { self.pause(&name) };
+            return if remove { self.remove_game(&name) } else { self.end_download(&name) };
         }
         // Looked at again: the install may have finished while the question was open.
-        let Some(root) = self.clearable(&name) else {
-            self.error = Some("nothing was deleted: the install has finished, or its folder has something else in it now".into());
+        let own = self.clearable(&name);
+        let Some(mut game) = self.cfg.games.get(&name).filter(|_| !own.is_empty()).cloned() else {
+            self.error = Some("nothing was deleted: the install has finished, or its files are gone".into());
             return;
         };
+        // Or it went on, and the list was too short.
+        if own != listed {
+            self.ask_cancel(&name, remove);
+            return;
+        }
+        // Not what somebody puts there until the download has stopped.
+        if let Some(c) = game.install.as_mut().filter(|c| c.own_folder) {
+            (c.own_folder, c.own) = (false, dl::names(&own));
+        }
         let prefix = self.clearable_prefix(&name).filter(|_| delete_prefix);
         let st = self.states.entry(name.clone()).or_default();
-        st.clear = Some((root.clone(), prefix));
         // With no download to wait for, one that has just ended stands in, which keeps the folder shut as well.
         if st.updating.is_none() {
             st.updating = Some(Arc::default());
-            st.download_folder = Some(dl::folder_key(&root));
+            st.download_folder = Some(dl::folder_key(&game.root));
             self.sender()(Msg::UpdateDone(name.clone(), Err("cancelled".into())));
         }
+        self.states.entry(name.clone()).or_default().clear = Some((game, prefix));
         self.remove_game(&name);
     }
 
@@ -2821,11 +2964,11 @@ impl App {
             .cfg
             .games
             .keys()
-            .filter(|n| !self.cfg.queue.contains(n) && !self.unavailable(n))
+            .filter(|n| !self.cfg.queue.contains(n) && !self.unavailable(n) && !self.asks_install(n))
             .filter(|n| {
                 let check = self.states.get(*n).map(|s| &s.check);
                 self.cfg.downloads.get(*n).is_some_and(|p| p.held)
-                    || matches!(check, Some(Check::NotInstalled))
+                    || (matches!(check, Some(Check::NotInstalled)) && (self.outdated(n) || self.cfg.downloads.contains_key(*n)))
                     || matches!(check, Some(Check::Done(s)) if !s.up_to_date)
             })
             .cloned()
@@ -2902,6 +3045,28 @@ impl App {
         }
     }
 
+    /// What a download of `game`, called `name`, installs. For an install without a saved choice it is saved: cancelling
+    /// goes by what is noted there.
+    pub(crate) fn choice_for(&mut self, name: &str, game: &Game, kind: DownloadKind) -> bnet_core::config::InstallChoice {
+        if let Some(c) = &game.install {
+            return c.clone();
+        }
+        let inst = Install::open(&game.root).ok();
+        let tags = inst.as_ref().map_or_else(|| game.installed_tags.clone(), |i| i.language_tags(game)).unwrap_or_default();
+        let (locale, speech) = dl::locales(game, &tags);
+        // A language picked for the game goes before what is installed.
+        let (locale, speech) = (game.locale.clone().unwrap_or(locale), game.speech.clone().unwrap_or(speech));
+        let choice = bnet_core::config::InstallChoice { locale, speech: Some(speech), skip: None, own_folder: false, own: vec![], own_prefix: false, cancelled: false };
+        // Not by what the last check said: after a start of the launcher it may still run. A version `.build.info` only
+        // leaves out is updated.
+        let update = kind != DownloadKind::Install || inst.is_some_and(|i| i.unlisted().contains(&game.product));
+        if !update && let Some(g) = self.cfg.games.get_mut(name) {
+            g.install = Some(choice.clone());
+            self.save();
+        }
+        choice
+    }
+
     /// Runs the queued download of `name` on a thread; an interrupted one resumes from what was committed.
     fn spawn_download(&mut self, name: &str) {
         let Some(p) = self.cfg.downloads.get_mut(name) else { return };
@@ -2909,21 +3074,13 @@ impl App {
         let kind = p.kind;
         if kind == DownloadKind::Install
             && let Some(g) = self.cfg.games.get_mut(name)
-            && let Some(c) = g.install.as_mut().filter(|c| !c.own_folder)
-            && dl::is_empty(&g.root)
+            && dl::disown(g)
         {
-            c.own_folder = true;
             self.save();
         }
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
         self.forget_modify();
-        let choice = game.install.clone().unwrap_or_else(|| {
-            let tags = Install::open(&game.root).map_or_else(|_| game.installed_tags.clone(), |i| i.language_tags(&game)).unwrap_or_default();
-            let (locale, speech) = dl::locales(&game, &tags);
-            // A language picked for the game goes before what is installed.
-            let (locale, speech) = (game.locale.clone().unwrap_or(locale), game.speech.clone().unwrap_or(speech));
-            bnet_core::config::InstallChoice { locale, speech: Some(speech), skip: None, own_folder: false, own_prefix: false }
-        });
+        let choice = self.choice_for(name, &game, kind);
         let limiter = self.limiter.clone();
         let send = Arc::new(self.sender());
         let st = self.states.entry(name.into()).or_default();
@@ -2949,6 +3106,7 @@ impl App {
                 let (s, n) = (send.clone(), name.clone());
                 let rep = move |e: Event| match e {
                     Event::Log(_) => {}
+                    Event::New(names) => s(Msg::New(n.clone(), names)),
                     Event::Progress { done, total, bytes_done, bytes_total, flow } => s(Msg::Progress(n.clone(), done, total, bytes_done, bytes_total, flow)),
                 };
                 if kind == DownloadKind::Install {

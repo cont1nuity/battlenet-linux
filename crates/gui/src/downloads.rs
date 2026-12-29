@@ -5,10 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use bnet_core::config::{DownloadKind, Game, Partial};
+use bnet_core::fresh::personal;
 
-/// The folder as a comparable key, so two games in one folder are noticed.
+/// The folder as a comparable key, so two games in one folder are noticed. It is the same before and after the folder is
+/// made, also behind a link.
 pub(crate) fn folder_key(root: &Path) -> PathBuf {
-    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    let there = root.ancestors().find_map(|a| Some(std::fs::canonicalize(a).ok()?.join(root.strip_prefix(a).ok()?)));
+    there.unwrap_or_else(|| root.to_path_buf())
 }
 
 /// Nothing is at `root`, or an empty folder.
@@ -19,9 +22,47 @@ pub(crate) fn is_empty(root: &Path) -> bool {
     }
 }
 
-/// `root` holds the unfinished install of `product` and no other version, nor what an uninstalled one left (settings, addons).
-pub(crate) fn only_unfinished(root: &Path, product: &str) -> bool {
-    bnet_core::install::Install::open(root).is_ok_and(|i| matches!(&i.info.rows[..], [r] if r.product == product && r.build_key.is_empty()) && i.flavors().iter().all(|(_, p)| p == product))
+/// Whether an install of `product` was begun in `root` and is not finished.
+pub(crate) fn unfinished(root: &Path, product: &str) -> bool {
+    bnet_core::install::Install::open(root).is_ok_and(|i| i.info.product(product).map_or_else(|| i.game_dir(product).is_some(), |r| r.build_key.is_empty()))
+}
+
+/// What is in `root`, each with its name.
+fn entries(root: &Path) -> std::io::Result<Vec<(PathBuf, String)>> {
+    let mut out = std::fs::read_dir(root)?.map(|e| e.map(|e| (e.path(), e.file_name().to_string_lossy().into_owned()))).collect::<std::io::Result<Vec<_>>>()?;
+    out.sort();
+    Ok(out)
+}
+
+/// Forgets what an earlier try of the install of `g` made in its folder when that is used for something else now. An empty
+/// or missing one may be on a drive that is not mounted.
+pub(crate) fn disown(g: &mut Game) -> bool {
+    let reused = !is_empty(&g.root) && !unfinished(&g.root, &g.product);
+    let Some(c) = g.install.as_mut().filter(|c| reused && (c.own_folder || !c.own.is_empty())) else { return false };
+    (c.own_folder, c.own) = (false, vec![]);
+    true
+}
+
+/// What the install of `g` made in its folder. Beside other versions that is only the version's own folder; `busy` is
+/// whether one is being installed there, which may have nothing to show yet.
+pub(crate) fn own_entries(g: &Game, busy: bool) -> Vec<PathBuf> {
+    let (Some(c), Ok(inst)) = (&g.install, bnet_core::install::Install::open(&g.root)) else { return vec![] };
+    // A WoW row without a build and without its folder is what a deleted install left.
+    let rows = inst.info.rows.iter().filter(|r| !r.build_key.is_empty() || !r.product.starts_with("wow")).map(|r| &r.product);
+    let shared = busy || rows.chain(inst.flavors().iter().map(|(_, p)| p)).any(|p| *p != g.product);
+    let version = inst.game_dir(&g.product);
+    let own = |n: &String| c.own.contains(n) || c.own_folder && !personal(n);
+    entries(&g.root).unwrap_or_default().into_iter().filter(|(p, n)| own(n) && (!shared || version.as_ref() == Some(p))).map(|(p, _)| p).collect()
+}
+
+pub(crate) fn names(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect()
+}
+
+/// Makes `dir` unless it is there; true when nothing is in it, so all that follows comes from the launcher. A folder that
+/// cannot be made may be on a drive that is not mounted.
+pub(crate) fn make_own(dir: &Path) -> bool {
+    std::fs::create_dir_all(dir).is_ok() && is_empty(dir)
 }
 
 /// Whether one of `folders` is `dir` or lies in it.
@@ -30,11 +71,20 @@ pub(crate) fn any_in<'a>(dir: &Path, mut folders: impl Iterator<Item = &'a PathB
     folders.any(|f| folder_key(f).starts_with(&dir))
 }
 
-/// Deletes `root` with everything in it, but not what links in it lead to.
-pub(crate) fn clear(root: &Path) -> std::io::Result<()> {
-    for e in std::fs::read_dir(root)? {
-        let e = e?;
-        if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path())? } else { std::fs::remove_file(e.path())? }
+/// Deletes `own` in `root`, but not what links lead to, nor what is the user's in a version's folder.
+pub(crate) fn clear(root: &Path, own: &[PathBuf]) -> std::io::Result<()> {
+    let remove = |p: &Path| if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+    for p in own {
+        // WoW's version folders are called `_retail_` and so on. In other games such names are the game's own.
+        let version = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('_') && n.to_string_lossy().ends_with('_'));
+        let inside = if version && p.is_dir() && !p.is_symlink() { entries(p)? } else { vec![] };
+        if !inside.iter().any(|(_, n)| personal(n)) {
+            remove(p)?;
+            continue;
+        }
+        for (c, _) in inside.iter().filter(|(_, n)| !personal(n)) {
+            remove(c)?;
+        }
     }
     // A folder that cannot go (a drive's own folder, a link) may stay behind empty.
     let _ = std::fs::remove_dir(root);
@@ -128,7 +178,9 @@ pub(crate) fn step_back(name: &str, displaced: &[String], w: &World) -> Vec<Stri
 /// Queue `name` (once) at the front or back, and make its record live again.
 pub(crate) fn enqueue(q: &mut Vec<String>, d: &mut BTreeMap<String, Partial>, name: &str, kind: DownloadKind, front: bool) {
     let p = d.entry(name.to_string()).or_insert_with(|| Partial { kind, held: false, error: None, build: String::new(), full: 0, done: 0, started: 0 });
-    p.kind = kind;
+    if p.kind != kind {
+        (p.kind, p.full, p.done) = (kind, 0, 0);
+    }
     p.held = false;
     p.error = None;
     q.retain(|n| n != name);
@@ -175,7 +227,13 @@ pub(crate) fn move_waiting(q: &mut [String], running: &[String], name: &str, to:
 
 /// Whether an install chosen in the launcher is not done yet, which only looks like an old version.
 pub(crate) fn begun(g: &Game, p: Option<&Partial>) -> bool {
-    g.install.is_some() && p.is_some_and(|p| p.kind == DownloadKind::Install)
+    g.install.as_ref().is_some_and(|c| c.cancelled || p.is_some_and(|p| p.kind == DownloadKind::Install))
+}
+
+/// Whether the update or repair `p` is left from before `g` was deleted. If the drive is not there, which leaves an empty
+/// folder at most, it goes on later.
+pub(crate) fn outlived(g: &Game, p: &Partial) -> bool {
+    p.kind != DownloadKind::Install && if g.root.is_dir() { !is_empty(&g.root) } else { g.root.parent().is_some_and(|p| !is_empty(p)) }
 }
 
 /// Brings what is saved about a game in line with a check that found it not installed; true when that changed something.
@@ -248,7 +306,7 @@ mod tests {
     #[test]
     fn a_version_the_official_launcher_dropped_is_installed_anew() {
         let part = |kind, full| Partial { kind, held: false, error: None, build: String::new(), full, done: full / 2, started: 0 };
-        let choice = InstallChoice { locale: "frFR".into(), speech: None, skip: Some(vec!["HighRes".into()]), own_folder: true, own_prefix: true };
+        let choice = InstallChoice { locale: "frFR".into(), speech: None, skip: Some(vec!["HighRes".into()]), own_folder: true, own: vec![], own_prefix: true, cancelled: false };
         let mut g = Game { install: Some(choice.clone()), ..crate::controller::account_game("eu".into()) };
 
         // A real install keeps everything.
@@ -264,6 +322,18 @@ mod tests {
         assert!(not_installed(&mut g, Some(&mut p), true));
         assert_eq!((p.kind, p.full, p.done, p.held, p.error, g.install.is_none()), (DownloadKind::Install, 0, 0, false, None, true));
         assert!(!not_installed(&mut g, None, true), "nothing left to change");
+
+        // The game was deleted while its update was paused.
+        let drive = std::env::temp_dir().join(format!("bnet-outlived-{}", std::process::id()));
+        std::fs::create_dir_all(&drive).unwrap();
+        g.root = drive.join("game");
+        assert!(!outlived(&g, &part(DownloadKind::Update, 10)), "the folder of a drive that is not mounted");
+        std::fs::write(drive.join("other"), "").unwrap();
+        assert!(outlived(&g, &part(DownloadKind::Update, 10)) && !outlived(&g, &part(DownloadKind::Install, 10)));
+        std::fs::create_dir(&g.root).unwrap();
+        assert!(!outlived(&g, &part(DownloadKind::Update, 10)), "the drive is mounted on the folder of the game");
+        std::fs::remove_dir_all(&drive).unwrap();
+        assert!(!outlived(&g, &part(DownloadKind::Update, 10)));
 
         // Nothing there at all: the choice stays, the folder and prefix are not only the launcher's any more.
         g.install = Some(choice);
@@ -315,28 +385,85 @@ mod tests {
             std::fs::write(root.join(".build.info"), format!("{head}\n{rows}")).unwrap();
         };
 
-        assert!(!only_unfinished(&root, "s2"), "no install at all");
+        let choice = |own_folder| InstallChoice { locale: "enUS".into(), speech: None, skip: None, own_folder, own: vec![], own_prefix: false, cancelled: false };
+        let mut g = Game { product: "s2".into(), root: root.clone(), install: Some(choice(true)), ..crate::controller::account_game("eu".into()) };
+        let own = |g: &Game| own_entries(g, false).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let version = |dir: &str, product: &str| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(".flavor.info"), format!("Product Flavor!STRING:0\n{product}\n")).unwrap();
+        };
+        assert!(!unfinished(&root, "s2") && own(&g).is_empty(), "no install at all");
         info(&[("", "s2")]);
-        assert!(only_unfinished(&root, "s2"));
+        assert!(unfinished(&root, "s2"));
+        assert_eq!(own(&g), ".build.info Data link");
+        assert!(!disown(&mut g), "it goes on");
+        version("_y_", "s2");
+        assert_eq!(own(&g), ".build.info Data _y_ link");
+
+        assert_eq!(own_entries(&g, true), [root.join("_y_")], "another one is about to begin");
+        std::fs::create_dir(root.join("wtf")).unwrap();
+        assert_eq!(own(&g), ".build.info Data _y_ link", "settings somebody put beside the versions");
+        let noted = Game { install: Some(InstallChoice { own: v(&["wtf"]), ..choice(false) }), ..g.clone() };
+        assert_eq!(own(&noted), "wtf", "the install made it");
+        std::fs::remove_dir(root.join("wtf")).unwrap();
+
+        // One folder, reached over a link before and after it is made.
+        std::os::unix::fs::symlink(&d, d.join("games")).unwrap();
+        let (real, linked) = (d.join("new/wow"), d.join("games/new/wow"));
+        let before = folder_key(&linked);
+        assert_eq!(before, folder_key(&real));
+        std::fs::create_dir_all(&real).unwrap();
+        assert!(before == folder_key(&linked) && before == folder_key(&real));
+
+        // Since what an install makes is noted, nothing else in the folder is its own.
+        g.install = Some(InstallChoice { own: v(&["Data", ".build.info", "_y_", "Game.exe"]), ..choice(false) });
+        assert_eq!(own(&g), ".build.info Data _y_");
+        assert!(!disown(&mut g));
+        let mut gone = Game { root: d.join("no-drive"), ..g.clone() };
+        assert!(!disown(&mut gone) && gone.install.unwrap().own.len() == 4, "its drive may come back");
+
+        // The folder was emptied and used for something else.
+        std::fs::rename(root.join(".build.info"), root.join("away")).unwrap();
+        std::fs::remove_dir_all(root.join("_y_")).unwrap();
+        assert!(own(&g).is_empty());
+        assert!(disown(&mut g));
+        std::fs::rename(root.join("away"), root.join(".build.info")).unwrap();
+        assert!(own(&g).is_empty());
+        g.install = Some(choice(true));
+        assert!(make_own(&d.join("new/one")) && make_own(&d.join("new/one")) && !make_own(&d.join("new")));
+        assert!(is_empty(Path::new("/proc/no-drive")) && !make_own(Path::new("/proc/no-drive")), "nothing can be made there");
         info(&[("", "s2"), ("ab", "s1")]);
-        assert!(!only_unfinished(&root, "s2"), "another version");
+        assert!(own(&g).is_empty(), "the data is shared with another version");
         info(&[("ab", "s2")]);
-        assert!(!only_unfinished(&root, "s2"), "finished");
+        assert!(!unfinished(&root, "s2"), "finished");
         info(&[("", "s2")]);
-        std::fs::create_dir_all(root.join("_x_")).unwrap();
-        std::fs::write(root.join("_x_/.flavor.info"), "Product Flavor!STRING:0\ns1\n").unwrap();
-        assert!(!only_unfinished(&root, "s2"), "another version, which the list leaves out");
+        version("_x_", "s1");
+        version("_y_", "s2");
+        assert_eq!(own(&g), "_y_", "another version, which the list leaves out");
+        std::fs::remove_dir_all(root.join("_x_")).unwrap();
+        info(&[("", "s2"), ("", "wowt")]);
+        assert_eq!(own(&g), ".build.info Data _y_ link", "all that is left of the other one is its row");
 
         assert!(!any_in(&root, [d.join("game two"), d.clone()].iter()), "neighbours and the folder around it do not count");
         assert!(any_in(&root, [root.join("prefix")].iter()));
         assert!(any_in(&root, [d.join("outside/../game")].iter()), "the same folder, written another way");
 
-        clear(&root).unwrap();
+        std::fs::create_dir_all(root.join("_y_/WTF")).unwrap();
+        std::fs::create_dir_all(root.join("Data/Fonts")).unwrap();
+        std::fs::create_dir_all(root.join("_y_/interface/addons")).unwrap();
+        std::fs::write(root.join("mine.txt"), "x").unwrap();
+        g.install = Some(InstallChoice { own: v(&["Data", ".build.info", "_y_", "link"]), ..choice(false) });
+        clear(&root, &own_entries(&g, false)).unwrap();
+        let left = |dir: &Path| entries(dir).unwrap().into_iter().map(|(_, n)| n).collect::<Vec<_>>();
+        assert_eq!((left(&root), left(&root.join("_y_"))), (v(&["_y_", "mine.txt"]), v(&["WTF", "interface"])), "what the user put there stays");
+        std::fs::remove_dir_all(root.join("_y_")).unwrap();
+        std::fs::remove_file(root.join("mine.txt")).unwrap();
+        clear(&root, &[]).unwrap();
         assert!(!root.exists() && d.is_dir());
         assert!(outside.join("mine").exists(), "what a link leads to stays");
         let link = d.join("linked");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
-        clear(&link).unwrap();
+        clear(&link, &[link.join("mine")]).unwrap();
         assert!(outside.is_dir() && is_empty(&link), "a linked folder is only emptied");
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -595,6 +722,10 @@ mod tests {
     fn games_that_no_longer_exist_leave_the_queue() {
         let mut q = v(&["wow", "gone"]);
         let mut d = BTreeMap::new();
+        enqueue(&mut q, &mut d, "gone", DownloadKind::Install, false);
+        (d.get_mut("gone").unwrap().full, d.get_mut("gone").unwrap().done) = (10, 5);
+        enqueue(&mut q, &mut d, "gone", DownloadKind::Update, false);
+        assert_eq!((d["gone"].full, d["gone"].done), (0, 0), "how far an install was says nothing about an update");
         enqueue(&mut q, &mut d, "gone", DownloadKind::Install, false);
         prune(&mut q, &mut d, |n| n != "gone");
         assert_eq!(q, v(&["wow"]));

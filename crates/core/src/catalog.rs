@@ -19,6 +19,7 @@ pub const CATALOG: &[Entry] = &[
     Entry { product: "wow_beta", name: "World of Warcraft Beta", program: "WoW" },
     Entry { product: "wow_classic_ptr", name: "World of Warcraft Classic PTR", program: "WoW" },
     Entry { product: "wow_classic_era_ptr", name: "World of Warcraft Classic Era PTR", program: "WoW" },
+    Entry { product: "wow_classic_beta", name: "World of Warcraft Classic Beta", program: "WoW" },
     Entry { product: "fenris", name: "Diablo IV", program: "Fen" },
     Entry { product: "d3", name: "Diablo III", program: "D3" },
     Entry { product: "osi", name: "Diablo II: Resurrected", program: "OSI" },
@@ -134,10 +135,9 @@ pub fn region_of_zone(zone: &str) -> &'static str {
     }
 }
 
-/// Where a product sits in a list: WoW versions in the order the official client shows them, then the rest as listed.
+/// Where a product sits in a list, which has the WoW versions in the order of the official client.
 pub fn product_order(product: &str) -> usize {
-    const WOW: [&str; 11] = ["wow", "wow_classic", "wow_classic_era", "wow_anniversary", "wowf", "wowt", "wowxptr", "wow_beta", "wow_classic_ptr", "wow_classic_era_ptr", "wow_classic_beta"];
-    WOW.iter().position(|p| *p == product).or_else(|| CATALOG.iter().position(|e| e.product == product).map(|i| 100 + i)).unwrap_or(1000)
+    CATALOG.iter().position(|e| e.product == product).unwrap_or(1000)
 }
 
 /// The game a product belongs to: every WoW version is one game, any other product is its own.
@@ -151,10 +151,7 @@ pub fn family_name(id: &str) -> &str {
 
 /// The versions of a game that are offered even when none is installed: every WoW the Battle.net app offers, or the game itself.
 pub fn family_products(family: &str) -> Vec<&'static str> {
-    match family {
-        "wow" => vec!["wow", "wow_classic", "wow_classic_era", "wow_anniversary", "wowf", "wowt", "wowxptr", "wow_beta", "wow_classic_ptr", "wow_classic_era_ptr"],
-        _ => CATALOG.iter().filter(|e| e.product == family).map(|e| e.product).collect(),
-    }
+    CATALOG.iter().map(|e| e.product).filter(|p| family_id(p) == family).collect()
 }
 
 /// A version for testing (test realms and betas) rather than the live game.
@@ -316,6 +313,8 @@ mod tests {
         assert_eq!(families()[..2], ["wow", "fenris"]);
         assert_eq!(families().iter().filter(|f| **f == "wow").count(), 1, "every WoW is one family");
         assert!(families().len() < CATALOG.len());
+        assert!(family_products("wow").contains(&"wow_classic_beta"), "one missing here installs without asking for a language");
+        assert_eq!(family_products("fenris"), ["fenris"]);
         assert!(is_test_realm("wow_classic_era_ptr") && is_test_realm("wowt") && !is_test_realm("wow_classic_era") && !is_test_realm("wowf"));
         let mut ids: Vec<_> = CATALOG.iter().map(|e| e.product).collect();
         ids.sort_unstable();

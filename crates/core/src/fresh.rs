@@ -464,6 +464,17 @@ fn begin(root: &Path, storage: &str, row: BuildInfoRow) -> Result<Install> {
     Ok(inst)
 }
 
+/// Whether `name` in a version's folder is the user's: settings, addons, fonts or screenshots. Addon managers and copies
+/// from Windows write them in any case.
+pub fn personal(name: &str) -> bool {
+    ["WTF", "Interface", "Fonts", "Screenshots"].iter().any(|d| d.eq_ignore_ascii_case(name))
+}
+
+/// `dir` is what a deleted version left: whatever else gets there is from the new install.
+fn only_personal(dir: &Path) -> bool {
+    !dir.is_symlink() && std::fs::read_dir(dir).is_ok_and(|mut d| d.all(|e| e.is_ok_and(|e| personal(&e.file_name().to_string_lossy()))))
+}
+
 /// Makes the folder of this version and marks it as the product's, which is how its files find their place.
 fn make_version_folder(inst: &Install, product: &str, subfolder: &str) -> Result<()> {
     if inst.game_dir(product).is_some() {
@@ -499,7 +510,14 @@ pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &
     if opts.dry_run {
         return Ok(());
     }
+    update::check_cancel(opts)?;
     std::fs::create_dir_all(&game.root)?;
+    let storage = (!offer.info.containerless).then_some(offer.info.storage.as_str());
+    let made = [Some(".build.info"), storage, offer.info.subfolder.as_deref()].into_iter().flatten().map(|n| game.root.join(n)).collect::<Vec<_>>();
+    update::report_new(&game.root, made.iter(), rep);
+    if let Some(sub) = offer.info.subfolder.as_ref().filter(|s| only_personal(&game.root.join(s))) {
+        rep(Event::New(vec![sub.clone()]));
+    }
     let inst = begin(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, false))?;
 
     if offer.info.containerless {
@@ -516,7 +534,8 @@ pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &
         update::update(&inst, game, &forced, rep).await?;
         return Ok(());
     }
-    // Containerless: no storage to commit; record the finished build.
+    // Not after a cancel, which may delete the files. Containerless: no storage to commit; record the finished build.
+    update::check_cancel(opts)?;
     put_row(&game.root, &offer.info.storage, render_row(game, &remote, &offer.tags, true))?;
     rep(Event::Log(format!("installed {}", offer.version)));
     Ok(())
@@ -525,6 +544,21 @@ pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_folder_with_only_settings_is_what_a_deleted_one_left() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("_ptr_");
+        assert!(!only_personal(&dir), "not there, so it is reported as new anyway");
+        std::fs::create_dir_all(dir.join("wtf")).unwrap();
+        std::fs::create_dir_all(dir.join("Interface")).unwrap();
+        std::fs::create_dir_all(dir.join("Fonts")).unwrap();
+        assert!(only_personal(&dir));
+        std::os::unix::fs::symlink(&dir, d.path().join("link")).unwrap();
+        assert!(!only_personal(&d.path().join("link")));
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        assert!(!only_personal(&dir));
+    }
 
     fn tags(v: &[(&str, u16)]) -> Vec<(String, u16)> {
         v.iter().map(|(n, k)| (n.to_string(), *k)).collect()
@@ -774,7 +808,7 @@ mod tests {
         let remote = fetch_remote("us", "drtl").await.unwrap();
         let info = product_info(&remote).await.unwrap();
         assert!(info.containerless);
-        let game = new_game("drtl", d.path(), "us", None, &info, crate::config::InstallChoice { locale: "enUS".into(), speech: None, skip: None, own_folder: false, own_prefix: false });
+        let game = new_game("drtl", d.path(), "us", None, &info, crate::config::InstallChoice { locale: "enUS".into(), speech: None, skip: None, own_folder: false, own: vec![], own_prefix: false, cancelled: false });
         let total = std::sync::atomic::AtomicUsize::new(0);
         let rep = |e: Event| match e {
             Event::Log(l) => println!("{l}"),

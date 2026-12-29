@@ -42,6 +42,8 @@ impl Options {
 
 pub enum Event {
     Log(String),
+    /// Names in the install folder that are about to be made.
+    New(Vec<String>),
     /// `done`/`total` count blobs (or archives while indexing); the byte fields are 0 while indexing.
     Progress { done: usize, total: usize, bytes_done: u64, bytes_total: u64, flow: Flow },
 }
@@ -72,11 +74,20 @@ pub fn stderr_reporter(e: Event) {
                 eprintln!("downloaded {pct}% ({:.0} of {:.0} MiB)", bytes_done as f64 / 1048576.0, bytes_total as f64 / 1048576.0);
             }
         }
-        Event::Progress { .. } => {}
+        Event::Progress { .. } | Event::New(_) => {}
     }
 }
 
-fn check_cancel(opts: &Options) -> Result<()> {
+/// Reports which of `paths`, about to be written, bring something new into the folder `root`.
+pub(crate) fn report_new<'a>(root: &Path, paths: impl Iterator<Item = &'a PathBuf>, rep: Reporter<'_>) {
+    let top = |p: &'a PathBuf| Some(p.strip_prefix(root).ok()?.components().next()?.as_os_str().to_string_lossy().into_owned());
+    let names: std::collections::BTreeSet<String> = paths.filter_map(top).filter(|n| root.join(n).symlink_metadata().is_err()).collect();
+    if !names.is_empty() {
+        rep(Event::New(names.into_iter().collect()));
+    }
+}
+
+pub(crate) fn check_cancel(opts: &Options) -> Result<()> {
     if opts.cancel.load(Ordering::Relaxed) {
         bail!("cancelled");
     }
@@ -496,7 +507,10 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     }
 
     save_configs(&root, &remote, &bc_text, &cc_text)?;
+    report_new(&inst.root, todo.iter().map(|(p, _)| p), rep);
     write_files(&Storage::open(&data)?, &cdn, (&bc, &keys), todo, opts, &mut prog, rep).await?;
+    // Once listed as installed, one whose files are about to be deleted could not be installed again.
+    check_cancel(opts)?;
     rewrite_build_info(inst, game, &root, &remote, entry)?;
     rep(Event::Log(format!("updated to {}", remote.versions_name)));
     Ok(())
@@ -648,6 +662,7 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
         return Ok(());
     }
     let cache = root.join(".bnr-cache");
+    report_new(root, files.values().flatten().map(|(p, _)| p).chain([&cache]), rep);
     let locs = locate(&cache, cdn, &remote.cc, &missing, opts, rep).await?;
     let plan = Plan { missing, locs, selected: 0 };
     let mut prog = Prog::new(&plan);
@@ -926,6 +941,18 @@ mod tests {
         assert_eq!((jobs[0].start, jobs[0].len, jobs[0].parts.len()), (0, 250, 2));
         assert_eq!(jobs[0].parts[1].rel, 150);
         assert_eq!((jobs[1].start, jobs[1].len), (10_000_000, 50));
+    }
+
+    #[test]
+    fn only_what_an_install_makes_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("Data")).unwrap();
+        let seen = std::sync::Mutex::new(vec![]);
+        let rep = |e: Event| if let Event::New(n) = e { seen.lock().unwrap().extend(n) };
+        let paths = ["Data/data/x", "Game.exe", "locales/a.pak", "locales/b.pak"].map(|p| d.path().join(p));
+        report_new(d.path(), paths.iter(), &rep);
+        report_new(d.path(), paths[..1].iter(), &rep);
+        assert_eq!(*seen.lock().unwrap(), ["Game.exe", "locales"]);
     }
 
     #[test]
