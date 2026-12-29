@@ -8,7 +8,8 @@
 //!   0x0c size_bytes(4); 0x0d offset_bytes(5); 0x0e key_bytes(9);
 //!   0x0f offset_bits(30); 0x10 u64 archive_total_size_max; 0x18 8B pad;
 //!   0x20 u32 entries_size; 0x24 u32 entries_hash = chained hashlittle2(.pc)
-//!   over the entries; 0x28 entries; zero-padded to a 2 MiB multiple.
+//!   over the entries; 0x28 entries; zero-padded to a 2 MiB multiple. The game
+//!   adds its latest changes unsorted in the padding: `IdxFile::merge_updates`.
 //! * entry (18B): key[9] | 5-byte big-endian (archive<<30 | offset) | size u32
 //!   LE (blob size incl. 30-byte local header). Entries sorted by key.
 //! * bucket = xor of 9 key bytes, folded: (x & 0xf) ^ (x >> 4).
@@ -17,7 +18,7 @@
 //!   hashlittle(first 22 bytes, 0x3D6BE971), checksum_b u32 position-dependent
 //!   table xor) then the raw BLTE blob.
 //! * shmem: 0x00 block_type(4|5); 0x04 next_block; 0x08 path[0x100]; 0x110
-//!   16 x u32 LE idx versions; then a free-space table we leave untouched.
+//!   16 x u32 LE idx versions; then a free-space table we empty.
 //! * ekey = md5 of the first `header_size` bytes of the BLTE blob (header_size
 //!   = BE u32 at blob offset 4; whole blob when 0).
 

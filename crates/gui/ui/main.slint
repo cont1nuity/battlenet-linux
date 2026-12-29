@@ -230,7 +230,7 @@ component GamePanel inherits FadeIn {
                 enabled: root.p.enabled;
                 clicked => { root.act(); }
             }
-            if root.p.name != "": CogButton {
+            CogButton {
                 clicked => { root.cog(self.absolute-position.x + self.width + 6px, self.absolute-position.y); }
             }
         }
@@ -676,6 +676,8 @@ export component MainWindow inherits Window {
     in property <float> progress-value;
     in property <string> progress-text;
     in property <bool> repair-enabled: true;
+    in property <bool> delete-enabled: true;
+    in property <bool> clean-enabled: true;
     in property <bool> check-enabled: true;
     in property <bool> license-visible;
     in property <[string]> licenses;
@@ -802,6 +804,39 @@ export component MainWindow inherits Window {
     changed cancel-open => { if root.cancel-open { root.cancel-prefix-too = false; root.cancel-changed = false; root.cancel-live = true; } }
     callback cancel-answer(delete: bool, prefix: bool);
     callback cancel-dismiss();
+    // data of a game that no installed version needs any more: delete it or keep it
+    in property <bool> unused-open;
+    in property <string> unused-title;
+    // Empty when there is nothing to delete.
+    in property <string> unused-size;
+    in property <string> unused-kept;
+    in property <bool> unused-counted;
+    property <bool> unused-live;
+    changed unused-open => { if root.unused-open { root.unused-live = true; } }
+    callback unused-answer(delete: bool);
+    // whether to delete an installed game
+    in property <bool> delete-open;
+    in property <string> delete-title;
+    in property <string> delete-folder;
+    // the last version in its folder
+    in property <bool> delete-last;
+    // versions that keep the shared data until they are updated
+    in property <string> delete-waiting;
+    // what is in it then, without the player's own folders
+    in property <string> delete-entries;
+    /// A game runs in the folder.
+    in property <bool> delete-waits;
+    // the player's own folders in it, and the Wine prefix that may go too; empty when there are none
+    in property <string> delete-own;
+    in property <string> delete-prefix;
+    property <bool> delete-keep;
+    property <bool> delete-prefix-too;
+    property <bool> delete-live;
+    changed delete-open => { if root.delete-open { root.delete-keep = true; root.delete-prefix-too = false; root.delete-live = true; } }
+    callback delete-game();
+    callback clean-up();
+    callback delete-answer(keep: bool, prefix: bool);
+    callback delete-dismiss();
     callback start-login();
     callback logout();
     in property <string> about-version;
@@ -1119,7 +1154,7 @@ export component MainWindow inherits Window {
                                         pick => { root.panel-select(p.product, p.name); }
                                         act => { if p.name == "" { root.panel-install(p.product); } else { root.panel-action(p.product, p.name); } }
                                         upgrade => { root.open-upgrade(p.product); }
-                                        cog(x, y) => { root.panel-select(p.product, p.name); Menu.show(x, y, 240px, "options", "", "", false, false, -1); }
+                                        cog(x, y) => { root.panel-select(p.product, p.name); Menu.show(x, y, 240px, p.name == "" ? "clean" : "options", "", "", false, false, -1); }
                                         if p.selected: VerticalLayout {
                                             padding-left: 24px; padding-right: 24px; padding-bottom: 24px; spacing: 8px;
                                             alignment: end;
@@ -1151,8 +1186,8 @@ export component MainWindow inherits Window {
                                                     clicked => { if root.page-virtual { root.install-version(); } else if root.show-close-game { root.close-game(); } else { root.primary-clicked(); } }
                                                 }
                                                 if root.show-cancel: Btn { width: parent.label-size * 4.1; height: 50px; text: "Cancel"; danger: true; font-size: parent.label-size; clicked => { root.cancel-update(); } }
-                                                if !root.page-virtual: CogButton {
-                                                    clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, "options", "", "", false, false, -1); }
+                                                CogButton {
+                                                    clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, root.page-virtual ? "clean" : "options", "", "", false, false, -1); }
                                                 }
                                             }
                                             Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
@@ -1192,7 +1227,7 @@ export component MainWindow inherits Window {
                                         pick => { root.panel-select(p.product, p.name); }
                                         act => { if p.name == "" { root.panel-install(p.product); } else { root.panel-action(p.product, p.name); } }
                                         upgrade => { root.open-upgrade(p.product); }
-                                        cog(x, y) => { root.panel-select(p.product, p.name); Menu.show(x, y, 240px, "options", "", "", false, false, -1); }
+                                        cog(x, y) => { root.panel-select(p.product, p.name); Menu.show(x, y, 240px, p.name == "" ? "clean" : "options", "", "", false, false, -1); }
                                     }
                                 }
                             }
@@ -1625,7 +1660,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 if root.inst-busy: Text { text: "Reading the game's details..."; color: P.weak; font-size: 13px * Fonts.scale; }
-                if root.inst-size != "": Text { text: root.inst-size; color: root.inst-size-bad ? P.bad : P.text; font-size: 14px * Fonts.scale; }
+                if root.inst-size != "": Text { text: root.inst-size; color: root.inst-size-bad ? P.bad : P.text; font-size: 14px * Fonts.scale; wrap: word-wrap; }
                 if root.error-text != "": Text { text: root.error-text; color: P.bad; font-size: 13px * Fonts.scale; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 10px; alignment: end;
@@ -1719,12 +1754,60 @@ export component MainWindow inherits Window {
                     for p in root.mod-packages: CheckBox { text: p.title; checked: p.checked; toggled => { root.mod-package-toggled(p.id); } }
                 }
             }
-            if root.mod-ready: Text { text: "Files of what you untick stay on the disk. They are only no longer updated."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+            if root.mod-ready: Text { text: "What you untick is no longer updated. You are asked afterwards whether to delete its data. Its files next to the game stay."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
             if root.mod-size != "" && root.mod-ready: Text { text: root.mod-size; color: root.mod-can-start ? P.text : P.bad; font-size: 14px * Fonts.scale; wrap: word-wrap; }
             HorizontalLayout {
                 spacing: 10px; alignment: end;
                 Btn { text: "Cancel"; width: 100px * Fonts.scale; clicked => { root.mod-close(); } }
                 Btn { text: root.mod-changed ? "Start Update" : "Save"; primary: true; width: 140px * Fonts.scale; enabled: root.mod-ready && root.mod-can-start; clicked => { root.mod-confirm(); } }
+            }
+        }
+    }
+    // ===== data no installed version needs any more =====
+    if root.unused-live: Dialog {
+        open: root.unused-open; faded-out => { root.unused-live = false; }
+        heading: "Free disk space"; dialog-width: 540px; dialog-height: 150px + 110px * Fonts.scale; close-outside: false;
+        closed => { root.unused-answer(false); }
+        VerticalLayout {
+            padding: 22px; spacing: 12px;
+            Text { text: !root.unused-counted ? "Looking for data that is no longer needed..." : root.unused-size == "" ? "Nothing worth cleaning up: the data is needed, apart from small leftovers at most." : "Delete " + root.unused-size + " that " + root.unused-title + " no longer needs?"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; wrap: word-wrap; }
+            if root.unused-size != "": Text { text: "It is left over from older versions and from what you unticked. Deleting it can take several minutes, and the game cannot be played meanwhile."; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            if root.unused-size != "" && root.unused-kept != "": Text { text: "This includes what an unfinished install may have downloaded: " + root.unused-kept; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            if root.unused-size != "": Text { text: "If you keep it, you are asked again after the next update."; color: P.weak; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 10px; alignment: end;
+                if root.unused-size != "": Btn { text: "Delete"; width: 120px * Fonts.scale; clicked => { root.unused-answer(true); } }
+                Btn { text: root.unused-size != "" ? "Keep" : "Close"; primary: true; width: 120px * Fonts.scale; clicked => { root.unused-answer(false); } }
+            }
+        }
+    }
+    // ===== deleting an installed game =====
+    if root.delete-live: Dialog {
+        open: root.delete-open; faded-out => { root.delete-live = false; }
+        heading: "Delete game"; dialog-width: 540px; dialog-height: 150px + (130px + (root.delete-own != "" ? 60px : 0px) + (root.delete-prefix != "" ? 60px : 0px) + (root.delete-waits ? 40px : 0px) + (root.delete-entries != "" ? 90px : 0px) + (root.delete-waiting != "" ? 40px : 0px)) * Fonts.scale; close-outside: true;
+        closed => { root.delete-dismiss(); }
+        VerticalLayout {
+            padding: 22px; spacing: 12px;
+            Text { text: "Delete " + root.delete-title + " from the disk?"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; wrap: word-wrap; }
+            Text { text: "This deletes the folder " + root.delete-folder + (root.delete-last ? " with everything in it" : root.delete-waiting != "" ? ". Its other versions stay installed. The data it shares with them stays too, as these may still need it: " + root.delete-waiting : " and the data its other versions do not need; those stay installed") + ". This cannot be undone, but the game can be installed again."; color: P.text; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            if root.delete-entries != "": Text { text: "In it: " + root.delete-entries; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; overflow: elide; max-height: 78px * Fonts.scale; }
+            if root.delete-waits: Text { text: "The game is running. It is deleted once it is closed."; color: P.warn; font-size: 13px * Fonts.scale; wrap: word-wrap; }
+            if root.delete-own != "": VerticalLayout {
+                spacing: 4px;
+                CheckBox { text: "Keep my own files"; checked <=> root.delete-keep; }
+                Text { text: root.delete-own; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+            }
+            if root.delete-prefix != "": VerticalLayout {
+                spacing: 4px;
+                CheckBox { text: "Delete its Wine prefix too, with the saves and settings in it"; checked <=> root.delete-prefix-too; }
+                Text { text: root.delete-prefix; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 10px; alignment: end;
+                Btn { text: "Delete"; text-color: P.bad; width: 120px * Fonts.scale; clicked => { root.delete-answer(root.delete-keep, root.delete-prefix-too); } }
+                Btn { text: "Cancel"; primary: true; width: 120px * Fonts.scale; clicked => { root.delete-dismiss(); } }
             }
         }
     }
@@ -1901,11 +1984,14 @@ export component MainWindow inherits Window {
         if Menu.kind == "game": MenuItem { text: Menu.flag-a ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.open = false; root.toggle-favorite(Menu.arg); } }
         if Menu.kind == "options": MenuItem { text: "Scan and Repair"; enabled: root.repair-enabled; clicked => { Menu.open = false; root.scan-repair(); } }
         if Menu.kind == "options": MenuItem { text: "Modify Install"; enabled: root.repair-enabled; clicked => { Menu.open = false; root.modify-install(""); } }
+        // The only entry for a version that is not in the launcher.
+        if Menu.kind == "options" || Menu.kind == "clean": MenuItem { text: "Clean Up"; enabled: root.clean-enabled; clicked => { Menu.open = false; root.clean-up(); } }
         if Menu.kind == "options": MenuItem { text: "Check for Updates"; enabled: root.check-enabled; clicked => { Menu.open = false; root.check-updates(); } }
         if Menu.kind == "options": MenuItem { text: "Show in File Manager"; clicked => { Menu.open = false; root.show-files(); } }
         if Menu.kind == "options": MenuItem { text: "Game Settings"; clicked => { Menu.open = false; root.open-settings(2); } }
         if Menu.kind == "options": MenuItem { text: root.page-favorite ? "Remove from Favorites" : "Add to Favorites"; clicked => { Menu.open = false; root.toggle-favorite(root.page-name); } }
         if Menu.kind == "options": MenuItem { text: "Remove from Launcher"; text-color: P.bad; clicked => { Menu.open = false; root.remove-game(); } }
+        if Menu.kind == "options": MenuItem { text: "Delete from Disk"; text-color: P.bad; enabled: root.delete-enabled; clicked => { Menu.open = false; root.delete-game(); } }
     }
 
     // ===== window edges: resize handles for the frameless window =====

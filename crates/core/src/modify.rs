@@ -1,10 +1,10 @@
 //! Changing what is installed of a game: its languages and optional packages.
+use crate::cleanup::installed_build;
 use crate::config::Game;
 use crate::fresh::{self, FileSizes, Package, in_language, is_locale};
 use crate::install::Install;
 use crate::select::OPTIONAL_KIND;
 use anyhow::{Result, bail};
-use bnet_tact::config::BuildConfig;
 use bnet_ngdp::buildinfo::tag_groups;
 use std::path::Path;
 
@@ -149,12 +149,6 @@ impl Content {
         }
         Some(groups.iter().map(|g| g.join(" ")).collect::<Vec<_>>().join(":"))
     }
-}
-
-/// The build configuration a game keeps next to its files.
-fn installed_build(storage: &Path, key: &str) -> Result<BuildConfig> {
-    let (Some(a), Some(b)) = (key.get(..2), key.get(2..4)) else { bail!("no build key: {key}") };
-    Ok(BuildConfig::parse(&std::fs::read_to_string(storage.join("config").join(a).join(b).join(key))?)?)
 }
 
 #[cfg(test)]

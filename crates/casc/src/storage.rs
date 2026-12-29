@@ -1,8 +1,9 @@
 //! `Storage` (read side) and `Update` (append/commit side).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::idx::{IdxEntry, IdxFile};
@@ -11,6 +12,9 @@ use crate::shmem::Shmem;
 use crate::{bucket_of, Error, EKey};
 
 const LOCAL_HEADER_LEN: usize = 30;
+/// `reclaim` rewrites an archive when at least one part in this many is unused, so it copies at most four times what it frees.
+// shortcut: what is spread thinner than that stays, punch holes into the archives where the filesystem can do it
+const UNUSED_PART: u64 = 5;
 /// Jenkins initval used by the data-file header checksum A.
 const CHECKSUM_A_INIT: u32 = 0x3D6BE971;
 /// Table used by the position-dependent data-file header checksum B.
@@ -31,6 +35,8 @@ pub struct Storage {
     data_dir: PathBuf,
     shmem: Shmem,
     live: Vec<IdxFile>,
+    /// Every entry of the index was understood. If not, live data can look unused.
+    complete: bool,
     /// Per-archive size cap for `Update`; defaults to 2^offset_bits (1 GiB).
     pub max_archive_size: u64,
 }
@@ -81,6 +87,7 @@ impl Storage {
         let versions = shmem.versions();
 
         let mut live = Vec::with_capacity(16);
+        let mut complete = true;
         for bucket in 0..16u8 {
             let version = versions[bucket as usize];
             let name = format!("{bucket:02x}{version:08x}.idx");
@@ -95,6 +102,7 @@ impl Storage {
                 )));
             }
             idx.version = version;
+            complete &= idx.merge_updates();
             live.push(idx);
         }
 
@@ -104,6 +112,7 @@ impl Storage {
             data_dir: data_dir.to_path_buf(),
             shmem,
             live,
+            complete,
             max_archive_size,
         })
     }
@@ -167,6 +176,71 @@ impl Storage {
             self.max_archive_size,
         )
     }
+
+    /// Gives back the disk space of the entries `keep` turns down: what is kept moves out of the archives that hold many
+    /// of them, and those are deleted. One archive at a time is copied, then the index switched, then the archive deleted,
+    /// so whatever interrupts it, every kept entry stays readable. The game must not run. `go_on` is asked before each
+    /// archive is copied and before the index is switched, with the bytes freed so far and in the end. Returns the bytes freed.
+    pub fn reclaim(data_dir: &Path, keep: &dyn Fn(&[u8; 9]) -> bool, go_on: &dyn Fn(u64, u64) -> bool) -> Result<u64, Error> {
+        let todo = Self::wasteful(data_dir, keep)?;
+        let total = todo.iter().map(|(kept, _, len)| len - kept).sum();
+        let mut freed = 0;
+        for (kept, archive, len) in todo {
+            if !go_on(freed, total) {
+                break;
+            }
+            let mut up = Self::open(data_dir)?.begin_update()?;
+            match up.move_out(archive, keep) {
+                // Copying takes a while: a game may have started meanwhile.
+                Ok(()) if !go_on(freed, total) => {
+                    up.abandon();
+                    break;
+                }
+                // One that ran and ended meanwhile.
+                Ok(()) if Shmem::parse(&std::fs::read(data_dir.join("shmem"))?)? != up.shmem => {
+                    up.abandon();
+                    return Err(std::io::Error::other("the game was running meanwhile; try again").into());
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    up.abandon();
+                    match e {
+                        Error::Io(_) => return Err(e),
+                        // Something in it is damaged: it stays as it is.
+                        _ => continue,
+                    }
+                }
+            }
+            up.commit()?;
+            std::fs::remove_file(data_dir.join(format!("data.{archive:03}")))?;
+            freed += len - kept;
+        }
+        Ok(freed)
+    }
+
+    /// What `reclaim` would free, in bytes.
+    pub fn reclaimable(data_dir: &Path, keep: &dyn Fn(&[u8; 9]) -> bool) -> Result<u64, Error> {
+        Ok(Self::wasteful(data_dir, keep)?.iter().map(|(kept, _, len)| len - kept).sum())
+    }
+
+    /// The archives worth rewriting: the bytes to keep of each, its number and its size. The emptiest come first, as
+    /// their copies need the least space.
+    fn wasteful(data_dir: &Path, keep: &dyn Fn(&[u8; 9]) -> bool) -> Result<Vec<(u64, u32, u64)>, Error> {
+        let storage = Self::open(data_dir)?;
+        if !storage.complete {
+            return Err(Error::Inconsistent("part of the list of stored data is not readable, so nothing is deleted from it".into()));
+        }
+        let mut kept: HashMap<u32, u64> = HashMap::new();
+        for e in storage.live.iter().flat_map(|i| &i.entries).filter(|e| keep(&e.key)) {
+            *kept.entry(e.archive.into()).or_default() += u64::from(e.size);
+        }
+        let mut todo: Vec<(u64, u32, u64)> = data_files(data_dir)
+            .map(|(n, len)| (kept.get(&n).copied().unwrap_or(0), n, len))
+            .filter(|(kept, _, len)| len > kept && (len - kept) * UNUSED_PART >= *len)
+            .collect();
+        todo.sort_unstable();
+        Ok(todo)
+    }
 }
 
 fn read_exact_or_truncated(f: &mut File, buf: &mut [u8]) -> Result<(), Error> {
@@ -191,6 +265,8 @@ pub struct Update {
     seen: std::collections::HashSet<[u8; 9]>,
     touched: [bool; 16],
     data_files_written: BTreeSet<u32>,
+    /// The archive appended to first, and its size before.
+    start: (u32, u64),
 }
 
 impl Update {
@@ -212,6 +288,7 @@ impl Update {
             seen: std::collections::HashSet::new(),
             touched: [false; 16],
             data_files_written: BTreeSet::new(),
+            start: (current_archive, current_size),
         })
     }
 
@@ -228,6 +305,13 @@ impl Update {
             return Ok(());
         }
 
+        self.seen.insert(key9);
+        self.write_entry(key9, local_header(ekey, blob), blob)
+    }
+
+    /// Writes an entry behind the last one. `header` still lacks its checksums, which depend on the place.
+    fn write_entry(&mut self, key9: [u8; 9], header: [u8; LOCAL_HEADER_LEN], blob: &[u8]) -> Result<(), Error> {
+        let bucket = bucket_of(&key9) as usize;
         let entry_size = LOCAL_HEADER_LEN as u64 + blob.len() as u64;
         if entry_size > self.max_archive_size {
             return Err(Error::Invalid("blob larger than one archive".into()));
@@ -237,7 +321,7 @@ impl Update {
         }
 
         if self.current_size + entry_size > self.max_archive_size {
-            self.roll_over();
+            self.roll_over()?;
         }
         let archive = self.current_archive as u16;
         let offset = self.current_size as u32;
@@ -250,14 +334,13 @@ impl Update {
             .write(true)
             .truncate(false)
             .open(&path)?;
+        // Before writing: a full disk leaves a part of it, which `abandon` takes back.
+        self.data_files_written.insert(self.current_archive);
         f.seek(SeekFrom::Start(offset as u64))?;
-        let header = build_local_header(ekey, blob, archive, offset);
-        f.write_all(&header)?;
+        f.write_all(&seal_header(header, archive, offset))?;
         f.write_all(blob)?;
 
         self.current_size += entry_size;
-        self.data_files_written.insert(self.current_archive);
-        self.seen.insert(key9);
         self.pending[bucket].push(IdxEntry {
             key: key9,
             archive,
@@ -268,7 +351,61 @@ impl Update {
         Ok(())
     }
 
-    fn roll_over(&mut self) {
+    /// Copies the entries of `archive` that `keep` names to the end of the storage and drops the others from the index.
+    fn move_out(&mut self, archive: u32, keep: &dyn Fn(&[u8; 9]) -> bool) -> Result<(), Error> {
+        // Into an archive of its own: a game that starts meanwhile may add to the current one.
+        self.roll_over()?;
+        let mut entries: Vec<IdxEntry> = vec![];
+        for (idx, touched) in self.live.iter_mut().zip(&mut self.touched) {
+            let before = idx.entries.len();
+            idx.entries.retain(|e| {
+                let here = u32::from(e.archive) == archive;
+                if here && keep(&e.key) {
+                    entries.push(*e);
+                }
+                !here
+            });
+            *touched |= idx.entries.len() != before;
+        }
+        entries.sort_unstable_by_key(|e| e.offset);
+        let Some(last) = entries.last() else {
+            // Also with nothing in the index: `commit` then clears the table of free space, which may name this archive.
+            self.touched[0] = true;
+            return Ok(());
+        };
+        let from = File::open(self.data_dir.join(format!("data.{archive:03}")))?;
+        if from.metadata()?.len() < u64::from(last.offset) + u64::from(last.size) {
+            return Err(Error::Truncated);
+        }
+        for e in entries {
+            let mut entry = vec![0u8; e.size as usize];
+            from.read_exact_at(&mut entry, e.offset.into())?;
+            let Some((header, blob)) = entry.split_first_chunk::<LOCAL_HEADER_LEN>() else { return Err(Error::Truncated) };
+            if !(0..9).all(|i| header[15 - i] == e.key[i]) || header[16..20] != e.size.to_le_bytes() {
+                return Err(Error::Corrupt("local header does not match the index".into()));
+            }
+            self.write_entry(e.key, *header, blob)?;
+        }
+        // Not left to `commit`: it takes a while, and whether a game runs is asked after it.
+        for n in &self.data_files_written {
+            File::open(self.data_dir.join(format!("data.{n:03}")))?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Takes back what was written; the index still says what it did before.
+    fn abandon(self) {
+        for n in self.data_files_written {
+            let path = self.data_dir.join(format!("data.{n:03}"));
+            let _ = if n == self.start.0 {
+                OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(self.start.1))
+            } else {
+                std::fs::remove_file(&path)
+            };
+        }
+    }
+
+    fn roll_over(&mut self) -> Result<(), Error> {
         let mut referenced: BTreeSet<u32> = self
             .live
             .iter()
@@ -279,18 +416,12 @@ impl Update {
                 referenced.insert(e.archive as u32);
             }
         }
-        let mut n = self.current_archive.saturating_add(1);
-        while n < 0x400 {
-            let exists = self.data_dir.join(format!("data.{n:03}")).exists();
-            if !exists && !referenced.contains(&n) {
-                break;
-            }
-            n += 1;
-        }
-        // 10-bit archive field caps the number at 1023; if we run out, keep the
-        // last slot and let the caller's own sanity checks catch the overflow.
-        self.current_archive = n;
+        // The index has 10 bits for the number. Deleted archives leave numbers to use again.
+        let free = |n: &u32| !referenced.contains(n) && !self.data_dir.join(format!("data.{n:03}")).exists();
+        let n = (self.current_archive + 1..0x400).chain(0..self.current_archive).find(free);
+        self.current_archive = n.ok_or_else(|| Error::Invalid("the storage has no room for another archive".into()))?;
         self.current_size = 0;
+        Ok(())
     }
 
     /// Crash-safety order: fsync the appended data, write the new `.idx`
@@ -321,10 +452,6 @@ impl Update {
             entries.sort_by_key(|a| a.key);
             idx.entries = entries;
             idx.version = new_version;
-            // A fresh index is written clean (no stale tail); the old tail's
-            // entries are superseded by the merged, sorted entry list above.
-            idx.tail.clear();
-
             let name = format!("{bucket:02x}{new_version:08x}.idx");
             let path = self.data_dir.join(&name);
             let mut f = OpenOptions::new()
@@ -343,6 +470,7 @@ impl Update {
         if !superseded.is_empty() {
             let mut shmem = self.shmem;
             shmem.set_versions(new_versions);
+            shmem.clear_free_space();
             let tmp = self.data_dir.join("shmem.tmp");
             {
                 let mut f = OpenOptions::new()
@@ -375,28 +503,22 @@ fn sync_dir(dir: &Path) {
     }
 }
 
-/// Highest existing `data.NNN` file number and its size on disk.
-fn highest_data_file(data_dir: &Path) -> (u32, u64) {
-    let mut best: Option<(u32, u64)> = None;
-    if let Ok(read) = std::fs::read_dir(data_dir) {
-        for e in read.flatten() {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if let Some(rest) = name.strip_prefix("data.")
-                && rest.len() == 3 && rest.bytes().all(|b| b.is_ascii_digit())
-                    && let Ok(n) = rest.parse::<u32>() {
-                        let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                        if best.is_none_or(|(bn, _)| n > bn) {
-                            best = Some((n, size));
-                        }
-                    }
-        }
-    }
-    best.unwrap_or((0, 0))
+/// The `data.NNN` files: number and size on disk.
+fn data_files(data_dir: &Path) -> impl Iterator<Item = (u32, u64)> {
+    std::fs::read_dir(data_dir).into_iter().flatten().flatten().filter_map(|e| {
+        let name = e.file_name();
+        let n = name.to_str()?.strip_prefix("data.").filter(|n| (3..=4).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))?;
+        Some((n.parse().ok()?, e.metadata().map(|m| m.len()).unwrap_or(0)))
+    })
 }
 
-/// Builds the 30-byte local header preceding each BLTE blob.
-fn build_local_header(ekey: &EKey, blob: &[u8], archive: u16, offset: u32) -> [u8; 30] {
+/// Highest existing `data.NNN` file number and its size on disk.
+fn highest_data_file(data_dir: &Path) -> (u32, u64) {
+    data_files(data_dir).max().unwrap_or((0, 0))
+}
+
+/// Builds the 30-byte local header preceding each BLTE blob, without its checksums.
+fn local_header(ekey: &EKey, blob: &[u8]) -> [u8; 30] {
     let total = LOCAL_HEADER_LEN as u32 + blob.len() as u32;
     let mut h = [0u8; 30];
     // Ekey, byte-reversed.
@@ -405,6 +527,11 @@ fn build_local_header(ekey: &EKey, blob: &[u8], archive: u16, offset: u32) -> [u
     }
     h[16..20].copy_from_slice(&total.to_le_bytes());
     // field_14/field_15 = 0 for a blob with data.
+    h
+}
+
+/// Fills in the checksums of a local header for its place.
+fn seal_header(mut h: [u8; 30], archive: u16, offset: u32) -> [u8; 30] {
     let csa = jenkins::hashlittle(&h[0..22], CHECKSUM_A_INIT);
     h[22..26].copy_from_slice(&csa.to_le_bytes());
     let csb = checksum_b(&h[0..26], archive, offset);
@@ -461,10 +588,80 @@ mod header_tests {
                 }
                 let mut blob = vec![0u8; e.size as usize - LOCAL_HEADER_LEN];
                 f.read_exact(&mut blob).unwrap();
-                assert_eq!(build_local_header(&ekey, &blob, e.archive, e.offset), real, "archive {} offset {}", e.archive, e.offset);
+                assert_eq!(seal_header(local_header(&ekey, &blob), e.archive, e.offset), real, "archive {} offset {}", e.archive, e.offset);
                 checked += 1;
             }
         }
         assert!(checked > 100, "only {checked} headers checked");
+    }
+}
+
+#[cfg(test)]
+mod update_section_tests {
+    use super::*;
+
+    /// A change as the game adds it behind the sorted entries.
+    fn change(e: &IdxEntry, status: u8) -> [u8; 24] {
+        let mut u = [0; 24];
+        u[4..13].copy_from_slice(&e.key);
+        u[13..18].copy_from_slice(&((u64::from(e.archive) << 30) | u64::from(e.offset)).to_be_bytes()[3..]);
+        u[18..22].copy_from_slice(&e.size.to_le_bytes());
+        u[22] = status;
+        let hash = jenkins::hashlittle(&u[4..23], 0) | 0x8000_0000;
+        u[..4].copy_from_slice(&hash.to_le_bytes());
+        u
+    }
+
+    /// Rewrites every index file: `status` says of each entry whether it becomes a change, and of what kind.
+    fn move_to_changes(dir: &Path, status: &dyn Fn(&IdxEntry) -> Option<u8>) {
+        for bucket in 0..16 {
+            let version = Storage::open(dir).unwrap().shmem.versions()[bucket];
+            let path = dir.join(format!("{bucket:02x}{version:08x}.idx"));
+            let mut idx = IdxFile::parse(&std::fs::read(&path).unwrap()).unwrap();
+            let changes: Vec<_> = idx.entries.iter().filter_map(|e| Some(change(e, status(e)?))).collect();
+            idx.entries.retain(|e| status(e).is_none());
+            let end = 0x28 + idx.entries.len() * crate::idx::ENTRY_SIZE;
+            idx.tail = vec![0; end.next_multiple_of(0x10000) - end];
+            for page in changes.chunks(21) {
+                idx.tail.extend(page.concat());
+                idx.tail.resize((end + idx.tail.len()).next_multiple_of(0x200) - end, 0);
+            }
+            std::fs::write(&path, idx.to_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_games_latest_changes_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        Storage::create(dir, "c:/x/Data/data").unwrap();
+        // Twenty in each of the archives 0 and 1.
+        let blobs: Vec<(EKey, Vec<u8>)> = (0..40u8).map(|n| (std::array::from_fn(|i| n.wrapping_mul(i as u8 * 2 + 7) ^ i as u8), vec![n; 70])).collect();
+        let mut up = Storage::open(dir).unwrap().begin_update().unwrap();
+        up.max_archive_size = 2000;
+        blobs.iter().for_each(|(k, b)| up.append(k, b).unwrap());
+        up.commit().unwrap();
+        // All of archive 1 is in the unsorted part only.
+        move_to_changes(dir, &|e| (e.archive == 1).then_some(1));
+
+        let readable = || {
+            let st = Storage::open(dir).unwrap();
+            blobs.iter().filter(|(k, b)| st.read_blob(k).is_ok_and(|r| r == *b)).count()
+        };
+        assert_eq!(readable(), 40);
+        assert_eq!(Storage::reclaimable(dir, &|_| true).unwrap(), 0, "all of it is live");
+        // Archive 0 is worth rewriting, 1 is not. The rewritten index loses nothing.
+        let keep = |k: &[u8; 9]| blobs[10..].iter().any(|(e, _)| key9_of(e) == *k);
+        assert_eq!(Storage::reclaim(dir, &keep, &|_, _| true).unwrap(), 1000);
+        assert_eq!(readable(), 30);
+
+        // Something else there: nothing may be deleted, and the storage still works.
+        let version = Storage::open(dir).unwrap().shmem.versions()[0];
+        let path = dir.join(format!("00{version:08x}.idx"));
+        let mut idx = std::fs::read(&path).unwrap();
+        idx[0x18000] = 1;
+        std::fs::write(&path, idx).unwrap();
+        assert!(Storage::reclaim(dir, &keep, &|_, _| true).is_err());
+        assert_eq!(readable(), 30);
     }
 }

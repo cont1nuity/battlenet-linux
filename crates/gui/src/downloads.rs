@@ -49,7 +49,7 @@ pub(crate) fn own_entries(g: &Game, busy: bool) -> Vec<PathBuf> {
     let (Some(c), Ok(inst)) = (&g.install, bnet_core::install::Install::open(&g.root)) else { return vec![] };
     // A WoW row without a build and without its folder is what a deleted install left.
     let rows = inst.info.rows.iter().filter(|r| !r.build_key.is_empty() || !r.product.starts_with("wow")).map(|r| &r.product);
-    let shared = busy || rows.chain(inst.flavors().iter().map(|(_, p)| p)).any(|p| *p != g.product);
+    let shared = busy || bnet_core::cleanup::marks_known(&g.root).is_err() || rows.chain(inst.flavors().iter().map(|(_, p)| p)).any(|p| *p != g.product);
     let version = inst.game_dir(&g.product);
     let own = |n: &String| c.own.contains(n) || c.own_folder && !personal(n);
     entries(&g.root).unwrap_or_default().into_iter().filter(|(p, n)| own(n) && (!shared || version.as_ref() == Some(p))).map(|(p, _)| p).collect()
@@ -73,6 +73,10 @@ pub(crate) fn any_in<'a>(dir: &Path, mut folders: impl Iterator<Item = &'a PathB
 
 /// Deletes `own` in `root`, but not what links lead to, nor what is the user's in a version's folder.
 pub(crate) fn clear(root: &Path, own: &[PathBuf]) -> std::io::Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let _lock = bnet_core::update::lock_folder(root).map_err(std::io::Error::other)?;
     let remove = |p: &Path| if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
     for p in own {
         // WoW's version folders are called `_retail_` and so on. In other games such names are the game's own.
@@ -88,6 +92,32 @@ pub(crate) fn clear(root: &Path, own: &[PathBuf]) -> std::io::Result<()> {
     }
     // A folder that cannot go (a drive's own folder, a link) may stay behind empty.
     let _ = std::fs::remove_dir(root);
+    Ok(())
+}
+
+/// Deletes the Wine prefix `dir` with everything in it, but not what links in it lead to.
+pub(crate) fn clear_prefix(dir: &Path) -> std::io::Result<()> {
+    let _turn = bnet_core::login::helper_turn();
+    // Wine keeps writing to it for a moment after the last program in it has ended.
+    let mut tries = 10;
+    loop {
+        // Looked at again each time: one may have been installed there since the question.
+        if bnet_core::cleanup::holds_program(dir) {
+            return Err(std::io::Error::other("another game or program is installed in it"));
+        }
+        let done = bnet_core::cleanup::empty(dir, &[]).and_then(|()| match std::fs::remove_dir(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Err(e),
+            // A folder that cannot go (a drive's own folder, a link) may stay behind empty.
+            _ => Ok(()),
+        });
+        let Err(e) = done else { break };
+        tries -= 1;
+        if tries == 0 {
+            return Err(e);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    bnet_core::login::note_launcher(&format!("deleted everything in {}", dir.display()));
     Ok(())
 }
 
@@ -233,12 +263,13 @@ pub(crate) fn begun(g: &Game, p: Option<&Partial>) -> bool {
 /// Whether the update or repair `p` is left from before `g` was deleted. If the drive is not there, which leaves an empty
 /// folder at most, it goes on later.
 pub(crate) fn outlived(g: &Game, p: &Partial) -> bool {
-    p.kind != DownloadKind::Install && if g.root.is_dir() { !is_empty(&g.root) } else { g.root.parent().is_some_and(|p| !is_empty(p)) }
+    matches!(p.kind, DownloadKind::Update | DownloadKind::Repair) && if g.root.is_dir() { !is_empty(&g.root) } else { g.root.parent().is_some_and(|p| !is_empty(p)) }
 }
 
 /// Brings what is saved about a game in line with a check that found it not installed; true when that changed something.
 pub(crate) fn not_installed(g: &mut Game, p: Option<&mut Partial>, unlisted: bool) -> bool {
-    if p.as_ref().is_some_and(|p| p.kind == DownloadKind::Install) {
+    // Being deleted, it must not turn into an install.
+    if p.as_ref().is_some_and(|p| matches!(p.kind, DownloadKind::Install | DownloadKind::Clean | DownloadKind::Delete { .. })) {
         return false;
     }
     if !unlisted {
@@ -270,7 +301,8 @@ pub(crate) fn locales(game: &Game, tags: &str) -> (String, String) {
 
 /// Note the build being downloaded; a different one makes the partial worthless.
 pub(crate) fn new_build(d: &mut BTreeMap<String, Partial>, name: &str, build: &str) -> bool {
-    let Some(p) = d.get_mut(name) else { return false };
+    // A deletion has no build: stopped, it must not go on by itself.
+    let Some(p) = d.get_mut(name).filter(|p| !matches!(p.kind, DownloadKind::Clean | DownloadKind::Delete { .. })) else { return false };
     let reset = !p.build.is_empty() && p.build != build;
     if reset {
         p.full = 0;
@@ -302,6 +334,39 @@ pub(crate) fn prune(q: &mut Vec<String>, d: &mut BTreeMap<String, Partial>, exis
 mod tests {
     use super::*;
     use bnet_core::config::InstallChoice;
+
+    #[test]
+    fn a_wine_prefix_with_a_game_in_it_stays() {
+        let prefix = std::env::temp_dir().join(format!("bnet-prefix-{}", std::process::id()));
+        let game = prefix.join("drive_c/Games/Diablo IV");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join(".build.info"), "").unwrap();
+        assert!(clear_prefix(&prefix).is_err() && game.join(".build.info").exists());
+        std::fs::remove_file(game.join(".build.info")).unwrap();
+        assert!(clear_prefix(&prefix).is_err(), "a folder that is not Wine's");
+        std::fs::remove_dir_all(prefix.join("drive_c/Games")).unwrap();
+        clear_prefix(&prefix).unwrap();
+        assert!(!prefix.exists());
+    }
+
+    #[test]
+    fn a_wine_prefix_goes_while_wine_still_writes_to_it() {
+        let prefix = std::env::temp_dir().join(format!("bnet-prefix-busy-{}", std::process::id()));
+        std::fs::create_dir_all(prefix.join("drive_c/windows")).unwrap();
+        let (file, first) = (prefix.join("user.reg"), prefix.join("user.reg"));
+        let wine = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(500) {
+                let _ = std::fs::write(&file, "");
+            }
+        });
+        while !first.exists() {
+            std::thread::yield_now();
+        }
+        let r = clear_prefix(&prefix);
+        wine.join().unwrap();
+        assert!(r.is_ok() && !prefix.exists(), "{r:?}");
+    }
 
     #[test]
     fn a_version_the_official_launcher_dropped_is_installed_anew() {
@@ -401,6 +466,10 @@ mod tests {
         assert_eq!(own(&g), ".build.info Data _y_ link");
 
         assert_eq!(own_entries(&g, true), [root.join("_y_")], "another one is about to begin");
+        std::fs::create_dir(root.join("_z_")).unwrap();
+        std::fs::write(root.join("_z_/.flavor.info"), "").unwrap();
+        assert_eq!(own_entries(&g, false), [root.join("_y_")], "one is there, but not which");
+        std::fs::remove_dir_all(root.join("_z_")).unwrap();
         std::fs::create_dir(root.join("wtf")).unwrap();
         assert_eq!(own(&g), ".build.info Data _y_ link", "settings somebody put beside the versions");
         let noted = Game { install: Some(InstallChoice { own: v(&["wtf"]), ..choice(false) }), ..g.clone() };
@@ -458,6 +527,9 @@ mod tests {
         assert_eq!((left(&root), left(&root.join("_y_"))), (v(&["_y_", "mine.txt"]), v(&["WTF", "interface"])), "what the user put there stays");
         std::fs::remove_dir_all(root.join("_y_")).unwrap();
         std::fs::remove_file(root.join("mine.txt")).unwrap();
+        let busy = bnet_core::update::lock_folder(&root).unwrap();
+        assert!(clear(&root, &[]).unwrap_err().to_string().contains("is working in"));
+        drop(busy);
         clear(&root, &[]).unwrap();
         assert!(!root.exists() && d.is_dir());
         assert!(outside.join("mine").exists(), "what a link leads to stays");
@@ -709,6 +781,10 @@ mod tests {
         assert!(!d["wow"].held);
         assert_eq!(d["wow"].full, 0);
         assert!(!new_build(&mut d, "wow", "2"));
+        // A stopped deletion does not come back.
+        let p = d.get_mut("wow").unwrap();
+        (p.kind, p.held) = (DownloadKind::Delete { keep: true, prefix: false, last: false }, true);
+        assert!(!new_build(&mut d, "wow", "3") && d["wow"].held);
     }
 
     #[test]

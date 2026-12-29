@@ -1,4 +1,5 @@
 //! Update flow: diff the remote build against local CASC storage, fetch what is missing, commit.
+use crate::cleanup;
 use crate::config::Game;
 use crate::install::Install;
 use crate::select::Wanted;
@@ -132,7 +133,7 @@ pub(crate) async fn install_manifest(cdn: &CdnClient, bc: &BuildConfig, keys: &K
     Ok(man)
 }
 
-fn manifest_tag_list(tags: &[bnet_tact::download::Tag]) -> Vec<(String, u16)> {
+pub(crate) fn manifest_tag_list(tags: &[bnet_tact::download::Tag]) -> Vec<(String, u16)> {
     tags.iter().map(|t| (t.name.clone(), t.kind)).collect()
 }
 
@@ -145,11 +146,20 @@ pub(crate) async fn fetch_keys(cdn: &CdnClient, v: &VersionEntry) -> KeyRing {
 
 /// `storage` is the game's own, if there is one: it keeps the manifests of the builds it has.
 pub(crate) async fn fetch_manifest(cdn: &CdnClient, ekey: &Key, keys: &KeyRing, storage: Option<&Storage>) -> Result<Vec<u8>> {
-    let decode = |raw: &[u8]| blte::verify_ekey(raw, ekey).and_then(|()| blte::decode_with(raw, keys));
-    if let Some(kept) = storage.and_then(|s| decode(&s.read_blob(ekey).ok()?).ok()) {
+    if let Some(kept) = storage.and_then(|s| stored_manifest(s, ekey, keys)) {
         return Ok(kept);
     }
-    Ok(decode(&cdn.fetch(Kind::Data, &hex_key(ekey), false).await?)?)
+    Ok(decode_manifest(&cdn.fetch(Kind::Data, &hex_key(ekey), false).await?, ekey, keys)?)
+}
+
+/// A manifest as the game has it, unless it is missing or damaged.
+pub(crate) fn stored_manifest(storage: &Storage, ekey: &Key, keys: &KeyRing) -> Option<Vec<u8>> {
+    decode_manifest(&storage.read_blob(ekey).ok()?, ekey, keys).ok()
+}
+
+fn decode_manifest(raw: &[u8], ekey: &Key, keys: &KeyRing) -> Result<Vec<u8>, bnet_tact::Error> {
+    blte::verify_ekey(raw, ekey)?;
+    blte::decode_with(raw, keys)
 }
 
 enum Loc {
@@ -420,6 +430,26 @@ async fn fetch_all(cdn: &CdnClient, plan: &Plan, opts: &Options, prog: &mut Prog
     })
 }
 
+/// A folder nobody else works in, until it is dropped.
+pub struct FolderLock(pub(crate) std::fs::File);
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        // Closing is not enough: a program being started at this moment has the file open too, and with it the lock.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Keeps other launchers and `bnet-client` runs from writing in the game folder `root` until what it gives is dropped.
+pub fn lock_folder(root: &Path) -> Result<FolderLock> {
+    let dir = std::fs::File::open(root).with_context(|| format!("opening {}", root.display()))?;
+    // Not every file system can lock.
+    if let Err(std::fs::TryLockError::WouldBlock) = dir.try_lock() {
+        bail!("another launcher or bnet-client is working in {}, wait until it is done", root.display());
+    }
+    Ok(FolderLock(dir))
+}
+
 pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'_>) -> Result<()> {
     let mut row = inst.row(&game.product)?.clone();
     let remote = remote_version(&game.region, &game.product).await?;
@@ -435,20 +465,21 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     if !opts.dry_run && game_running(&inst.root) {
         bail!("the game is running, close it first");
     }
+    let _lock = if opts.dry_run { None } else { Some(lock_folder(&inst.root)?) };
     let cdns = PatchClient::new().cdns(&game.region, &game.product).await?;
     let entry = cdns.iter().find(|c| c.name == game.region).or(cdns.first()).context("no CDN entry")?;
     let cdn = CdnClient::from_entry(entry);
-    // Only the game's own configuration says where its storage is: a folder that looks like one can be a copy.
-    let info = match remote.product_config {
-        Some(_) => crate::fresh::fetch_info(&cdn, entry, &remote).await?,
-        None => crate::fresh::ProductInfo::parse(b"{}")?,
-    };
+    let info = installed_info(&cdn, entry, &remote).await?;
     let root = inst.root.join(&info.storage);
     let data = root.join("data");
     if info.containerless && !data.join("shmem").is_file() {
         let remote = crate::fresh::fetch_remote(&game.region, &game.product).await?;
-        install_files(&inst.root, &remote, &tag_groups(&row.tags), opts, rep).await?;
+        let files = install_files(&inst.root, &remote, &tag_groups(&row.tags), opts, rep).await?;
         if !opts.dry_run {
+            let old = async { install_manifest(&remote.cdn, &BuildConfig::parse(&remote.cdn.fetch_config(&row.build_key).await?)?, &remote.keys).await };
+            if !row.build_key.is_empty() && let Ok(old) = old.await {
+                cleanup::remove_files(inst, &game.product, &old, &files, &row.tags)?;
+            }
             rewrite_build_info(inst, game, &root, &remote.version, &remote.cdn_entry)?;
             rep(Event::Log(format!("updated to {}", remote.version.versions_name)));
         }
@@ -509,11 +540,23 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     save_configs(&root, &remote, &bc_text, &cc_text)?;
     report_new(&inst.root, todo.iter().map(|(p, _)| p), rep);
     write_files(&Storage::open(&data)?, &cdn, (&bc, &keys), todo, opts, &mut prog, rep).await?;
+    // A fresh install has no build yet.
+    if let Ok(old) = cleanup::installed_files(&root, &row.build_key, &Storage::open(&data)?, &keys) {
+        cleanup::remove_files(inst, &game.product, &old, &files, &row.tags)?;
+    }
     // Once listed as installed, one whose files are about to be deleted could not be installed again.
     check_cancel(opts)?;
     rewrite_build_info(inst, game, &root, &remote, entry)?;
     rep(Event::Log(format!("updated to {}", remote.versions_name)));
     Ok(())
+}
+
+/// What the game's own configuration says. Only that knows where its storage is: a folder that looks like one can be a copy.
+pub(crate) async fn installed_info(cdn: &CdnClient, entry: &CdnEntry, v: &VersionEntry) -> Result<crate::fresh::ProductInfo> {
+    match v.product_config {
+        Some(_) => crate::fresh::fetch_info(cdn, entry, v).await,
+        None => crate::fresh::ProductInfo::parse(b"{}"),
+    }
 }
 
 fn save_configs(root: &Path, v: &VersionEntry, bc: &str, cc: &str) -> Result<()> {
@@ -575,7 +618,7 @@ fn md5_file(p: &Path) -> std::io::Result<Key> {
 }
 
 /// Whether the file at `path` has this content already.
-fn holds(path: &Path, ckey: &Key) -> bool {
+pub(crate) fn holds(path: &Path, ckey: &Key) -> bool {
     path.is_file() && md5_file(path).is_ok_and(|h| h == *ckey)
 }
 
@@ -637,7 +680,7 @@ async fn write_files(storage: &Storage, cdn: &CdnClient, (bc, keys): (&BuildConf
 
 /// Installs or updates a containerless product: the install manifest's files are plain files under `root`. Those already
 /// there are kept, so an interrupted install goes on where it stopped.
-pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, tags: &[Vec<String>], opts: &Options, rep: Reporter<'_>) -> Result<()> {
+pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, tags: &[Vec<String>], opts: &Options, rep: Reporter<'_>) -> Result<InstallManifest> {
     let cdn = &remote.cdn;
     let man = install_manifest(cdn, &remote.bc, &remote.keys).await?;
     let mtags = manifest_tag_list(&man.tags);
@@ -659,7 +702,7 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
     }
     rep(Event::Log(format!("{} files, {:.1} MiB", missing.len(), missing.values().sum::<u64>() as f64 / 1048576.0)));
     if missing.is_empty() || opts.dry_run {
-        return Ok(());
+        return Ok(man);
     }
     let cache = root.join(".bnr-cache");
     report_new(root, files.values().flatten().map(|(p, _)| p).chain([&cache]), rep);
@@ -683,7 +726,7 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
     })
     .await?;
     let _ = std::fs::remove_dir_all(&cache);
-    Ok(())
+    Ok(man)
 }
 
 /// An argument as a lower case path with `/`, and whether it is a full one.
@@ -766,7 +809,18 @@ pub(crate) fn program_running(root: &Path, dir: &Path) -> bool {
 }
 
 pub fn game_running(root: &Path) -> bool {
-    program_running(root, root)
+    // A game started elsewhere may name the folder a link leads to.
+    program_running(root, root) || root.canonicalize().is_ok_and(|real| real != root && program_running(&real, &real))
+}
+
+/// Whether `cmdline` is the program the official client updates games with. One without its folder may be it.
+fn is_agent(cmdline: &str) -> bool {
+    let (arg, full) = as_path(cmdline.split('\0').next().unwrap_or_default());
+    arg.trim_end_matches('"').rsplit('/').next() == Some("agent.exe") && (!full || arg.contains("/battle.net/"))
+}
+
+pub(crate) fn agent_running() -> bool {
+    processes().any(|(_, cmd)| is_agent(&cmd))
 }
 
 #[cfg(test)]
@@ -889,6 +943,14 @@ mod tests {
         assert_eq!(mapped_exe("game.exe", maps), file);
         assert_eq!(mapped_exe("game", maps), file, "without its ending");
         assert_eq!(mapped_exe("other", maps), None);
+    }
+
+    #[test]
+    fn the_official_clients_update_program_is_recognized() {
+        assert!(is_agent("C:\\ProgramData\\Battle.net\\Agent\\Agent.8999\\Agent.exe\0--locale=enUS"));
+        assert!(is_agent("/p/drive_c/ProgramData/Battle.net/Agent/Agent.exe\0Agent.exe"));
+        assert!(is_agent("Agent.exe\0--session=1"));
+        assert!(!is_agent("C:\\Program Files\\Other\\Agent.exe") && !is_agent("agent\0Agent.exe") && !is_agent("/usr/bin/ssh-agent"));
     }
 
     #[test]
