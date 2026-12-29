@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.4
+
+- Sign in and download the way the official client does
+- Delete a game from the disk, and clean up data no installed version needs any more
+- Start a second game while another one is running, and close only the version you chose
+- Pause a download with the game's main button
+- Ask for the language and optional parts before a game that is already set up installs
+- Cancel an install in the Download Manager, and choose whether its files are kept
+- Find WoW versions that wait for an update when a folder is added, and show which ones cannot be played right now
+- Add Classic Beta to the list of games, and offer the WoW Beta to invited players when Blizzard reopens it
+- Show each WoW version with the art Blizzard uses for it
+- Leave out optional downloads nobody asked for, such as WoW's high-resolution assets
+- Remember the languages and optional parts of a game for its next install
+- Keep WoW starting while the install of another version is unfinished
+- Keep your settings when saving them is interrupted or the file cannot be read
+- Show the install folder in the game settings
+- Use one device id for all new Wine prefixes
+- Let Alt+F4 follow the tray setting, and hide the window from the tray menu
+- Show the whole text of buttons and tabs, also after the window was hidden to the tray
+- Make the Cancel button red
+
 ## 0.2.3
 
 - Give each new game its own Wine prefix, or the one you choose
