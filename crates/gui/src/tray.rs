@@ -6,6 +6,7 @@ use std::sync::mpsc::Sender;
 
 pub(crate) enum TrayEvent {
     Show,
+    Hide,
     Play(String),
     CheckUpdates,
     Exit,
@@ -13,6 +14,8 @@ pub(crate) enum TrayEvent {
 
 struct Tray {
     tx: Sender<TrayEvent>,
+    /// Whether the window is on the screen, so that it can be hidden.
+    shown: bool,
     /// Game name and title of each favorite.
     favorites: Vec<(String, String)>,
     icon: Vec<ksni::Icon>,
@@ -40,7 +43,11 @@ impl ksni::Tray for Tray {
         let item = |label: String, icon: &str, event: fn() -> TrayEvent| -> MenuItem<Self> {
             StandardItem { label, icon_name: icon.into(), activate: Box::new(move |t: &mut Self| { let _ = t.tx.send(event()); }), ..Default::default() }.into()
         };
-        let mut items = vec![item("Show Battle.net".into(), "", || TrayEvent::Show), MenuItem::Separator];
+        let mut items = vec![item("Show Battle.net".into(), "", || TrayEvent::Show)];
+        if self.shown {
+            items.push(item("Hide Battle.net".into(), "", || TrayEvent::Hide));
+        }
+        items.push(MenuItem::Separator);
         if self.favorites.is_empty() {
             items.push(StandardItem { label: "No favorite games".into(), enabled: false, ..Default::default() }.into());
         }
@@ -62,7 +69,7 @@ pub(crate) struct TrayHandle(Handle<Tray>);
 /// Starts the tray; `None` when the desktop has no tray to show it in.
 pub(crate) fn spawn(tx: Sender<TrayEvent>) -> Option<TrayHandle> {
     let icon = crate::icons::bundled().map(|i| pixmaps(&i)).unwrap_or_default();
-    Tray { tx, favorites: vec![], icon }.spawn().ok().map(TrayHandle)
+    Tray { tx, shown: false, favorites: vec![], icon }.spawn().ok().map(TrayHandle)
 }
 
 /// A few sizes, so the panel can pick the one that fits.
@@ -79,7 +86,7 @@ fn pixmaps(icon: &RawIcon) -> Vec<ksni::Icon> {
 }
 
 impl TrayHandle {
-    pub(crate) fn set_favorites(&self, favorites: Vec<(String, String)>) {
-        self.0.update(|t| t.favorites = favorites);
+    pub(crate) fn set_menu(&self, shown: bool, favorites: Vec<(String, String)>) {
+        self.0.update(|t| (t.shown, t.favorites) = (shown, favorites));
     }
 }

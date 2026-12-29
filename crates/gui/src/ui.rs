@@ -1688,7 +1688,7 @@ fn release_pointer<C: ComponentHandle + 'static>(win: &C, x: f32, y: f32) {
 
 /// Hides a window. On Wayland that empties Slint's text cache, and a text that changes later would keep its old width and be cut
 /// off. A new scale makes every text measure itself again.
-fn hide_window(w: &slint::Window) {
+pub(crate) fn hide_window(w: &slint::Window) {
     let _ = w.hide();
     let scale = w.scale_factor();
     for scale_factor in [scale * 2.0, scale] {
@@ -2701,7 +2701,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         let weak = w.as_weak();
         w.window().on_close_requested(move || {
             if let Some(win) = weak.upgrade() {
-                hide_window(win.window());
+                win.invoke_close_window();
             }
             slint::CloseRequestResponse::KeepWindowShown
         });
