@@ -602,7 +602,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         let (label, enabled) = if running {
             (if stopping { "Closing..." } else { "Close Game" }, !stopping)
         } else if updating {
-            (if not_installed && !app.outdated(name) { "Installing" } else { "Updating" }, false)
+            (if not_installed && !app.outdated(name) { "Installing" } else { "Updating" }, !st.is_some_and(|s| s.cancelling))
         } else if app.cfg.queue.iter().any(|q| q == name) {
             ("Queued", true)
         } else if gone {
@@ -617,6 +617,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             ("Play", true)
         };
         w.set_primary_label(ss(label));
+        w.set_primary_hover(ss(if updating && !running { "Pause" } else { "" }));
         w.set_primary_enabled(enabled);
         w.set_show_close_game(running);
         w.set_show_cancel(updating || app.installs(name));
@@ -633,6 +634,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         if virt.is_some() {
             let gone = app.cfg.settings.unavailable.contains(&product);
             w.set_primary_label(ss("Install"));
+            w.set_primary_hover(ss(""));
             w.set_primary_enabled(!gone);
             w.set_show_close_game(false);
             w.set_show_cancel(false);
@@ -836,7 +838,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
     let (label, enabled) = if running {
         (if stopping { "Closing..." } else { "Close Game" }, !stopping)
     } else if updating {
-        (if installed { "Updating" } else { "Installing" }, false)
+        (if installed { "Updating" } else { "Installing" }, !st.is_some_and(|s| s.cancelling))
     } else if game.is_some_and(|n| app.cfg.queue.iter().any(|q| q == n)) {
         ("Queued", true)
     } else if gone {
@@ -873,6 +875,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
         art: art.cloned().unwrap_or_default(),
         logo: logo.cloned().unwrap_or_default(),
         label: ss(label),
+        hover_label: ss(if updating && !running { "Pause" } else { "" }),
         enabled,
         version_text: ss(version),
         version_warn: warn,
@@ -1972,14 +1975,11 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             }
             {
                 let mut a = app.borrow_mut();
-                // Close it, download it, or play; nothing while it closes
+                // Close it, or what the page's button does; nothing while it closes
                 match a.states.get(&n) {
                     Some(st) if st.stopping => {}
                     Some(st) if st.running => a.stop_game(&n),
-                    _ => match a.download_kind(&n) {
-                        Some(kind) => a.start_now(&n, kind),
-                        None => a.play(&n),
-                    },
+                    _ => a.main_action(&n),
                 }
             }
             sync(&app.borrow(), &win, &m);
@@ -1993,13 +1993,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             if open_install(&app, &win, &m, &n) {
                 return;
             }
-            {
-                let mut a = app.borrow_mut();
-                match a.download_kind(&n) {
-                    Some(kind) => a.start_now(&n, kind),
-                    None => a.play(&n),
-                }
-            }
+            app.borrow_mut().main_action(&n);
             sync(&app.borrow(), &win, &m);
         });
     }
@@ -2986,6 +2980,36 @@ mod tests {
         }
         assert!(free(std::path::Path::new("/")).unwrap().is_some());
         app.borrow_mut().add = None;
+
+        // The button that says "Updating" pauses, but not with the second click of a double click that started it.
+        {
+            let mut a = app.borrow_mut();
+            a.cfg.games.insert("ow".into(), bnet_core::config::Game { product: "pro".into(), root: dir.join("ow"), ..crate::controller::account_game("eu".into()) });
+            let st = a.states.entry("ow".into()).or_default();
+            (st.updating, st.switched) = (Some(Default::default()), Some(std::time::Instant::now()));
+            st.check = Check::Done(bnet_core::update::Status { local_version: "1".into(), remote_version: "2".into(), up_to_date: false });
+            a.enqueue("ow", DownloadKind::Update);
+            a.selected = Some("ow".into());
+        }
+        let button = || (w.get_primary_label().to_string(), w.get_primary_hover().to_string(), w.get_primary_enabled());
+        w.invoke_primary_clicked();
+        assert_eq!(button(), ("Updating".into(), "Pause".into(), true));
+        assert!(!app.borrow().cfg.downloads["ow"].held);
+        app.borrow_mut().states.get_mut("ow").unwrap().switched = None;
+        w.invoke_panel_action("pro".into(), "ow".into());
+        for _ in 0..2 {
+            assert!(app.borrow().cfg.downloads["ow"].held && app.borrow().cfg.queue.is_empty());
+            assert_eq!(button(), ("Updating".into(), "Pause".into(), false), "it is still stopping");
+            w.invoke_primary_clicked();
+        }
+        // Nor does the second click on "Pause" go on with it, once it has stopped.
+        app.borrow().sender()(crate::controller::Msg::UpdateDone("ow".into(), Err("cancelled".into())));
+        app.borrow_mut().drain();
+        w.invoke_primary_clicked();
+        assert_eq!(button(), ("Update".into(), "".into(), true));
+        assert!(app.borrow().cfg.queue.is_empty() && !app.borrow().states["ow"].running);
+        app.borrow_mut().remove_game("ow");
+        app.borrow_mut().states.clear();
 
         // A game added without a prefix gets a new one, whatever the others use and one of its kind had before.
         {

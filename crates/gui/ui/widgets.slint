@@ -112,6 +112,8 @@ export component Link inherits Rectangle {
 
 export component Btn inherits Rectangle {
     in property <string> text;
+    /// What a click does, shown instead of the text while the mouse is on it.
+    in property <string> hover-text;
     in property <bool> primary: false;
     in property <bool> flat: false;
     /// Filled red, for what ends or deletes something.
@@ -129,7 +131,7 @@ export component Btn inherits Rectangle {
         : (ta.pressed ? #364052 : ta.has-hover ? #2c3442 : #222833);
     animate background { duration: Motion.quick; easing: ease-out; }
     Text {
-        text: root.text;
+        text: ta.has-hover && root.enabled && root.hover-text != "" ? root.hover-text : root.text;
         color: root.enabled ? root.text-color : P.weak;
         font-size: root.font-size;
         font-weight: root.primary || root.danger ? 700 : 400;
