@@ -742,10 +742,15 @@ fn processes() -> impl Iterator<Item = (u32, String)> {
     })
 }
 
-/// Pids of everything that runs a program of this install root, Proton included.
-pub fn game_pids(root: &Path) -> Vec<u32> {
-    let Some(name) = folder_name(root) else { return vec![] };
-    processes().filter(|(_, cmd)| runs_from(cmd, &name)).map(|(pid, _)| pid).collect()
+/// `dir`, which is `root` or a folder in it, as `runs_from` wants it.
+fn folder_in(root: &Path, dir: &Path) -> Option<String> {
+    root.parent().and_then(|p| dir.strip_prefix(p).ok()).map(|f| f.to_string_lossy().to_lowercase())
+}
+
+/// Pids of everything that runs a program from `dir`, which is `root` or a folder in it, Proton included.
+pub(crate) fn game_pids(root: &Path, dir: &Path) -> Vec<u32> {
+    let Some(folder) = folder_in(root, dir) else { return vec![] };
+    processes().filter(|(_, cmd)| runs_from(cmd, &folder)).map(|(pid, _)| pid).collect()
 }
 
 /// Those of `roots` a game runs in, with one look at the processes.
@@ -757,10 +762,7 @@ pub fn running_in<'a>(roots: impl Iterator<Item = &'a Path>) -> Vec<&'a Path> {
 /// Whether a program from `dir`, which is `root` or a folder in it, runs. Proton alone does not count: it stays until
 /// everything in the Wine prefix has ended.
 pub(crate) fn program_running(root: &Path, dir: &Path) -> bool {
-    let Some(folder) = root.parent().and_then(|p| dir.strip_prefix(p).ok()).map(|f| f.to_string_lossy().to_lowercase()) else {
-        return false;
-    };
-    processes().any(|(_, cmd)| is_program_of(&cmd, &folder))
+    folder_in(root, dir).is_some_and(|folder| processes().any(|(_, cmd)| is_program_of(&cmd, &folder)))
 }
 
 pub fn game_running(root: &Path) -> bool {

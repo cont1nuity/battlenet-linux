@@ -655,7 +655,8 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             let shown = known.clone().unwrap_or_else(|| if account_busy || lookup_busy { "...".into() } else { "Select account".into() });
             set_vec(&m.licenses, names.iter().map(|n| SharedString::from(label(n))).collect());
             w.set_license_current(ss(shown));
-            w.set_license_enabled(!running && !account_busy && !lookup_busy);
+            // Not greyed out by a lookup, which can wait for another version to be closed.
+            w.set_license_enabled(!running && !account_busy);
             w.set_license_visible(names.len() > 1);
         } else {
             w.set_license_visible(false);
@@ -863,7 +864,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
     let current = saved.as_ref().and_then(|s| s.license_for(product, registry.as_deref())).filter(|c| names.contains(c));
     let licenses: Vec<PanelLicense> = names.iter().map(|n| PanelLicense { product: ss(product), label: ss(format!("{n} ({region})")), current: current.as_deref() == Some(n.as_str()) }).collect();
     let (notice, notice_kind, gametime) = account_notice(app, lead, product);
-    let busy = app.states.get(lead).is_some_and(|s| s.account_busy || s.lookup_busy);
+    let (account_busy, lookup_busy) = app.states.get(lead).map(|s| (s.account_busy, s.lookup_busy)).unwrap_or_default();
     let row = PanelRow {
         product: ss(product),
         name: ss(game.unwrap_or("")),
@@ -876,7 +877,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
         version_text: ss(version),
         version_warn: warn,
         running,
-        license: ss(current.as_deref().map_or_else(|| if busy { "...".to_string() } else { "Select account".to_string() }, |c| format!("{c} ({region})"))),
+        license: ss(current.as_deref().map_or_else(|| if account_busy || lookup_busy { "...".to_string() } else { "Select account".to_string() }, |c| format!("{c} ({region})"))),
         license_visible: names.len() > 1,
         license_count: names.len() as i32,
         slot: 0,
@@ -884,7 +885,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
         progress_visible: updating,
         progress_value: progress.0,
         progress_text: ss(progress.1),
-        license_enabled: !running && !busy,
+        license_enabled: !running && !account_busy,
         notice: ss(notice),
         notice_kind,
         gametime: ss(gametime),

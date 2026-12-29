@@ -164,24 +164,31 @@ pub fn game_running_for(game: &Game) -> bool {
     crate::update::game_running(&game.root)
 }
 
-/// Asks the game to quit (SIGTERM), then kills what is left after `grace`.
+/// The folder of the game's own programs: other versions can run from the same install root. Also known while
+/// `.build.info` cannot be read.
+fn own_dir(game: &Game) -> PathBuf {
+    Install { root: game.root.clone(), info: Default::default() }.play_dir(&game.product)
+}
+
+/// Asks the game to quit (SIGTERM), then kills what is left after `grace`. Other versions in its folder go on.
 pub fn stop_game(game: &Game, grace: std::time::Duration) -> Result<()> {
     let signal = |sig: &str, pids: &[u32]| {
         let _ = std::process::Command::new("kill").arg(sig).args(pids.iter().map(u32::to_string)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     };
-    let pids = crate::update::game_pids(&game.root);
+    let dir = own_dir(game);
+    let pids = crate::update::game_pids(&game.root, &dir);
     if pids.is_empty() {
         return Ok(());
     }
     signal("-TERM", &pids);
     let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
-        if !crate::update::game_running(&game.root) {
+        if !crate::update::program_running(&game.root, &dir) {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    signal("-KILL", &crate::update::game_pids(&game.root));
+    signal("-KILL", &crate::update::game_pids(&game.root, &dir));
     Ok(())
 }
 
@@ -205,7 +212,7 @@ pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<s
 /// start the next. Proton can stay longer, until every other program in the Wine prefix has ended, the Battle.net app
 /// included. It is left alone: another version of the game may be starting beside it.
 pub fn wait(game: &Game, child: &mut std::process::Child, quiet: std::time::Duration) -> std::io::Result<()> {
-    let dir = Install::open(&game.root).map_or_else(|_| game.root.clone(), |i| i.play_dir(&game.product));
+    let dir = own_dir(game);
     let mut last_seen = None;
     while child.try_wait()?.is_none() {
         if crate::update::program_running(&game.root, &dir) {
@@ -336,12 +343,14 @@ mod tests {
         assert!((2.4..10.0).contains(&took), "{took}");
         assert!(child.try_wait().unwrap().is_none() && other.try_wait().unwrap().is_none(), "nothing is stopped");
 
-        assert!(crate::update::game_running(&root), "the other version");
-        other.kill().unwrap();
-        other.wait().unwrap();
-        assert!(!crate::update::game_running(&root), "only Proton is left");
+        // Closing it ends its Proton, not the other version, whatever state the shared files are in.
+        std::fs::remove_file(root.join(".build.info")).unwrap();
         stop_game(&game, std::time::Duration::from_secs(5)).unwrap();
         assert!(child.wait().is_ok());
+        assert!(other.try_wait().unwrap().is_none() && crate::update::game_running(&root), "the other version goes on");
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(!crate::update::game_running(&root));
     }
 
     #[test]
