@@ -346,7 +346,7 @@ pub(crate) struct App {
     modify_ahead: Arc<Mutex<()>>,
     pub(crate) tray: Option<crate::tray::TrayHandle>,
     tray_rx: Receiver<crate::tray::TrayEvent>,
-    tray_favorites: Vec<(String, String)>,
+    tray_menu: (bool, Vec<(String, String)>),
     avatar_tx: Option<tokio::sync::mpsc::UnboundedSender<u32>>,
     pub(crate) avatar_images: HashMap<u32, slint::Image>,
     avatar_asked: HashSet<u32>,
@@ -657,7 +657,7 @@ impl App {
             modify_ahead: Arc::default(),
             tray,
             tray_rx,
-            tray_favorites: vec![],
+            tray_menu: (false, vec![]),
             avatar_tx: None,
             avatar_images: HashMap::new(),
             avatar_asked: HashSet::new(),
@@ -1012,11 +1012,15 @@ impl App {
         self.states.values().any(|s| s.running) || self.cfg.games.values().any(launch::game_running_for)
     }
 
-    /// Acts on what the tray asked for and keeps its favorites list current.
+    /// Acts on what the tray asked for and keeps its menu current.
     pub(crate) fn poll_tray(&mut self) {
         while let Ok(e) = self.tray_rx.try_recv() {
             match e {
                 crate::tray::TrayEvent::Show => self.show_window(),
+                // Later, as hiding can call back into the app, which is in use here.
+                crate::tray::TrayEvent::Hide => {
+                    let _ = self.win.upgrade_in_event_loop(|w| crate::ui::hide_window(w.window()));
+                }
                 crate::tray::TrayEvent::Play(name) => self.tray_play(&name),
                 crate::tray::TrayEvent::CheckUpdates => {
                     // The answer comes in a window, so there is one to show it in.
@@ -1033,9 +1037,10 @@ impl App {
         }
         if let Some(t) = &self.tray {
             let favs: Vec<(String, String)> = self.cfg.settings.favorites.iter().filter_map(|n| self.cfg.games.get(n).map(|g| (n.clone(), crate::ui::game_title(self, n, &g.product)))).collect();
-            if favs != self.tray_favorites {
-                t.set_favorites(favs.clone());
-                self.tray_favorites = favs;
+            let menu = (self.win.upgrade().is_some_and(|w| w.window().is_visible()), favs);
+            if menu != self.tray_menu {
+                t.set_menu(menu.0, menu.1.clone());
+                self.tray_menu = menu;
             }
         }
     }
