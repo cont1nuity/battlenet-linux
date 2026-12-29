@@ -22,6 +22,21 @@ pub(crate) fn read_build_info(root: &Path) -> Result<BuildInfo> {
     Ok(info)
 }
 
+/// The product whose version has the folder `dir`; none without a mark, an error when that does not say it.
+pub(crate) fn marked(dir: &Path) -> Result<Option<String>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let mark = dir.join(".flavor.info");
+    match std::fs::read_to_string(&mark) {
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => bail!("{} cannot be read: {e}", mark.display()),
+        // "Product Flavor!STRING:0\n<product>\n"
+        Ok(s) => match s.lines().nth(1).map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => Ok(Some(p.to_string())),
+            None => bail!("{} does not say which version it belongs to", mark.display()),
+        },
+    }
+}
+
 impl Install {
     pub fn open(root: &Path) -> Result<Self> {
         Ok(Self { root: root.to_path_buf(), info: read_build_info(root)? })
@@ -47,18 +62,13 @@ impl Install {
     /// The folders that belong to one version, each with its product; an uninstalled version may leave its own behind.
     pub fn flavors(&self) -> Vec<(PathBuf, String)> {
         let Ok(rd) = std::fs::read_dir(&self.root) else { return vec![] };
-        let product = |dir: &Path| {
-            // "Product Flavor!STRING:0\n<product>\n"
-            let s = std::fs::read_to_string(dir.join(".flavor.info")).ok()?;
-            s.lines().nth(1).map(|l| l.trim().to_string())
-        };
-        rd.flatten().map(|e| e.path()).filter_map(|p| product(&p).map(|f| (p, f))).collect()
+        rd.flatten().map(|e| e.path()).filter_map(|p| marked(&p).ok()?.map(|f| (p, f))).collect()
     }
 
     /// The versions here that `.build.info` does not list with a build: the official client drops those waiting for an
     /// update, and an interrupted update leaves none. One without its game program was uninstalled.
     pub fn unlisted(&self) -> Vec<String> {
-        let waits = |(dir, p): &(PathBuf, String)| !p.is_empty() && self.info.product(p).is_none_or(|r| r.build_key.is_empty()) && crate::launch::find_exe(dir, p, None).is_ok();
+        let waits = |(dir, p): &(PathBuf, String)| self.info.product(p).is_none_or(|r| r.build_key.is_empty()) && crate::launch::find_exe(dir, p, None).is_ok();
         let mut out: Vec<String> = self.flavors().into_iter().filter(waits).map(|(_, p)| p).collect();
         out.sort();
         out.dedup();

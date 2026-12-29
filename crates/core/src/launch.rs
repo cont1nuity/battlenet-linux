@@ -142,6 +142,11 @@ fn start_args(game: &Game) -> Vec<String> {
     args
 }
 
+/// Whether the program of the game is there.
+pub(crate) fn installed(game: &Game) -> bool {
+    Install::open(&game.root).is_ok_and(|i| find_exe(&i.play_dir(&game.product), &game.product, game.exe.as_deref()).is_ok_and(|p| p.is_file()))
+}
+
 /// Command line for the game.
 pub fn command(game: &Game, extra_args: &[String]) -> Result<std::process::Command> {
     let inst = Install::open(&game.root)?;
@@ -194,6 +199,8 @@ pub fn stop_game(game: &Game, grace: std::time::Duration) -> Result<()> {
 
 /// Starts the game, logging its output to `log` when given.
 pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<std::process::Child> {
+    // Its files may be being deleted or replaced, by another launcher too.
+    let _lock = crate::update::lock_folder(&game.root)?;
     let mut cmd = command(game, extra_args)?;
     let dropped = crate::fresh::drop_unfinished(&game.root);
     if let Some((mut f, f2)) = log.and_then(|p| std::fs::File::create(p).ok()).and_then(|f| f.try_clone().ok().map(|c| (f, c))) {
@@ -297,6 +304,17 @@ mod tests {
     }
 
     #[test]
+    fn a_game_does_not_start_while_its_folder_is_worked_in() {
+        let d = tempfile::tempdir().unwrap();
+        let game = Game { product: "wow".into(), root: d.path().into(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None };
+        let refused = || start(&game, &[], None).unwrap_err().to_string().contains("is working in");
+        let lock = crate::update::lock_folder(d.path()).unwrap();
+        assert!(refused());
+        drop(lock);
+        assert!(!refused(), "it fails for what the empty folder lacks");
+    }
+
+    #[test]
     fn stop_game_terminates_processes_of_the_root() {
         use crate::config::{Game, Launcher};
         let d = tempfile::tempdir().unwrap();
@@ -331,6 +349,7 @@ mod tests {
         assert_eq!(Install::open(&root).unwrap().play_dir("wow"), root.join("_retail_"));
         std::fs::copy("/usr/bin/sleep", root.join("_retail_/Game.exe")).unwrap();
         let game = Game { product: "wow".into(), root: root.clone(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None };
+        assert!(installed(&Game { exe: Some("Game.exe".into()), ..game.clone() }) && !installed(&Game { product: "wow_classic".into(), ..game.clone() }));
         let bash = |script: &str| std::process::Command::new("bash").args(["-c", script, "proton", "/games/Fake Root_9c1e/_retail_/Launcher.exe"]).current_dir(root.join("_retail_")).spawn().unwrap();
 
         // Proton has the game's path as an argument. The launcher in it starts the game by its bare name and closes;

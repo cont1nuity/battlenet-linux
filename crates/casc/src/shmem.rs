@@ -1,5 +1,5 @@
 //! The `shmem` shared-memory file: header with storage path, the 16 live
-//! `.idx` versions, and a free-space table we deliberately leave untouched.
+//! `.idx` versions, and a table of free space in the archives.
 
 use crate::Error;
 
@@ -8,10 +8,13 @@ const VERSIONS_OFFSET: usize = 0x110;
 /// Minimum length of a valid header (through the version table).
 const HEADER_LEN: usize = 0x150;
 
+/// Size and offset (u32 each) of the free-space table.
+const FREE_TABLE: usize = 0x108;
+
 /// Raw `shmem` bytes plus access to the 16 idx versions. Everything else is
 /// preserved byte-for-byte so `parse -> to_bytes` is the identity and updates
-/// only touch the version words.
-#[derive(Debug, Clone)]
+/// only touch the version words and the free-space table.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Shmem {
     bytes: Vec<u8>,
 }
@@ -50,6 +53,16 @@ impl Shmem {
         for (i, ver) in v.iter().enumerate() {
             let o = VERSIONS_OFFSET + i * 4;
             self.bytes[o..o + 4].copy_from_slice(&ver.to_le_bytes());
+        }
+    }
+
+    /// Empties the free-space table. Its writers put new data where it says, and it does not know of ours.
+    pub fn clear_free_space(&mut self) {
+        let word = |o: usize| u32::from_le_bytes([self.bytes[o], self.bytes[o + 1], self.bytes[o + 2], self.bytes[o + 3]]) as usize;
+        let (size, at) = (word(FREE_TABLE), word(FREE_TABLE + 4));
+        // The table starts with its type, 1, and the number of its entries.
+        if at >= HEADER_LEN && at.saturating_add(size) <= self.bytes.len() && size > 8 && word(at) == 1 {
+            self.bytes[at + 4..at + size].fill(0);
         }
     }
 

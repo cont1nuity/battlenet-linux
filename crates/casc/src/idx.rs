@@ -2,11 +2,15 @@
 
 use crate::jenkins;
 use crate::Error;
+use std::collections::HashMap;
 
 /// Entry size in bytes: key(9) + offset(5) + size(4).
 pub const ENTRY_SIZE: usize = 18;
 /// The `.idx` file is zero-padded to a multiple of this size.
 pub const INDEX_FILE_SIZE: usize = 0x20_0000; // 2 MiB
+/// The unsorted changes behind the sorted entries come in pages of this size, each change with a hash before and a status after it.
+const UPDATE_PAGE_SIZE: usize = 0x200;
+const UPDATE_SIZE: usize = 24;
 /// Number of header bytes hashed by the first guarded block.
 const HEADER_HASH_SIZE: u32 = 0x10;
 
@@ -41,8 +45,8 @@ pub struct IdxFile {
     pub key_bytes: u8,
     pub offset_bits: u8,
     pub archive_total_size_max: u64,
-    /// Raw bytes after the entries block (padding plus any stale tail data the
-    /// game left behind), preserved verbatim so parse -> to_bytes is identity.
+    /// Raw bytes after the entries block (padding and the game's latest changes, see `merge_updates`), preserved
+    /// verbatim so parse -> to_bytes is identity.
     pub tail: Vec<u8>,
 }
 
@@ -63,6 +67,16 @@ fn u64_le(b: &[u8], o: usize) -> u64 {
         b[o + 6],
         b[o + 7],
     ])
+}
+
+fn parse_entry(e: &[u8], offset_bits: u8) -> IdxEntry {
+    let raw = u64::from_be_bytes([0, 0, 0, e[9], e[10], e[11], e[12], e[13]]);
+    IdxEntry {
+        key: *e.first_chunk().expect("an entry has 18 bytes"),
+        archive: (raw >> offset_bits) as u16,
+        offset: (raw & ((1u64 << offset_bits) - 1)) as u32,
+        size: u32_le(e, 14),
+    }
 }
 
 impl IdxFile {
@@ -129,22 +143,10 @@ impl IdxFile {
         let mut entries = Vec::with_capacity(count);
         for i in 0..count {
             let e = &bytes[0x28 + i * ENTRY_SIZE..0x28 + (i + 1) * ENTRY_SIZE];
-            let mut key = [0u8; 9];
-            key.copy_from_slice(&e[0..9]);
-            let raw = u64::from_be_bytes([0, 0, 0, e[9], e[10], e[11], e[12], e[13]]);
-            let archive = (raw >> offset_bits) as u16;
-            let offset = (raw & ((1u64 << offset_bits) - 1)) as u32;
-            let size = u32_le(e, 14);
-            entries.push(IdxEntry {
-                key,
-                archive,
-                offset,
-                size,
-            });
+            entries.push(parse_entry(e, offset_bits));
         }
 
-        // Preserve everything after the entries block (padding and any stale
-        // tail) so the round trip is byte-identical.
+        // Preserve everything after the entries block so the round trip is byte-identical.
         let tail = bytes[0x28 + entries_size..].to_vec();
 
         Ok(IdxFile {
@@ -160,6 +162,31 @@ impl IdxFile {
             archive_total_size_max,
             tail,
         })
+    }
+
+    /// Works the changes the game added behind the sorted entries into those: the newest entries are only there. False when
+    /// some of it is something else than a finished entry, such as a file still being written; that is left out.
+    pub fn merge_updates(&mut self) -> bool {
+        let tail = std::mem::take(&mut self.tail);
+        let end = 0x28 + self.entries.len() * ENTRY_SIZE;
+        let (gap, pages) = tail.split_at((end.next_multiple_of(UPDATE_PAGE_SIZE) - end).min(tail.len()));
+        let mut understood = gap.iter().all(|b| *b == 0);
+        let mut changes: HashMap<[u8; 9], IdxEntry> = HashMap::new();
+        for u in pages.chunks(UPDATE_PAGE_SIZE).flat_map(|page| page.chunks(UPDATE_SIZE)).filter(|u| u.iter().any(|b| *b != 0)) {
+            // Its hash, the entry, and what it is: 1 is a finished one.
+            if u.len() == UPDATE_SIZE && u[22] == 1 && jenkins::hashlittle(&u[4..23], 0) | 0x8000_0000 == u32_le(u, 0) {
+                let e = parse_entry(&u[4..], self.offset_bits);
+                changes.insert(e.key, e);
+            } else {
+                understood = false;
+            }
+        }
+        if !changes.is_empty() {
+            self.entries.retain(|e| !changes.contains_key(&e.key));
+            self.entries.extend(changes.into_values());
+            self.entries.sort_unstable_by_key(|e| e.key);
+        }
+        understood
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -202,12 +229,52 @@ impl IdxFile {
         out.extend_from_slice(&entries_size.to_le_bytes());
         out.extend_from_slice(&entries_hash.to_le_bytes());
         out.extend_from_slice(&entries_bytes);
-        // Any stale tail data is reproduced verbatim; a freshly built index has
+        // The tail is reproduced verbatim; a freshly built index has
         // an empty tail and is instead zero-padded below.
         out.extend_from_slice(&self.tail);
 
         let padded = out.len().max(INDEX_FILE_SIZE).div_ceil(INDEX_FILE_SIZE) * INDEX_FILE_SIZE;
         out.resize(padded, 0);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_entries_are_behind_the_sorted_ones() {
+        // Entries as StarCraft II (the first) and Warcraft III wrote them; the last is of a file still being written.
+        let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let (one, two) = (hex("34b5cec1ba912d5122d4cd1116003fff46b9df0700000100"), hex("5890bce2e9865cb1d78cf22d340069ab8e0ac31500000100"));
+        let merged = |entries: &[IdxEntry], updates: &[Vec<u8>]| {
+            let end = 0x28 + entries.len() * ENTRY_SIZE;
+            let mut tail = vec![0; end.next_multiple_of(0x1000) - end];
+            tail.extend(updates.concat());
+            tail.resize(0x4000, 0);
+            let mut idx = IdxFile { bucket: 0, version: 0, entries: entries.to_vec(), revision: 7, flags: 0, size_bytes: 4, offset_bytes: 5, key_bytes: 9, offset_bits: 30, archive_total_size_max: 1 << 40, tail };
+            (idx.merge_updates(), idx.entries)
+        };
+        let key = |u: &[u8]| -> [u8; 9] { u[4..13].try_into().unwrap() };
+        let old = IdxEntry { key: key(&one), archive: 9, offset: 9, size: 9 };
+
+        let (understood, entries) = merged(std::slice::from_ref(&old), &[one.clone(), two.clone()]);
+        assert!(understood);
+        assert_eq!(entries.iter().map(|e| e.key).collect::<Vec<_>>(), [key(&one), key(&two)], "sorted, each once");
+        assert_eq!((entries[0].archive, entries[0].size), (0, 2015), "the newer place counts");
+
+        let mut unfinished = two.clone();
+        unfinished[22] = 2;
+        let hash = jenkins::hashlittle(&unfinished[4..23], 0) | 0x8000_0000;
+        unfinished[..4].copy_from_slice(&hash.to_le_bytes());
+        let mut damaged = two;
+        damaged[14] ^= 1;
+        for bad in [unfinished, damaged] {
+            let (understood, entries) = merged(&[old], &[one.clone(), bad]);
+            assert!(!understood);
+            assert_eq!(entries.len(), 1, "what is understood counts");
+        }
+        assert!(merged(&[old], &[]).0);
     }
 }

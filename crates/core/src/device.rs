@@ -62,6 +62,7 @@ fn read() -> Result<Device> {
     }
     login::private_state_dir()?;
     let dir = own_prefix();
+    std::fs::create_dir_all(&dir)?;
     let out = login::run_helper(&Game { product: "wow".into(), prefix: Some(dir.clone()), ..Game::default() }, &["device"], None);
     std::thread::spawn(move || {
         // Wine keeps writing to it for a moment.

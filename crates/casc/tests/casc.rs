@@ -219,6 +219,131 @@ fn synthetic_rollover_tiny_max() {
     assert_eq!(archives.len(), 3, "each record should land in its own archive");
 }
 
+/// Appends `blobs`, a new archive after every `per_archive` bytes.
+fn append_all(dir: &Path, blobs: &[(EKey, Vec<u8>)], per_archive: u64) {
+    let mut up = Storage::open(dir).unwrap().begin_update().unwrap();
+    up.max_archive_size = per_archive;
+    for (ekey, blob) in blobs {
+        up.append(ekey, blob).unwrap();
+    }
+    up.commit().unwrap();
+}
+
+fn some_blobs(seed: u64, n: usize) -> Vec<(EKey, Vec<u8>)> {
+    let mut rng = Rng(seed);
+    (0..n).map(|_| (rng.ekey(), rng.blob(70))).collect() // 30 + 70 = 100 bytes per record
+}
+
+fn archives(dir: &Path) -> Vec<String> {
+    let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+    names.filter(|n| n.starts_with("data.")).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+#[test]
+fn reclaim_moves_what_is_kept_and_deletes_the_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    make_synthetic_storage(dir);
+    let mut shmem = std::fs::read(dir.join("shmem")).unwrap();
+    shmem[0x108..0x10c].copy_from_slice(&0x2ab8u32.to_le_bytes());
+    shmem[0x10c..0x110].copy_from_slice(&0x1000u32.to_le_bytes());
+    shmem[0x1000..0x1000 + 0x2ab8].fill(7);
+    shmem[0x1000..0x1004].copy_from_slice(&1u32.to_le_bytes());
+    std::fs::write(dir.join("shmem"), &shmem).unwrap();
+
+    // Ten in each of the archives 0 to 2: 0 keeps nine, 1 none, 2 five.
+    let blobs = some_blobs(1, 30);
+    append_all(dir, &blobs, 1000);
+    assert_eq!(archives(dir), ["data.000", "data.001", "data.002"]);
+    let kept = [&blobs[..9], &blobs[20..25]].concat();
+    let keep = |k: &[u8; 9]| kept.iter().any(|(ekey, _)| ekey[..9] == k[..]);
+
+    assert_eq!(Storage::reclaimable(dir, &keep).unwrap(), 1500);
+    assert_eq!(Storage::reclaim(dir, &keep, &|_, _| false).unwrap(), 0);
+    assert_eq!(archives(dir).len(), 3, "it was told to stop");
+
+    // Told so while it copied, it takes the copy back.
+    let asked = std::cell::Cell::new(0);
+    let index = || std::fs::read(dir.join("shmem")).unwrap();
+    let before = index();
+    assert_eq!(Storage::reclaim(dir, &|k| keep(k) || blobs[10].0[..9] == k[..], &|_, _| asked.replace(asked.get() + 1) == 0).unwrap(), 0);
+    assert_eq!((archives(dir).len(), index() == before), (3, true));
+
+    let steps = std::cell::RefCell::new(vec![]);
+    let go_on = |done, total| {
+        steps.borrow_mut().push((done, total));
+        true
+    };
+    assert_eq!(Storage::reclaim(dir, &keep, &go_on).unwrap(), 1500);
+    assert_eq!(steps.take(), [(0, 1500), (0, 1500), (1000, 1500), (1000, 1500)]);
+    assert_eq!(archives(dir), ["data.000", "data.003"]);
+    let storage = Storage::open(dir).unwrap();
+    for (ekey, blob) in &kept {
+        assert_eq!(&storage.read_blob(ekey).unwrap(), blob);
+    }
+    assert!(storage.contains(&blobs[9].0), "it still has its data");
+    assert!(blobs[10..20].iter().chain(&blobs[25..]).all(|(ekey, _)| !storage.contains(ekey)));
+    let shmem = std::fs::read(dir.join("shmem")).unwrap();
+    assert_eq!(shmem[0x1000..0x1004], 1u32.to_le_bytes());
+    assert!(shmem[0x1004..0x1000 + 0x2ab8].iter().all(|b| *b == 0), "nobody may write where the table said");
+
+    // Moved entries look like ones that were written to that place.
+    let other = tempfile::tempdir().unwrap();
+    make_synthetic_storage(other.path());
+    std::fs::write(other.path().join("data.003"), "").unwrap();
+    append_all(other.path(), &blobs[20..25], 1000);
+    assert_eq!(std::fs::read(dir.join("data.003")).unwrap(), std::fs::read(other.path().join("data.003")).unwrap());
+
+    assert_eq!(Storage::reclaim(dir, &keep, &|_, _| true).unwrap(), 0, "nothing is left to do");
+
+    // Also when the index has nothing of the archive that goes.
+    let mut full = shmem;
+    full[0x1004..0x1000 + 0x2ab8].fill(7);
+    std::fs::write(dir.join("shmem"), &full).unwrap();
+    std::fs::write(dir.join("data.001"), [0; 1000]).unwrap();
+    assert_eq!(Storage::reclaim(dir, &keep, &|_, _| true).unwrap(), 1000);
+    assert!(std::fs::read(dir.join("shmem")).unwrap()[0x1004..0x1000 + 0x2ab8].iter().all(|b| *b == 0));
+    let storage = Storage::open(dir).unwrap();
+    assert!(kept.iter().all(|(ekey, blob)| &storage.read_blob(ekey).unwrap() == blob));
+}
+
+#[test]
+fn reclaim_leaves_a_damaged_archive_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    make_synthetic_storage(dir);
+    let blobs = some_blobs(2, 20);
+    append_all(dir, &blobs, 1000);
+    let mut damaged = std::fs::read(dir.join("data.000")).unwrap();
+    damaged[400..416].fill(0);
+    std::fs::write(dir.join("data.000"), &damaged).unwrap();
+
+    // Five of each stay, the damaged one among them.
+    let kept = [&blobs[..5], &blobs[10..15]].concat();
+    let keep = |k: &[u8; 9]| kept.iter().any(|(ekey, _)| ekey[..9] == k[..]);
+    assert_eq!(Storage::reclaim(dir, &keep, &|_, _| true).unwrap(), 500);
+    assert_eq!(archives(dir), ["data.000", "data.002"]);
+    assert_eq!(std::fs::read(dir.join("data.000")).unwrap(), damaged);
+    assert_eq!(std::fs::metadata(dir.join("data.002")).unwrap().len(), 500);
+    let storage = Storage::open(dir).unwrap();
+    for (ekey, blob) in kept.iter().filter(|(ekey, _)| *ekey != blobs[4].0) {
+        assert_eq!(&storage.read_blob(ekey).unwrap(), blob);
+    }
+}
+
+#[test]
+fn a_full_storage_uses_free_numbers_again() {
+    let dir = tempfile::tempdir().unwrap();
+    make_synthetic_storage(dir.path());
+    std::fs::write(dir.path().join("data.1023"), [0; 1000]).unwrap();
+    std::fs::write(dir.path().join("data.000"), "").unwrap();
+    let blobs = some_blobs(3, 1);
+    append_all(dir.path(), &blobs, 1000);
+    let storage = Storage::open(dir.path()).unwrap();
+    assert_eq!(storage.locate(&blobs[0].0).unwrap().archive, 1);
+    assert_eq!(storage.read_blob(&blobs[0].0).unwrap(), blobs[0].1);
+}
+
 // ---------------------------------------------------------------------------
 // Fixture-gated tests (skip when the fixture is missing)
 // ---------------------------------------------------------------------------
@@ -242,6 +367,22 @@ fn fixture_idx_roundtrip_all() {
         checked += 1;
     }
     assert!(checked >= 32, "expected all 32 idx files, got {checked}");
+}
+
+#[test]
+fn fixture_updates_are_understood() {
+    let Some(fixture) = fixture_data_dir() else {
+        eprintln!("skipping: fixture missing");
+        return;
+    };
+    let versions = Shmem::parse(&std::fs::read(fixture.join("shmem")).unwrap()).unwrap().versions();
+    for (bucket, version) in versions.iter().enumerate() {
+        let name = format!("{bucket:02x}{version:08x}.idx");
+        let mut idx = IdxFile::parse(&std::fs::read(fixture.join(&name)).unwrap()).unwrap();
+        let sorted = idx.entries.len();
+        assert!(idx.merge_updates(), "{name}");
+        eprintln!("{name}: {sorted} sorted entries, {} with the changes", idx.entries.len());
+    }
 }
 
 #[test]

@@ -22,6 +22,8 @@ export struct DlRow {
     error: string,
     // an install, which can be ended for good
     can-cancel: bool,
+    // a deletion, which cannot go on later
+    stops: bool,
 }
 
 /// The top bar's download button, with the number of downloads running and queued. While something downloads the
@@ -157,7 +159,7 @@ component DlCard inherits Rectangle {
                         Rectangle { x: 0; width: parent.width * clamp(root.game.value, 0, 1); background: P.accent; animate width { duration: Motion.medium; easing: ease-out; } }
                     }
                 }
-                IconBtn { icon: @image-url("pause.svg"); label: "Pause"; clicked => { root.pause(); } }
+                IconBtn { icon: root.game.stops ? @image-url("cancel.svg") : @image-url("pause.svg"); label: root.game.stops ? "Stop" : "Pause"; clicked => { root.pause(); } }
                 if root.game.can-cancel: IconBtn { icon: @image-url("cancel.svg"); label: "Cancel the install"; clicked => { root.cancel(); } }
             }
             Text { text: root.game.eta; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }

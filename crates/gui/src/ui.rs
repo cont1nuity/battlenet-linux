@@ -154,6 +154,10 @@ fn install_choice(f: &AddForm, w: &MainWindow, m: &Models) -> (String, Option<St
 
 /// Shows how much space the choice in the install dialog takes.
 fn show_install_size(app: &App, f: &AddForm, w: &MainWindow, m: &Models) {
+    let typed = typed_path(&w.get_inst_dir());
+    let root = f.info.as_ref().map(|info| f.install_root(typed.clone(), info));
+    // Said as soon as it is known: the install can start before the sizes are there.
+    let own = root.as_ref().filter(|r| **r != typed && !typed.as_os_str().is_empty()).map(|r| format!(" It gets its own folder there: {}", r.display())).unwrap_or_default();
     let (text, bad) = match (&f.info, &f.sizes) {
         (None, _) => (String::new(), false),
         (_, None) if f.sizes_busy => ("Working out the install size...".into(), false),
@@ -163,8 +167,7 @@ fn show_install_size(app: &App, f: &AddForm, w: &MainWindow, m: &Models) {
             match bnet_core::fresh::pick_tags(&sizes.tags, info, &region_code(w.get_inst_region_index()), &locale, speech.as_deref(), &skip) {
                 Err(e) => (e.to_string(), true),
                 Ok(tags) => {
-                    let dir = w.get_inst_dir();
-                    let dir = &typed_path(&dir);
+                    let dir = root.as_ref().expect("the details are there");
                     let (all, missing) = sizes.size(&tags);
                     let bytes = if f.sibling_root() == Some(dir) { missing } else { all };
                     let free = app.free_space(f, dir);
@@ -172,12 +175,12 @@ fn show_install_size(app: &App, f: &AddForm, w: &MainWindow, m: &Models) {
                     let too_large = free.is_some_and(|free| free < needed);
                     let free = free.map(|b| format!(", {} free", human_bytes(b as f64))).unwrap_or_default();
                     let text = if too_large { format!("Not enough space: {} needed", human_bytes(needed as f64)) } else { format!("Install size: {}", human_bytes(bytes as f64)) };
-                    (text + &free, too_large)
+                    (text + &free + ".", too_large)
                 }
             }
         }
     };
-    w.set_inst_size(ss(text));
+    w.set_inst_size(ss(text + &own));
     w.set_inst_size_bad(bad);
 }
 
@@ -247,10 +250,7 @@ fn default_install_dir(f: &AddForm, w: &MainWindow) -> String {
     if let Some(root) = f.sibling_root() {
         return root.display().to_string();
     }
-    let name = match f.info.as_ref().map(|i| i.dirname.as_str()) {
-        Some(d) if !d.is_empty() => d.to_string(),
-        _ => bnet_core::catalog::display_name(&f.product).to_string(),
-    };
+    let name = f.info.as_ref().map_or_else(|| bnet_core::catalog::display_name(&f.product), |i| i.folder(&f.product));
     let prefix = w.get_inst_prefix();
     let base = match &f.faugus {
         Some(p) if !prefix.is_empty() && std::path::Path::new(prefix.as_str()) == p => p.join("drive_c/Program Files (x86)"),
@@ -259,6 +259,14 @@ fn default_install_dir(f: &AddForm, w: &MainWindow) -> String {
     base.join(name).display().to_string()
 }
 
+
+/// The first of `names` in one line, and how many more there are.
+fn first_names(names: &[String]) -> String {
+    match names.split_at_checked(24) {
+        Some((first, more)) if !more.is_empty() => format!("{} and {} more", first.join(", "), more.len()),
+        _ => names.join(", "),
+    }
+}
 
 /// Pushes the controller state into the window.
 /// Opens the window with the changes of `sections`.
@@ -395,8 +403,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     // The games the launcher knows, flat: the favorites strip and the "+" menu come from here.
     let status_of = |n: &String| match app.states.get(n) {
         Some(s) if s.running => ("Playing".to_string(), GOOD),
-        Some(s) if s.updating.is_some() && matches!(s.check, Check::NotInstalled) && !app.outdated(n) => ("Installing".to_string(), ACCENT),
-        Some(s) if s.updating.is_some() => ("Updating".to_string(), ACCENT),
+        Some(s) if s.updating.is_some() => (busy_label(app, n).to_string(), ACCENT),
         Some(_) if app.unavailable(n) => ("Not available".to_string(), WEAK),
         Some(_) if app.outdated(n) => ("Update available".to_string(), WARN),
         Some(GameState { check: Check::NotInstalled, .. }) => ("Not installed".to_string(), WEAK),
@@ -447,8 +454,8 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             };
             let (status, color) = if installed.iter().any(|n| app.states.get(*n).is_some_and(|s| s.running)) {
                 ("Playing".to_string(), GOOD)
-            } else if members.iter().any(|n| app.states.get(*n).is_some_and(|s| s.updating.is_some())) {
-                ("Installing".to_string(), ACCENT)
+            } else if let Some(n) = members.iter().find(|n| app.states.get(**n).is_some_and(|s| s.updating.is_some())) {
+                (busy_label(app, n).to_string(), ACCENT)
             } else if installed.iter().any(|n| !app.unavailable(n) && (app.outdated(n) || matches!(app.states.get(*n).map(|s| &s.check), Some(Check::Done(c)) if !c.up_to_date))) {
                 ("Update available".to_string(), WARN)
             } else if installed.len() > 1 {
@@ -520,11 +527,11 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             Some(Check::NotInstalled) if app.outdated(name) => ("Needs an update".into(), true, false),
             Some(Check::NotInstalled) => ("Not installed".into(), false, false),
             Some(Check::Checking) => ("Checking for updates...".into(), false, true),
-            Some(Check::Done(s)) if s.up_to_date => (format!("Version {}", s.local_version), false, false),
+            Some(Check::Done(s)) if s.up_to_date || app.cleans(name) => (format!("Version {}", s.local_version), false, false),
             Some(Check::Done(s)) => (update_text(s), true, false),
             Some(Check::Failed(e)) => (format!("Could not check for updates: {e}"), false, false),
         };
-        let failed = download_error(app, name);
+        let failed = download_error(app, name).or_else(|| waiting_delete(app, name));
         let version = failed.clone().unwrap_or(version);
         // A version that is not set up shows its own page, with Install in place of Play.
         let family = bnet_core::catalog::family_id(&game.product);
@@ -599,14 +606,17 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_version_text(ss(version));
         w.set_version_warn(can_update || failed.is_some());
         let not_installed = matches!(st.map(|s| &s.check), Some(Check::NotInstalled));
+        let cleaning = app.cleaning_in_folder(name);
         let (label, enabled) = if running {
             (if stopping { "Closing..." } else { "Close Game" }, !stopping)
         } else if updating {
-            (if not_installed && !app.outdated(name) { "Installing" } else { "Updating" }, !st.is_some_and(|s| s.cancelling))
+            (busy_label(app, name), !st.is_some_and(|s| s.cancelling) && !app.cleans(name))
         } else if app.cfg.queue.iter().any(|q| q == name) {
             ("Queued", true)
         } else if gone {
             (if not_installed { "Install" } else { "Play" }, false)
+        } else if cleaning.is_some() {
+            ("Freeing", false)
         } else if app.folder_downloading(name) {
             ("Downloading", false)
         } else if can_update {
@@ -622,23 +632,27 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_show_close_game(running);
         w.set_show_cancel(updating || app.installs(name));
         w.set_repair_enabled(!running && !updating && !not_installed && !gone);
+        w.set_delete_enabled(!running && !updating && !app.deletes(name) && virt.is_none() && (!not_installed || st.is_some_and(|s| s.files)));
+        w.set_clean_enabled(app.can_clean(name));
         w.set_check_enabled(!updating && !checking);
 
-        w.set_progress_visible(updating);
-        if updating {
-            let (frac, text) = download_progress(app, name, st);
+        // Every version waits for the clean-up of the data they share, so each shows it.
+        let shown = if updating { Some(name) } else { cleaning };
+        w.set_progress_visible(shown.is_some());
+        if let Some(n) = shown {
+            let (frac, text) = download_progress(app, n, app.states.get(n));
             w.set_progress_value(frac);
             w.set_progress_text(ss(text));
         }
 
         if virt.is_some() {
             let gone = app.cfg.settings.unavailable.contains(&product);
-            w.set_primary_label(ss("Install"));
+            w.set_primary_label(ss(if cleaning.is_some() { "Freeing" } else { "Install" }));
             w.set_primary_hover(ss(""));
-            w.set_primary_enabled(!gone);
+            w.set_primary_enabled(!gone && cleaning.is_none());
             w.set_show_close_game(false);
             w.set_show_cancel(false);
-            w.set_progress_visible(false);
+            w.set_progress_visible(cleaning.is_some());
             w.set_version_text(ss(if gone { NOT_AVAILABLE } else { "Not installed" }));
             w.set_version_warn(false);
         }
@@ -672,16 +686,46 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     }
 
     // Asking about the files of a cancelled install; the text stays while the dialog fades out.
-    if let Some((name, remove, own)) = &app.cancel_ask
+    if let Some((name, remove, own, prefix)) = &app.cancel_ask
         && let Some(g) = app.cfg.games.get(name)
     {
         w.set_cancel_title(ss(game_title(app, name, &g.product)));
         w.set_cancel_folder(ss(g.root.display().to_string()));
         w.set_cancel_removes(*remove);
         w.set_cancel_entries(ss(own.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join(", ")));
-        w.set_cancel_prefix(ss(app.clearable_prefix(name).map(|p| p.display().to_string()).unwrap_or_default()));
+        w.set_cancel_prefix(ss(prefix.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
     }
     w.set_cancel_open(app.cancel_ask.is_some());
+
+    // Asking about data no installed version needs any more; the text stays while the dialog fades out.
+    if let Some((name, found)) = app.unused_ask.first()
+        && let Some(g) = app.cfg.games.get(name)
+    {
+        w.set_unused_title(ss(game_title(app, name, &g.product)));
+        w.set_unused_counted(found.is_some());
+        let (bytes, given_up) = found.clone().unwrap_or_default();
+        w.set_unused_kept(ss(given_up.iter().map(|p| bnet_core::catalog::product_label(p)).collect::<Vec<_>>().join(", ")));
+        w.set_unused_size(ss(Some(bytes).filter(|b| *b > 0).map(|b| human_bytes(b as f64)).unwrap_or_default()));
+    }
+    w.set_unused_open(!app.unused_ask.is_empty());
+
+    // Asking whether to delete a game; the text stays while the dialog fades out.
+    if let Some((name, what, prefix)) = &app.delete_ask
+        && let Some(g) = app.cfg.games.get(name)
+    {
+        let mut own: Vec<_> = what.personal.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
+        own.sort();
+        own.dedup();
+        w.set_delete_title(ss(game_title(app, name, &g.product)));
+        w.set_delete_folder(ss(what.dir.display().to_string()));
+        w.set_delete_last(what.last);
+        w.set_delete_waiting(ss(what.waiting.join(", ")));
+        w.set_delete_entries(ss(first_names(&[what.entries.as_slice(), &what.inside].concat())));
+        w.set_delete_waits(app.folder_plays(name));
+        w.set_delete_own(ss(own.join(", ")));
+        w.set_delete_prefix(ss(prefix.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
+    }
+    w.set_delete_open(app.delete_ask.is_some());
 
     // Login dialog
     match &app.login {
@@ -712,9 +756,28 @@ fn upgrade_available(app: &App, lead: &str, product: &str) -> bool {
     matches!(app.account_status.get(&license.id), Some(Ok(st)) if !st.banned && !st.suspended && !st.locked && !st.licenses.is_empty() && !st.licenses.iter().any(|l| up.owned.contains(l)))
 }
 
+/// What a game with a running download does.
+fn busy_label(app: &App, name: &str) -> &'static str {
+    match app.states.get(name).map(|s| &s.check) {
+        _ if app.deletes(name) => "Deleting",
+        _ if app.cleans(name) => "Freeing",
+        Some(Check::NotInstalled) if !app.outdated(name) => "Installing",
+        _ => "Updating",
+    }
+}
+
+/// How far deleting unused data is, and the bytes freed so far and in the end, once that is known.
+fn cleaning_progress(st: Option<&GameState>) -> Option<(f32, String, String)> {
+    let (done, total, ..) = st?.progress?;
+    Some((done as f32 / total.max(1) as f32, human_bytes(done as f64), human_bytes(total as f64)))
+}
+
 /// A running download's bar and line. Once its full size is known the figure is the overall one, across pauses and
 /// restarts; the saved figure stays while the engine reports no bytes (it reports none while it checks files).
 fn download_progress(app: &App, name: &str, st: Option<&GameState>) -> (f32, String) {
+    if app.cleans(name) {
+        return cleaning_progress(st).map_or((0.0, "Preparing...".into()), |(v, done, total)| (v, format!("Freeing  {done} / {total}  {:.0}%", v * 100.0)));
+    }
     let speed = st.and_then(|s| speeds(&s.samples)).map(|s| s.0);
     let flow = st.map(|s| s.flow).unwrap_or_default();
     let overall = app.cfg.downloads.get(name).filter(|p| p.full > 0).map(|p| progress_line(p.done, p.full, speed, &flow));
@@ -751,8 +814,18 @@ fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
             let st = app.states.get(n);
             let saved = app.cfg.downloads.get(n);
             let pct = saved.filter(|p| p.full > 0).map_or(0, |p| p.done.min(p.full) * 100 / p.full);
-            let mut row = DlRow { section, slot, can_cancel: app.installs(n), ..Default::default() };
+            let mut row = DlRow { section, slot, can_cancel: app.installs(n), stops: app.cleans(n), ..Default::default() };
             match section {
+                0 if app.cleans(n) => {
+                    (row.bytes, row.speed, row.disk, row.written) = ("-".into(), "-".into(), "-".into(), "-".into());
+                    row.status = "Initializing… please wait".into();
+                    if let Some((value, done, total)) = cleaning_progress(st) {
+                        row.value = value;
+                        row.status = ss(format!("Freeing disk space – {:.0}%", value * 100.0));
+                        row.written = ss(format!("{done} / {total}"));
+                        row.disk = "freed".into();
+                    }
+                }
                 0 => {
                     let value = download_progress(app, n, st).0;
                     row.value = value;
@@ -778,7 +851,10 @@ fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
                     let left = rest.and_then(|b| time_left(b, speeds.map(|s| s.0), &flow));
                     row.eta = ss(left.map_or_else(|| "Calculating".into(), |s| format!("{} left", human_eta(s))));
                 }
+                1 if app.deletes(n) && app.waits_for_game(n) => row.status = "Waiting to delete – close the game first".into(),
                 1 if app.waits_for_game(n) => row.status = "Waiting – close the game first".into(),
+                1 if app.deletes(n) => row.status = "Queued – deletes the game".into(),
+                1 if app.cleans(n) => row.status = "Queued – frees disk space".into(),
                 1 => row.status = ss(format!("Queued – {pct}%")),
                 2 => {
                     // A newer build releases a paused one, which is then an update like any other.
@@ -819,30 +895,39 @@ fn download_error(app: &App, name: &str) -> Option<String> {
     app.cfg.downloads.get(name).filter(|p| p.held).and_then(|p| p.error.as_ref()).map(|e| format!("Download failed: {e}"))
 }
 
+/// What a game that is to be deleted waits for, for the version line.
+fn waiting_delete(app: &App, name: &str) -> Option<String> {
+    let waits = app.deletes(name) && app.states.get(name).is_none_or(|s| s.updating.is_none());
+    waits.then(|| if app.waits_for_game(name) { "Will be deleted once the game is closed" } else { "Queued to be deleted" }.into())
+}
+
 /// One version shown beside the page's own: the same Play, Install, Update or Close as on the page.
 fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &str) -> (PanelRow, Vec<PanelLicense>) {
     let st = game.and_then(|n| app.states.get(n));
     let (running, updating, stopping) = st.map(|s| (s.running, s.updating.is_some(), s.stopping)).unwrap_or_default();
     let gone = app.cfg.settings.unavailable.contains(product);
+    let cleaning = app.cleaning_in_folder(game.unwrap_or(lead));
     let (version, warn, installed, can_update) = match (game, st.map(|s| &s.check)) {
         (_, check) if gone => (NOT_AVAILABLE.to_string(), false, game.is_some() && !matches!(check, Some(Check::NotInstalled)), false),
         (Some(n), _) if app.outdated(n) => ("Needs an update".to_string(), true, true, true),
         (None, _) | (_, Some(Check::NotInstalled)) => ("Not installed".to_string(), false, false, false),
-        (_, Some(Check::Done(s))) if s.up_to_date => (format!("Version {}", s.local_version), false, true, false),
+        (Some(n), Some(Check::Done(s))) if s.up_to_date || app.cleans(n) => (format!("Version {}", s.local_version), false, true, false),
         (_, Some(Check::Done(s))) => (update_text(s), true, true, true),
         (_, Some(Check::Checking)) => ("Checking for updates...".to_string(), false, true, false),
         _ => (String::new(), false, true, false),
     };
-    let failed = game.and_then(|n| download_error(app, n));
+    let failed = game.and_then(|n| download_error(app, n).or_else(|| waiting_delete(app, n)));
     let (version, warn) = (failed.clone().unwrap_or(version), warn || failed.is_some());
     let (label, enabled) = if running {
         (if stopping { "Closing..." } else { "Close Game" }, !stopping)
-    } else if updating {
-        (if installed { "Updating" } else { "Installing" }, !st.is_some_and(|s| s.cancelling))
+    } else if let Some(n) = game.filter(|_| updating) {
+        (busy_label(app, n), !st.is_some_and(|s| s.cancelling) && !app.cleans(n))
     } else if game.is_some_and(|n| app.cfg.queue.iter().any(|q| q == n)) {
         ("Queued", true)
     } else if gone {
         (if installed { "Play" } else { "Install" }, false)
+    } else if cleaning.is_some() {
+        ("Freeing", false)
     } else if game.is_some_and(|n| app.folder_downloading(n)) {
         ("Downloading", false)
     } else if !installed {
@@ -852,9 +937,10 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
     } else {
         ("Play", true)
     };
+    let cleaning_bar = || cleaning.map(|n| download_progress(app, n, app.states.get(n))).unwrap_or_default();
     let progress = match game {
         Some(n) if updating => download_progress(app, n, st),
-        _ => (0.0, String::new()),
+        _ => cleaning_bar(),
     };
     let art = app.icons.get(&format!("panel:{product}"));
     let logo = app.icons.get(&format!("logo:{product}"));
@@ -885,7 +971,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
         license_count: names.len() as i32,
         slot: 0,
         selected: false,
-        progress_visible: updating,
+        progress_visible: updating || cleaning.is_some(),
         progress_value: progress.0,
         progress_text: ss(progress.1),
         license_enabled: !running && !account_busy,
@@ -2217,11 +2303,30 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             win.set_settings_open(false);
         }
     });
+    on!(on_clean_up, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            a.ask_clean(&n);
+        }
+    });
+    on!(on_delete_game, |a, win| {
+        if let Some(n) = a.selected.clone() {
+            a.ask_delete(&n);
+        }
+    });
+    on!(on_delete_answer, |a, win, keep, prefix| {
+        a.delete_game(keep, prefix);
+    });
+    on!(on_delete_dismiss, |a, win| {
+        a.delete_ask = None;
+    });
     on!(on_cancel_answer, |a, win, delete, prefix| {
         a.cancel_install(delete, prefix);
         if a.cancel_ask.is_some() {
             win.set_cancel_changed(true);
         }
+    });
+    on!(on_unused_answer, |a, win, delete| {
+        a.unused_answer(delete);
     });
     on!(on_cancel_dismiss, |a, win| {
         a.cancel_ask = None;
@@ -2871,6 +2976,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                             a.states.entry(n.clone()).or_default().dev_lookup_tried = true;
                         }
                         a.start_lookup(&n);
+                        let st = a.states.entry(n.clone()).or_default();
+                        st.dev_lookup_tried |= dev && st.lookup_busy;
                     }
                     a.refresh_account(&n);
                 }
@@ -3008,6 +3115,18 @@ mod tests {
         w.invoke_primary_clicked();
         assert_eq!(button(), ("Update".into(), "".into(), true));
         assert!(app.borrow().cfg.queue.is_empty() && !app.borrow().states["ow"].running);
+        // Stopping a deletion ends it for good, so there the button is grey and does nothing.
+        for (kind, label) in [(DownloadKind::Clean, "Freeing"), (DownloadKind::Delete { keep: true, prefix: false, last: true }, "Deleting")] {
+            {
+                let mut a = app.borrow_mut();
+                a.cfg.downloads.get_mut("ow").unwrap().kind = kind;
+                let st = a.states.get_mut("ow").unwrap();
+                (st.updating, st.switched) = (Some(Default::default()), None);
+            }
+            w.invoke_primary_clicked();
+            assert_eq!((w.get_primary_label().as_str(), w.get_primary_enabled()), (label, false));
+            assert!(!app.borrow().states["ow"].cancelling);
+        }
         app.borrow_mut().remove_game("ow");
         app.borrow_mut().states.clear();
 
@@ -3106,7 +3225,7 @@ mod tests {
             {
                 let mut a = app.borrow_mut();
                 // Its program is there already: still an install to start again, not an update.
-                a.sender()(crate::controller::Msg::NotInstalled("my-d4".into(), Some(String::new())));
+                a.sender()(crate::controller::Msg::NotInstalled("my-d4".into(), true, Some(String::new())));
                 a.drain();
             }
             assert!(!w.get_cancel_open() && app.borrow().cfg.queue.is_empty() && app.borrow().cfg.downloads.is_empty());
@@ -3165,11 +3284,10 @@ mod tests {
             {
                 let mut a = app.borrow_mut();
                 assert!(a.cfg.games["my-d4"].install.as_ref().unwrap().cancelled);
-                a.sender()(crate::controller::Msg::NotInstalled("my-d4".into(), None));
+                a.sender()(crate::controller::Msg::NotInstalled("my-d4".into(), false, None));
                 a.drain();
                 assert!(!a.cfg.games["my-d4"].install.as_ref().unwrap().cancelled, "a program that turns up later is not from this install");
             }
-            std::fs::remove_dir(dir.join("again-prefix/drive_c")).unwrap();
             w.invoke_primary_clicked();
             {
                 let mut a = app.borrow_mut();
@@ -3190,6 +3308,16 @@ mod tests {
                 assert!(a.clearable_prefix("my-d4").is_none(), "empty, but the game had it before");
                 a.cancel("my-d4");
                 assert_eq!(a.cancel_ask.as_ref().unwrap().2, [root.join(".build.info")], "kept files are offered again");
+                // Not a prefix with a game in it, installed there without the launcher, which does not know it.
+                let (prefix, mut before) = (dir.join("again-prefix"), a.cfg.games["my-d4"].clone());
+                let g = a.cfg.games.get_mut("my-d4").unwrap();
+                (g.prefix, g.install.as_mut().unwrap().own_prefix) = (Some(prefix.clone()), true);
+                std::fs::create_dir_all(prefix.join("drive_c/users/Other")).unwrap();
+                assert!(a.ask_cancel("my-d4", false) && a.cancel_ask.as_ref().unwrap().3.as_ref() == Some(&prefix));
+                std::fs::write(prefix.join("drive_c/users/Other/.build.info"), "").unwrap();
+                assert!(a.ask_cancel("my-d4", false) && a.cancel_ask.as_ref().unwrap().3.is_none());
+                std::fs::remove_dir_all(prefix.join("drive_c")).unwrap();
+                std::mem::swap(a.cfg.games.get_mut("my-d4").unwrap(), &mut before);
                 std::fs::create_dir(root.join("Data")).unwrap();
                 a.sender()(crate::controller::Msg::New("my-d4".into(), vec!["Data".into()]));
                 a.drain();
@@ -3200,6 +3328,28 @@ mod tests {
                 let mut a = app.borrow_mut();
                 assert_eq!(a.cancel_ask.take().unwrap().2, [root.join(".build.info"), root.join("Data")], "the list grew meanwhile, so it asks again");
                 assert!(root.join(".build.info").exists() && a.cfg.games.contains_key("my-d4"));
+
+                // While another launcher works there its files cannot go: then its Wine prefix stays as well.
+                let (busy, prefix) = (dir.join("busy"), dir.join("busy-prefix"));
+                std::fs::create_dir(&busy).unwrap();
+                std::fs::create_dir_all(prefix.join("drive_c/users")).unwrap();
+                std::fs::copy(root.join(".build.info"), busy.join(".build.info")).unwrap();
+                let mut g = bnet_core::config::Game { root: busy.clone(), prefix: Some(prefix.clone()), ..a.cfg.games["my-d4"].clone() };
+                let c = g.install.as_mut().unwrap();
+                (c.own_prefix, c.own) = (true, vec![".build.info".into()]);
+                a.cfg.games.insert("busy".into(), g);
+                a.cancel("busy");
+                assert_eq!(a.cancel_ask.as_ref().unwrap().3.as_ref(), Some(&prefix));
+                let lock = bnet_core::update::lock_folder(&busy).unwrap();
+                a.cancel_install(true, true);
+                let start = std::time::Instant::now();
+                while a.states.get("busy").is_some_and(|s| s.updating.is_some()) {
+                    assert!(start.elapsed().as_secs() < 20, "never done");
+                    a.drain();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                drop(lock);
+                assert!(a.error.take().is_some() && busy.join(".build.info").exists() && prefix.join("drive_c/users").exists());
 
                 // Two versions install in one folder and both are deleted: all goes but what the user put there.
                 let both = dir.join("both");
@@ -3294,7 +3444,7 @@ mod tests {
             // Not taken along by "Start all", also if its drive may only be missing.
             a.states.get_mut("my-d4").unwrap().check = Check::NotInstalled;
             assert!(a.asks_install("my-d4") && a.available().is_empty());
-            a.sender()(crate::controller::Msg::NotInstalled("my-d4".into(), None));
+            a.sender()(crate::controller::Msg::NotInstalled("my-d4".into(), true, None));
             a.drain();
             assert!(a.cfg.downloads.is_empty());
             a.cfg.games.clear();
@@ -3493,15 +3643,15 @@ mod tests {
                     a.drain();
                     a.cfg.games["beta"].installed_tags.clone().unwrap()
                 };
-                assert_eq!(tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some("Windows deDE HighRes".into()))), "Windows deDE HighRes");
-                assert_eq!(tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some(String::new()))), "Windows deDE HighRes");
+                assert_eq!(tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), true, Some("Windows deDE HighRes".into()))), "Windows deDE HighRes");
+                assert_eq!(tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), true, Some(String::new()))), "Windows deDE HighRes");
                 // An update that is about to fail for the missing row is left alone until it has.
                 a.enqueue("beta", bnet_core::config::DownloadKind::Update);
                 a.states.get_mut("beta").unwrap().updating = Some(Default::default());
-                tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some(String::new())));
+                tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), true, Some(String::new())));
                 assert!(a.cfg.downloads["beta"].kind == bnet_core::config::DownloadKind::Update);
                 a.sender()(crate::controller::Msg::UpdateDone("beta".into(), Err("not in .build.info".into())));
-                tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), Some(String::new())));
+                tell(&mut a, crate::controller::Msg::NotInstalled("beta".into(), true, Some(String::new())));
                 a.error = None;
                 let p = &a.cfg.downloads["beta"];
                 assert!(p.kind == bnet_core::config::DownloadKind::Install && !p.held && p.error.is_none());
@@ -3550,6 +3700,14 @@ mod tests {
                 assert!(!a.states.get("beta").is_some_and(|s| s.running) && a.error.take().is_some_and(|e| e.ends_with("is not available right now.")));
                 a.enqueue("beta", bnet_core::config::DownloadKind::Update);
                 assert!(a.cfg.queue.is_empty() && a.error.take().is_some());
+                // It can be deleted; here that waits for the game to close.
+                a.cfg.games.get_mut("beta").unwrap().root = std::env::temp_dir().join("bnet-no-such-beta");
+                a.states.entry("beta".into()).or_default().running = true;
+                a.enqueue("beta", bnet_core::config::DownloadKind::Delete { keep: true, prefix: false, last: false });
+                assert!(a.error.is_none() && a.cfg.queue == ["beta"] && a.states["beta"].updating.is_none());
+                a.cfg.queue.clear();
+                a.cfg.downloads.clear();
+                a.states.remove("beta");
             }
             assert!(offered());
             app.borrow_mut().cfg.games.clear();
@@ -3577,6 +3735,306 @@ mod tests {
         assert_eq!((&shown()[0], &shown()[1]), (last, first));
         w.invoke_lib_search_changed("".into());
         assert_eq!((&shown()[place], &shown()[place + 1]), (last, first));
+
+        // A game the stored order does not know comes last.
+        let family = app.borrow().library_families()[0].clone();
+        app.borrow_mut().cfg.settings.library_order.retain(|f| *f != family);
+        assert_eq!(app.borrow().library_families().last(), Some(&family));
+
+        // What an update left behind: one question per folder, none about nothing, and nothing is deleted while a
+        // download there is unfinished.
+        let mut a = app.borrow_mut();
+        let game = |product: &str, folder: &str| bnet_core::config::Game { product: product.into(), root: dir.join(folder), ..crate::controller::account_game("eu".into()) };
+        let games = [("wow", game("wow", "w")), ("classic", game("wow_classic", "w")), ("ow", game("pro", "o"))];
+        a.cfg.games.extend(games.map(|(n, g)| (n.to_string(), g)));
+        let tell = a.sender();
+        for (n, bytes) in [("wow", 900_000_000), ("ow", 700_000_000), ("classic", 800_000_000), ("ow", 0)] {
+            tell(crate::controller::Msg::Unused(n.into(), Ok((bytes, vec![])), false));
+        }
+        a.drain();
+        assert_eq!(a.unused_ask, [("classic".to_string(), Some((800_000_000, vec![])))]);
+        // Asked for in the menu: the dialog waits for the count, tells when it is nothing or fails, and an answer
+        // that comes after it was closed is dropped. A version that is not installed asks through one that is.
+        let told = |a: &mut App, found: Result<u64, String>, asked| {
+            tell(crate::controller::Msg::Unused("classic".into(), found.map(|bytes| (bytes, vec![])), asked));
+            a.drain();
+            std::mem::take(&mut a.unused_ask)
+        };
+        a.unused_ask = vec![("classic".into(), None)];
+        assert_eq!(told(&mut a, Ok(0), true), [("classic".to_string(), Some((0, vec![])))]);
+        assert_eq!(told(&mut a, Ok(5), true), []);
+        assert_eq!(told(&mut a, Err("x".into()), false), []);
+        assert!(a.error.is_none());
+        a.unused_ask = vec![("classic".into(), None)];
+        assert_eq!(told(&mut a, Err("x".into()), true), []);
+        assert!(a.error.take().is_some());
+        let done = || Check::Done(bnet_core::update::Status { local_version: "1.2".into(), remote_version: "1.2".into(), up_to_date: true });
+        assert!(!a.can_clean("wow"), "nothing is installed");
+        let wow = a.states.entry("wow".into()).or_default();
+        (wow.check, wow.running) = (Check::NotInstalled, true);
+        a.states.entry("classic".into()).or_default().check = done();
+        assert!(!a.can_clean("classic"), "a version in the folder runs");
+        let running = std::mem::take(&mut a.states.get_mut("wow").unwrap().running);
+        assert!(a.can_clean("wow") && a.can_clean("classic") && !a.can_clean("ow"));
+        a.states.get_mut("wow").unwrap().running = running;
+        a.cfg.downloads.insert("wow".into(), bnet_core::config::Partial { kind: DownloadKind::Install, held: true, error: None, build: String::new(), full: 0, done: 0, started: 0 });
+        a.ask_clean("wow");
+        assert!(a.error.take().is_some_and(|e| e.contains("unfinished download")) && a.unused_ask.is_empty());
+        a.cfg.downloads.clear();
+        a.unused_ask = vec![("classic".to_string(), Some((800_000_000, vec!["wowt".into()])))];
+        a.unused_answer(true);
+        assert!(a.cleans("classic") && a.cfg.queue == ["classic"] && a.unused_ask.is_empty());
+        assert_eq!(a.states["classic"].asked, ["wowt"], "only what the question named is given up");
+        // Meanwhile the version is all its line says, and the bar tells how much is freed.
+        let old = bnet_core::update::Status { local_version: "1.2".into(), remote_version: "1.2".into(), up_to_date: false };
+        let st = a.states.entry("classic".into()).or_default();
+        (st.check, st.updating, st.progress) = (Check::Done(old), Some(Default::default()), Some((2 << 30, 4 << 30, 0, 0)));
+        let row = panel_row(&a, "classic", "", Some("classic"), "wow_classic").0;
+        assert_eq!((row.version_text.as_str(), row.version_warn, row.label.as_str(), row.enabled), ("Version 1.2", false, "Freeing", false));
+        // The other versions wait for it too, one that is not in the launcher included.
+        a.states.get_mut("wow").unwrap().running = false;
+        for (n, product) in [(Some("wow"), "wow"), (None, "wowt")] {
+            let row = panel_row(&a, "classic", "", n, product).0;
+            assert_eq!((row.label.as_str(), row.enabled, row.progress_visible), ("Freeing", false, true));
+            assert_eq!(row.progress_text.as_str(), "Freeing  2.0 GB / 4.0 GB  50%");
+        }
+        a.states.get_mut("wow").unwrap().running = running;
+        assert_eq!(download_progress(&a, "classic", a.states.get("classic")), (0.5, "Freeing  2.0 GB / 4.0 GB  50%".to_string()));
+        a.states.remove("classic");
+        a.pause("classic");
+        assert!(a.cfg.downloads.is_empty() && a.cfg.queue.is_empty(), "stopped for good, not paused");
+        a.unused_ask = vec![("classic".into(), Some((800_000_000, vec![])))];
+        a.enqueue("wow", DownloadKind::Update);
+        a.unused_answer(true);
+        assert!(!a.cleans("classic") && a.cfg.queue == ["wow"]);
+        assert!(a.error.take().is_some_and(|e| e.contains("unfinished download")), "the answer is not dropped silently");
+
+        // Deleting a game: asked about, not while something else needs its folder, and it can be installed again afterwards.
+        a.pause("wow");
+        a.cfg.downloads.clear();
+        let header = "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0";
+        for v in ["wow", "wow_classic"] {
+            std::fs::create_dir_all(dir.join("w").join(v)).unwrap();
+            std::fs::write(dir.join("w").join(v).join(".flavor.info"), format!("Product Flavor!STRING:0\n{v}\n")).unwrap();
+        }
+        let installed = |products: &[&str]| {
+            let rows: String = products.iter().map(|p| format!("eu|1|aa|bb||p|h|s|t|1.0||{p}\n")).collect();
+            std::fs::write(dir.join("w/.build.info"), format!("{header}\n{rows}")).unwrap();
+        };
+        installed(&["wow", "wow_classic"]);
+        // A paused download of another version does not block it, but keeps the data they share.
+        a.enqueue("wow", DownloadKind::Install);
+        a.pause("wow");
+        a.ask_delete("classic");
+        assert_eq!(a.delete_ask.take().map(|(_, what, _)| what.waiting), Some(vec!["Retail".to_string()]), "{:?}", a.error);
+        // As the last finished one it would take the unfinished one along.
+        std::fs::rename(dir.join("w/wow"), dir.join("away")).unwrap();
+        installed(&["wow_classic"]);
+        a.ask_delete("classic");
+        assert!(a.delete_ask.is_none() && a.error.take().is_some_and(|e| e.contains("unfinished download")));
+        std::fs::rename(dir.join("away"), dir.join("w/wow")).unwrap();
+        installed(&["wow", "wow_classic"]);
+        a.cfg.downloads.clear();
+        // Nor may what an unfinished install left go unsaid. With the last version everything goes, which is listed.
+        for (others, waiting) in [(["wow_classic", "wow_beta"].as_slice(), vec!["Retail".to_string()]), (&["wow_classic"], vec![])] {
+            installed(others);
+            assert_eq!(a.kept_beside("classic"), ["wow"]);
+            a.ask_delete("classic");
+            assert_eq!(a.delete_ask.take().map(|(_, what, _)| what.waiting), Some(waiting), "{:?}", a.error);
+        }
+        // With its program there it waits for an update, unless its install was cancelled.
+        let program = dir.join("w/wow/Wow.exe");
+        std::fs::write(&program, "").unwrap();
+        for (cancelled, kept) in [(false, vec![]), (true, vec!["wow".to_string()])] {
+            a.cfg.games.get_mut("wow").unwrap().install = Some(bnet_core::config::InstallChoice { locale: "enUS".into(), speech: None, skip: None, own_folder: false, own: vec![], own_prefix: false, cancelled });
+            assert_eq!(a.kept_beside("classic"), kept);
+        }
+        std::fs::remove_file(program).unwrap();
+        // Without a folder of its own only the launcher knows of it, until it is finished.
+        std::fs::rename(dir.join("w/wow"), dir.join("away")).unwrap();
+        assert_eq!(a.kept_beside("classic"), ["wow"]);
+        installed(&["wow", "wow_classic"]);
+        assert!(a.kept_beside("classic").is_empty());
+        installed(&["wow_classic"]);
+        std::fs::rename(dir.join("away"), dir.join("w/wow")).unwrap();
+        a.cfg.games.get_mut("wow").unwrap().install = None;
+        installed(&["wow", "wow_classic"]);
+        // A paused update may go, once it has stopped.
+        a.enqueue("classic", DownloadKind::Install);
+        a.states.entry("classic".into()).or_default().updating = Some(Default::default());
+        a.pause("classic");
+        a.ask_delete("classic");
+        a.delete_game(true, false);
+        assert_eq!(a.cfg.downloads["classic"].kind, DownloadKind::Install, "still stopping");
+        // A new build frees the paused download, but does not call the deletion off.
+        a.cfg.games.get_mut("classic").unwrap().update_mode = Some(UpdateMode::Keep);
+        for build in ["2", "3"] {
+            let old = bnet_core::update::Status { local_version: "1".into(), remote_version: build.into(), up_to_date: false };
+            tell(crate::controller::Msg::Status("classic".into(), Ok(old), String::new()));
+            a.drain();
+        }
+        assert!(!a.cfg.downloads["classic"].held && a.states["classic"].delete.is_some());
+        a.cfg.games.get_mut("classic").unwrap().update_mode = None;
+        // Deleting both would take more than either question said.
+        a.ask_delete("wow");
+        assert!(a.delete_ask.is_none() && a.error.take().is_some_and(|e| e.contains("being deleted")));
+        // Going on with it after all calls the deletion off.
+        a.enqueue("classic", DownloadKind::Install);
+        a.pause("classic");
+        a.ask_delete("wow");
+        assert!(a.delete_ask.take().is_some(), "{:?}", a.error);
+        a.ask_delete("classic");
+        a.delete_game(true, true);
+        // Not the prefix the question named.
+        a.cfg.games.get_mut("classic").unwrap().prefix = Some(dir.join("another"));
+        assert_eq!((a.cfg.games["classic"].locale.is_some(), a.cfg.games["classic"].install.is_none()), (true, true), "no choice is made up");
+        tell(crate::controller::Msg::UpdateDone("classic".into(), Err("cancelled".into())));
+        a.drain();
+        assert_eq!(a.cfg.downloads["classic"].kind, DownloadKind::Delete { keep: true, prefix: false, last: false });
+        a.cfg.games.get_mut("classic").unwrap().prefix = None;
+        a.pause("classic");
+        a.states.remove("classic");
+        a.cfg.downloads.clear();
+        a.cfg.games.get_mut("classic").unwrap().install = Some(bnet_core::config::InstallChoice { locale: "enUS".into(), speech: None, skip: Some(vec!["hd".into()]), own_folder: false, own: vec![], own_prefix: false, cancelled: false });
+        for (inside, refused) in [("w/wow_classic/prefix", true), ("w/prefix", false)] {
+            a.cfg.games.get_mut("ow").unwrap().prefix = Some(dir.join(inside));
+            a.ask_delete("classic");
+            assert_eq!((a.delete_ask.take().is_none(), a.error.take().is_some()), (refused, refused), "{inside}");
+        }
+        a.cfg.games.get_mut("ow").unwrap().prefix = None;
+        a.ask_delete("classic");
+        assert!(a.delete_ask.as_ref().is_some_and(|(n, what, _)| n == "classic" && !what.last), "{:?}", a.error);
+        let names: Vec<String> = (1..27).map(|n| n.to_string()).collect();
+        assert!(first_names(&names[..24]).ends_with(", 23, 24") && first_names(&names).ends_with(", 23, 24 and 2 more"));
+        a.states.entry("classic".into()).or_default().updating = Some(Default::default());
+        a.delete_game(true, true);
+        assert!(a.delete_ask.is_none() && a.error.take().is_some(), "an update started meanwhile");
+        a.states.remove("classic");
+        a.ask_delete("classic");
+        a.delete_game(true, true);
+        assert_eq!(a.cfg.downloads["classic"].kind, DownloadKind::Delete { keep: true, prefix: false, last: false }, "the question named no prefix");
+        // It says what it waits for: another version runs from the same folder.
+        a.states.entry("wow".into()).or_default().running = true;
+        let line = |a: &App| panel_row(a, "classic", "", Some("classic"), "wow_classic").0.version_text.to_string();
+        assert_eq!(line(&a), "Will be deleted once the game is closed");
+        a.states.get_mut("wow").unwrap().running = false;
+        assert_eq!(line(&a), "Queued to be deleted");
+        a.selected = Some("classic".into());
+        tell(crate::controller::Msg::UpdateDone("classic".into(), Ok(())));
+        a.drain();
+        assert!(a.cfg.games.contains_key("wow") && a.cfg.queue.is_empty() && a.cfg.downloads.is_empty());
+        assert_eq!((a.selected.as_deref(), line(&a).as_str()), (Some("classic"), "Not installed"), "its page stays");
+        assert!(a.cfg.games["classic"].install.as_ref().is_some_and(|c| !c.own_folder) && !a.available().contains(&"classic".to_string()), "Start all leaves it alone");
+        // A choice left from an install lets nobody delete the folder, not even when the version is not listed.
+        let mut choice = a.cfg.games["classic"].install.clone();
+        choice.as_mut().unwrap().own_folder = true;
+        a.cfg.games.get_mut("classic").unwrap().install = choice.clone();
+        tell(crate::controller::Msg::NotInstalled("classic".into(), true, Some(String::new())));
+        a.drain();
+        assert!(a.cfg.games["classic"].install.as_ref().is_none_or(|c| !c.own_folder), "cancelling must not offer to delete the folder");
+        // Also when an update that failed is still on record, but an unfinished install keeps the right to be cleaned up.
+        for (kind, own) in [(DownloadKind::Update, false), (DownloadKind::Install, true)] {
+            a.cfg.games.get_mut("classic").unwrap().install = choice.clone();
+            a.enqueue("classic", kind);
+            tell(crate::controller::Msg::NotInstalled("classic".into(), true, Some(String::new())));
+            a.drain();
+            assert_eq!(a.cfg.games["classic"].install.as_ref().is_some_and(|c| c.own_folder), own);
+            a.pause("classic");
+            a.cfg.downloads.clear();
+        }
+        a.start_now("classic", DownloadKind::Delete { keep: true, prefix: false, last: false });
+        // Its entry goes before its folder: a check in between finds just that.
+        tell(crate::controller::Msg::NotInstalled("classic".into(), true, Some(String::new())));
+        a.drain();
+        assert!(matches!(a.resume_kind("classic"), DownloadKind::Delete { .. }), "Start now goes on deleting");
+        a.pause("classic");
+        assert_eq!((line(&a).as_str(), a.available().contains(&"classic".to_string())), ("Needs an update", true));
+        // It is deleted once its own files are, also when the shared data could not be or that was stopped for good.
+        // Stopped for another download, it goes on later.
+        for (error, stopped, files_gone, deleted) in [("offline", false, false, false), ("offline", false, true, true), ("cancelled", true, true, true), ("cancelled", true, false, false), ("cancelled", false, true, false)] {
+            a.cfg.games.insert("classic".into(), game("wow_classic", "w"));
+            installed(if files_gone { &["wow"] } else { &["wow", "wow_classic"] });
+            let mark = dir.join("w/wow_classic/.flavor.info");
+            let _ = std::fs::remove_file(&mark);
+            if !files_gone {
+                std::fs::write(&mark, "Product Flavor!STRING:0\nwow_classic\n").unwrap();
+            }
+            a.states.remove("classic");
+            a.start_now("classic", DownloadKind::Delete { keep: true, prefix: false, last: false });
+            a.states.entry("classic".into()).or_default().updating = Some(Default::default());
+            if stopped {
+                a.pause("classic");
+                assert!(!matches!(a.resume_kind("classic"), DownloadKind::Delete { .. }));
+                a.start_all();
+                assert!(a.cfg.queue.is_empty(), "only a new question starts it again");
+            }
+            tell(crate::controller::Msg::UpdateDone("classic".into(), Err(error.into())));
+            a.drain();
+            let case = (error, stopped, files_gone);
+            let gone = matches!(a.states["classic"].check, Check::NotInstalled);
+            assert_eq!((gone, a.error.take().is_some()), (deleted, error == "offline" || (stopped && !deleted)), "{case:?}");
+            assert_eq!(a.cfg.queue.is_empty() && a.cfg.downloads.is_empty(), case != ("cancelled", false, true), "{case:?}");
+        }
+        // The last version has no data folder left that a repair could use.
+        installed(&["wow_classic"]);
+        std::fs::write(dir.join("w/wow_classic/.flavor.info"), "Product Flavor!STRING:0\nwow_classic\n").unwrap();
+        for (last, says) in [(true, "install it anew"), (false, "repair the game")] {
+            a.start_now("classic", DownloadKind::Delete { keep: true, prefix: false, last });
+            a.states.entry("classic".into()).or_default().updating = Some(Default::default());
+            a.pause("classic");
+            tell(crate::controller::Msg::UpdateDone("classic".into(), Err("cancelled".into())));
+            a.drain();
+            assert!(a.error.take().is_some_and(|e| e.contains(says)), "{says}");
+        }
+        // A check that began before the deletion does not bring the game back; one that finds it installed does.
+        for there in [false, true] {
+            installed(if there { &["wow_classic"] } else { &["wow"] });
+            std::fs::rename(dir.join("w/wow_classic"), dir.join("away")).unwrap();
+            a.states.entry("classic".into()).or_default().check = Check::NotInstalled;
+            let old = bnet_core::update::Status { local_version: "1".into(), remote_version: "2".into(), up_to_date: false };
+            tell(crate::controller::Msg::Status("classic".into(), Ok(old), String::new()));
+            a.drain();
+            assert_eq!(matches!(a.states["classic"].check, Check::Done(_)), there);
+            std::fs::rename(dir.join("away"), dir.join("w/wow_classic")).unwrap();
+        }
+        a.pause("classic");
+        a.cfg.downloads.clear();
+        // Removed while it is being deleted, it still says that not all is gone.
+        a.start_now("classic", DownloadKind::Delete { keep: true, prefix: false, last: true });
+        a.states.entry("classic".into()).or_default().updating = Some(Default::default());
+        a.remove_game("classic");
+        assert!(a.error.take().is_some_and(|e| e.contains("The deletion was stopped")));
+        a.remove_game("classic");
+        assert!(a.error.is_none());
+        // Only a prefix the launcher made goes, and only when no other game uses it and the game itself is not in it.
+        let ours = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/share/bnet-client/prefixes/x");
+        a.cfg.games.get_mut("ow").unwrap().prefix = Some(dir.join("lutris"));
+        assert_eq!(a.own_prefix("ow"), None);
+        a.cfg.games.get_mut("ow").unwrap().prefix = Some(ours.clone());
+        assert_eq!(a.own_prefix("ow"), Some(ours.clone()));
+        // The saves of a game that was removed may be in it, and new games may get it.
+        let saved = |p: &std::path::PathBuf| bnet_core::config::GameSettings { prefix: Some(p.clone()), ..Default::default() };
+        let family = bnet_core::catalog::family_id(&a.cfg.games["ow"].product).to_string();
+        a.cfg.game_settings.insert(family, saved(&ours));
+        assert_eq!(a.own_prefix("ow"), Some(ours.clone()), "its own");
+        a.cfg.game_settings.insert("w3".into(), saved(&ours));
+        assert_eq!(a.own_prefix("ow"), None);
+        a.cfg.game_settings.remove("w3");
+        let before = a.cfg.settings.prefix.replace(ours.clone());
+        assert_eq!(a.own_prefix("ow"), None);
+        a.cfg.settings.prefix = before;
+        let made = ours.parent().unwrap().parent().unwrap();
+        for other in [made.to_path_buf(), made.join("prefixes"), made.join("prefixes/.."), made.join("../x")] {
+            a.cfg.games.get_mut("ow").unwrap().prefix = Some(other.clone());
+            assert_eq!(a.own_prefix("ow"), None, "{}", other.display());
+        }
+        a.cfg.games.get_mut("ow").unwrap().prefix = Some(ours.clone());
+        a.cfg.games.get_mut("ow").unwrap().root = ours.join("drive_c/ow");
+        assert_eq!(a.own_prefix("ow"), None);
+        a.cfg.games.get_mut("ow").unwrap().root = dir.join("o");
+        a.cfg.games.get_mut("wow").unwrap().prefix = Some(ours);
+        assert_eq!(a.own_prefix("ow"), None);
+        drop(a);
         // With the mouse: only the left button drags, and letting go of any button ends it.
         {
             use slint::platform::{PointerEventButton as B, WindowEvent as E};

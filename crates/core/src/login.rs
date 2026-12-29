@@ -41,6 +41,11 @@ pub struct Saved {
 /// One helper at a time: concurrent Proton runs on one prefix fight over it and over their output.
 static HELPER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Keeps the helper from running until it is dropped, for example while a prefix is deleted.
+pub fn helper_turn() -> std::sync::MutexGuard<'static, ()> {
+    HELPER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn state_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -218,7 +223,11 @@ pub(crate) fn run_helper(game: &Game, args: &[&str], token: Option<&str>) -> Res
     if HELPER.is_empty() {
         bail!("this build has no token helper (x86_64-w64-mingw32-gcc was missing when it was compiled)");
     }
-    let _turn = HELPER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = helper_turn();
+    // Starting Proton makes a missing prefix: not for a game that was deleted with it while a lookup was under way.
+    if game.prefix.as_ref().is_some_and(|p| !p.is_dir()) && !launch::installed(game) {
+        bail!("the game is not installed");
+    }
     let dir = private_state_dir()?;
     let exe = dir.join("bnet-token.exe");
     if std::fs::read(&exe).map(|b| b != HELPER).unwrap_or(true) {
@@ -444,6 +453,10 @@ pub fn finish_login(game: &Game, name: &str, input: &str) -> Result<Saved> {
         chat_logout(&game.region);
         bail!("the service made a login for a different account");
     }
+    // The user asked for this login, so it may come before the game is there.
+    if let Some(p) = &game.prefix {
+        std::fs::create_dir_all(p)?;
+    }
     store_game_token(game, name, &game_token)
 }
 
@@ -655,9 +668,14 @@ pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
 
 pub fn clear_login(game: &Game, _name: &str) -> Result<()> {
     let key = launch_key(game)?;
-    let r = run_helper(game, &["clear", &key], None)?;
-    if r != "ok" {
-        bail!("token helper could not remove the login");
+    // A deleted prefix has no login left in it, also when it went while the helper waited.
+    let there = || game.prefix.as_ref().is_none_or(|p| p.is_dir());
+    if there() {
+        match run_helper(game, &["clear", &key], None) {
+            Ok(r) if r != "ok" => bail!("token helper could not remove the login"),
+            Err(e) if there() => return Err(e),
+            _ => {}
+        }
     }
     // The one login covers every game, so it goes for all of them.
     clear_app_login();
@@ -989,6 +1007,15 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["chat-eu.tmp", "chat.log"], "tokens, saved logins and the web session go; logs stay");
+    }
+
+    #[test]
+    fn the_helper_does_not_make_a_deleted_prefix_anew() {
+        let d = tempfile::tempdir().unwrap();
+        let prefix = d.path().join("pfx");
+        let game = Game { product: "wow".into(), root: d.path().join("WoW"), prefix: Some(prefix.clone()), ..Game::default() };
+        let e = run_helper(&game, &["get"], None).unwrap_err().to_string();
+        assert!(!prefix.exists() && (HELPER.is_empty() || e.contains("not installed")), "{e}");
     }
 
     #[test]

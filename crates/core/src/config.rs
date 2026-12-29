@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub games: BTreeMap<String, Game>,
@@ -18,6 +18,10 @@ pub struct Config {
     /// Downloads that were started and not finished, by game name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub downloads: BTreeMap<String, Partial>,
+    /// The games that were being deleted, or queued for it, when the config was saved. That does not go on after a restart:
+    /// nobody was asked about what is in the folder by then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleting: Vec<String>,
 }
 
 /// Whether a version updates itself or only when asked.
@@ -34,6 +38,15 @@ pub enum DownloadKind {
     Install,
     Update,
     Repair,
+    /// Nothing to download: what no installed version needs gets deleted.
+    Clean,
+    /// The game itself gets deleted, but not its player's own files with `keep`; with `prefix` its Wine prefix too.
+    Delete {
+        keep: bool,
+        prefix: bool,
+        /// The question said that everything in the folder goes: it was the last version there.
+        last: bool,
+    },
 }
 
 /// A download that was started and not finished, kept to resume it.
@@ -55,6 +68,13 @@ pub struct Partial {
     /// When it last started, in seconds since 1970.
     #[serde(default)]
     pub started: u64,
+}
+
+impl Partial {
+    /// A deletion the user stopped. It is over: nothing may start it again but a new question.
+    pub fn stopped_deletion(&self) -> bool {
+        self.held && matches!(self.kind, DownloadKind::Delete { .. })
+    }
 }
 
 /// Run settings shared by every version of a game.
@@ -355,6 +375,10 @@ pub struct Game {
 }
 
 impl Game {
+    pub fn same_install(&self, other: &Game) -> bool {
+        self.product == other.product && self.root == other.root
+    }
+
     /// Whether the game starts with the saved Battle.net login: always, only WoW can turn it off.
     pub fn uses_launcher_login(&self) -> bool {
         self.launcher_login || !self.product.starts_with("wow")
@@ -444,6 +468,26 @@ pub fn typed_path(text: &str) -> PathBuf {
 }
 
 impl Config {
+    /// Whether a download other than `name`'s is unfinished in the folder `root`. No installed version needs its data yet.
+    pub fn unfinished_beside(&self, name: &str, root: &Path) -> impl Iterator<Item = &Game> {
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        let root = real(root);
+        self.downloads.keys().filter(move |n| *n != name).filter_map(|n| self.games.get(n)).filter(move |g| real(&g.root) == root)
+    }
+
+    /// Notes that an install of `game` from the command line has begun and made `new` in its folder. Interrupted, it is a
+    /// paused one: its data is not left over from another version.
+    pub fn begin_install(&mut self, name: &str, game: &Game, new: &[String]) {
+        if !(self.downloads.contains_key(name) && self.games.get(name).is_some_and(|g| g.same_install(game))) {
+            self.follow_prefix(&game.product, game.prefix.as_deref().unwrap_or(Path::new("")));
+            self.games.insert(name.into(), game.clone());
+            self.downloads.insert(name.into(), Partial { kind: DownloadKind::Install, held: true, error: None, build: String::new(), full: 0, done: 0, started: 0 });
+        }
+        if let Some(c) = self.games.get_mut(name).and_then(|g| g.install.as_mut()) {
+            c.own.extend(new.iter().cloned());
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(s) => {
@@ -588,6 +632,13 @@ impl Config {
             for i in self.games.values_mut().filter(|g| crate::catalog::family_id(&g.product) == family).filter_map(|g| g.install.as_mut()) {
                 i.own_prefix = false;
             }
+            for (n, p) in &mut self.downloads {
+                if let DownloadKind::Delete { prefix, .. } = &mut p.kind
+                    && self.games.get(n).is_some_and(|g| crate::catalog::family_id(&g.product) == family)
+                {
+                    *prefix = false;
+                }
+            }
         }
         self.game_settings.insert(family.to_string(), s);
         self.apply_settings();
@@ -597,12 +648,17 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        let mut file = self.clone();
+        // Older versions cannot read a config with these kinds either, and would start with an empty one.
+        let ends: BTreeMap<_, _> = file.downloads.extract_if(.., |_, p| matches!(p.kind, DownloadKind::Clean | DownloadKind::Delete { .. })).collect();
+        file.queue.retain(|n| !ends.contains_key(n));
+        file.deleting.extend(ends.into_iter().filter(|(_, p)| p.kind != DownloadKind::Clean).map(|(n, _)| n));
         if Self::load(path).is_err() {
             Self::keep_unreadable(path)?;
         }
         // A link stays one, also while the drive it points to is not mounted: then this fails.
         let target = if path.is_symlink() { path.canonicalize()? } else { path.into() };
-        crate::update::write_replace(&target, toml::to_string_pretty(self)?.as_bytes())?;
+        crate::update::write_replace(&target, toml::to_string_pretty(&file)?.as_bytes())?;
         Ok(())
     }
 
@@ -707,10 +763,35 @@ mod tests {
         let p = d.path().join("config.toml");
         let mut c = Config { queue: vec!["wow".into(), "classic".into()], ..Default::default() };
         c.downloads.insert("wow".into(), Partial { kind: DownloadKind::Repair, held: true, error: Some("disk full".into()), build: "11.0.7".into(), full: 100, done: 98, started: 7 });
+        let delete = Partial { kind: DownloadKind::Delete { keep: true, prefix: false, last: true }, held: false, error: None, ..c.downloads["wow"].clone() };
         c.save(&p).unwrap();
         let back = Config::load(&p).unwrap();
-        assert_eq!(back.queue, c.queue);
-        assert_eq!(back.downloads, c.downloads);
+        assert_eq!((&back.queue, &back.downloads), (&c.queue, &c.downloads));
+        // Deleting does not go on, stopped or not: the folder may hold something else by now. It is told, also when the
+        // command line saved the config in between, but not for unused data.
+        c.downloads.insert("classic".into(), delete.clone());
+        c.downloads.insert("ptr".into(), Partial { kind: DownloadKind::Clean, ..delete });
+        c.queue.push("ptr".into());
+        for held in [false, true] {
+            c.downloads.get_mut("classic").unwrap().held = held;
+            c.save(&p).unwrap();
+            Config::load(&p).unwrap().save(&p).unwrap();
+            let back = Config::load(&p).unwrap();
+            assert!(back.queue == ["wow"] && back.downloads.keys().eq(["wow"]) && back.deleting == ["classic"]);
+        }
+    }
+
+    #[test]
+    fn an_install_from_the_command_line_counts_as_unfinished_until_it_is_done() {
+        let d = tempfile::tempdir().unwrap();
+        let choice = InstallChoice { locale: "enUS".into(), speech: None, skip: None, own_folder: false, own: vec![], own_prefix: false, cancelled: false };
+        let new = Game { root: d.path().into(), install: Some(choice), ..game("wowt", Some("/p")) };
+        let mut c = Config::default();
+        c.begin_install("ptr", &new, &["_ptr_".into()]);
+        assert_eq!((c.unfinished_beside("wow", d.path()).count(), c.downloads["ptr"].held), (1, true));
+        // Run again, it goes on: what is its own is not forgotten.
+        c.begin_install("ptr", &new, &[]);
+        assert_eq!(c.games["ptr"].install.as_ref().unwrap().own, ["_ptr_"]);
     }
 
     #[test]
@@ -834,7 +915,14 @@ mod tests {
         let choice = InstallChoice { locale: "enUS".into(), speech: None, skip: Some(vec![]), own_folder: false, own: vec![], own_prefix: true, cancelled: false };
         c.games.insert("w3".into(), Game { install: Some(choice), ..game("w3", Some("/made")) });
         c.apply_settings();
-        let own = |c: &Config| c.games["w3"].install.as_ref().unwrap().own_prefix;
+        // Nor the one a deletion that waits may take along.
+        let delete = Partial { kind: DownloadKind::Delete { keep: true, prefix: true, last: true }, held: false, error: None, build: String::new(), full: 0, done: 0, started: 0 };
+        c.downloads.insert("w3".into(), delete);
+        let own = |c: &Config| {
+            let own = c.games["w3"].install.as_ref().unwrap().own_prefix;
+            assert_eq!(c.downloads["w3"].kind, DownloadKind::Delete { keep: true, prefix: own, last: true });
+            own
+        };
         c.set_settings("w3", c.settings_of("w3"));
         assert!(own(&c));
         c.set_settings("w3", GameSettings { prefix: Some("/saves".into()), ..c.settings_of("w3") });

@@ -217,7 +217,8 @@ async fn main() -> Result<()> {
                 eprintln!("not installed: {} (add it with --with {})", p.title, p.id);
             }
             let locale = locale.unwrap_or_else(|| bnet_core::fresh::default_locale(&info.locales));
-            let root = dir.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Games").join(if info.dirname.is_empty() { entry.name } else { &info.dirname }));
+            let root = dir.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Games").join(info.folder(&product)));
+            let root = bnet_core::fresh::install_root(&root, &product, &info);
             let prefix = prefix.or_else(|| cfg.default_prefix(&product)).unwrap_or_else(|| cfg.new_prefix(&product));
             if !dry_run {
                 std::fs::create_dir_all(&prefix)?;
@@ -225,14 +226,35 @@ async fn main() -> Result<()> {
             let prefix = Some(prefix);
             let choice = bnet_core::config::InstallChoice { locale, speech: None, skip: Some(skip), own_folder: false, own: vec![], own_prefix: false, cancelled: false };
             let game = bnet_core::fresh::new_game(&product, &root, &region, prefix, &info, choice.clone());
+            let name = name.unwrap_or_else(|| bnet_core::catalog::slug(entry.name));
+            if cfg.games.get(&name).is_some_and(|g| !g.same_install(&game)) {
+                bail!("'{name}' is another game already; choose a name with --name");
+            }
             let opts = update::Options { dry_run, force: true, concurrency: jobs, cancel: Default::default(), limiter: bnet_core::throttle::RateLimiter::new(limit_kbps * 1024) };
-            bnet_core::fresh::install(&game, &choice, &opts, &update::stderr_reporter).await?;
-            if !dry_run {
-                let name = name.unwrap_or_else(|| bnet_core::catalog::slug(entry.name));
-                if let Some(p) = &game.prefix {
-                    cfg.follow_prefix(&product, p);
+            // The launcher may have changed it since.
+            let begun = |new: &[String]| {
+                let saved = Config::load(&path).and_then(|mut cfg| {
+                    cfg.begin_install(&name, &game, new);
+                    cfg.save(&path)
+                });
+                if let Err(e) = saved {
+                    eprintln!("could not note the install: {e:#}");
                 }
-                cfg.games.insert(name.clone(), game);
+            };
+            let first = std::sync::Once::new();
+            let rep = |e: update::Event| {
+                match &e {
+                    update::Event::New(names) => begun(names),
+                    update::Event::Progress { .. } => first.call_once(|| begun(&[])),
+                    update::Event::Log(_) => {}
+                }
+                update::stderr_reporter(e);
+            };
+            bnet_core::fresh::install(&game, &choice, &opts, &rep).await?;
+            if !dry_run {
+                cfg = Config::load(&path)?;
+                cfg.begin_install(&name, &game, &[]);
+                cfg.downloads.remove(&name);
                 cfg.save(&path)?;
                 println!("installed, added as '{name}'");
             }

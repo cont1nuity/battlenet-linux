@@ -76,6 +76,11 @@ pub struct Package {
 }
 
 impl ProductInfo {
+    /// The name of the game's own folder. Warcraft III and StarCraft: Remastered name none.
+    pub fn folder<'a>(&'a self, product: &'a str) -> &'a str {
+        if self.dirname.is_empty() { crate::catalog::display_name(product) } else { &self.dirname }
+    }
+
     pub fn parse(json: &[u8]) -> Result<Self> {
         let v: serde_json::Value = serde_json::from_slice(json).context("product configuration")?;
         let all = &v["all"]["config"];
@@ -398,6 +403,16 @@ fn storage_key_path(root: &Path, storage: &str) -> String {
     format!("z:{}/{storage}/data", root.display())
 }
 
+/// Where the game goes when the user picked `dir`: into a folder of its own there, unless that is the game's already or not there yet. Deleting
+/// the game deletes its whole folder.
+pub fn install_root(dir: &Path, product: &str, info: &ProductInfo) -> std::path::PathBuf {
+    let (name, family) = (info.folder(product), crate::catalog::family_id(product));
+    // By its name too: the player's own files of a deleted game are kept there.
+    let its_own = || dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name));
+    let installed = || Install::open(dir).is_ok_and(|i| i.info.rows.iter().map(|r| &r.product).chain(&i.unlisted()).any(|p| crate::catalog::family_id(p) == family));
+    if !dir.exists() || its_own() || installed() { dir.to_path_buf() } else { dir.join(name) }
+}
+
 /// The config entry for a game installed by `install`: its executable and arguments come from the product's own configuration.
 pub fn new_game(product: &str, root: &Path, region: &str, prefix: Option<std::path::PathBuf>, info: &ProductInfo, choice: crate::config::InstallChoice) -> Game {
     let wow = product.starts_with("wow");
@@ -500,8 +515,7 @@ pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &
     let remote = fetch_remote(&game.region, &game.product).await?;
     let before = there.map_or_else(|| game.installed_tags.clone(), |i| i.tags_of(game));
     let offer = offer(&remote, Some(&game.root), &game.region, &choice.locale, choice.speech.as_deref(), choice.skip.as_deref(), before.as_deref()).await?;
-    // Warcraft III and StarCraft: Remastered name no folder.
-    let name = if offer.info.dirname.is_empty() { crate::catalog::display_name(&game.product) } else { &offer.info.dirname };
+    let name = offer.info.folder(&game.product);
     rep(Event::Log(format!("{name} {}: {:.1} GiB to download", offer.version, offer.bytes as f64 / 1073741824.0)));
     let needed = space_needed(offer.bytes);
     if !opts.dry_run && let Some(free) = free_space(&game.root) && free < needed {
@@ -512,6 +526,7 @@ pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &
     }
     update::check_cancel(opts)?;
     std::fs::create_dir_all(&game.root)?;
+    let lock = update::lock_folder(&game.root)?;
     let storage = (!offer.info.containerless).then_some(offer.info.storage.as_str());
     let made = [Some(".build.info"), storage, offer.info.subfolder.as_deref()].into_iter().flatten().map(|n| game.root.join(n)).collect::<Vec<_>>();
     update::report_new(&game.root, made.iter(), rep);
@@ -531,6 +546,8 @@ pub async fn install(game: &Game, choice: &crate::config::InstallChoice, opts: &
             make_version_folder(&inst, &game.product, sub)?;
         }
         let forced = Options { force: true, ..opts.clone_shallow() };
+        // The update takes it itself.
+        drop(lock);
         update::update(&inst, game, &forced, rep).await?;
         return Ok(());
     }
@@ -727,6 +744,26 @@ mod tests {
         std::fs::write(&path, "damaged").unwrap();
         assert!(put_row(d.path(), "Data", row("wow", "aa")).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "damaged");
+    }
+
+    #[test]
+    fn a_folder_with_other_things_in_it_does_not_become_the_games() {
+        let d = tempfile::tempdir().unwrap();
+        let info = ProductInfo { dirname: "World of Warcraft".into(), ..Default::default() };
+        let root = |dir: &Path| install_root(dir, "wow_classic", &info);
+        let (games, own, wow) = (d.path().join("Games"), d.path().join("Games/World of Warcraft"), d.path().join("Games/w"));
+        assert_eq!(root(&games), games, "nothing is there");
+        std::fs::create_dir(&games).unwrap();
+        assert_eq!(root(&games), own, "empty: the next game may come here too");
+        std::fs::create_dir_all(own.join("_retail_/WTF")).unwrap();
+        assert_eq!((root(&games), root(&own)), (own.clone(), own));
+        // Next to another version of it, but not in another game's folder.
+        std::fs::create_dir(&wow).unwrap();
+        for (product, expected) in [("wow", wow.clone()), ("fenris", wow.join("World of Warcraft"))] {
+            let _ = std::fs::remove_file(wow.join(".build.info"));
+            put_row(&wow, "Data", row(product, "")).unwrap();
+            assert_eq!(root(&wow), expected, "{product}");
+        }
     }
 
     #[test]

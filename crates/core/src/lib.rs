@@ -2,6 +2,7 @@
 
 pub mod bgs;
 pub mod catalog;
+pub mod cleanup;
 pub mod config;
 pub mod device;
 pub mod fresh;
