@@ -114,14 +114,17 @@ export component Btn inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;
     in property <bool> flat: false;
+    /// Filled red, for what ends or deletes something.
+    in property <bool> danger: false;
     in property <bool> enabled: true;
     in property <color> text-color: P.text;
     in property <length> font-size: 15px * Fonts.scale;
     callback clicked;
     border-radius: 3px;
     min-height: 32px;
-    background: !root.enabled ? (root.primary ? #148eff44 : root.flat ? transparent : #1b202a)
+    background: !root.enabled ? (root.primary ? #148eff44 : root.danger ? #c94b5344 : root.flat ? transparent : #1b202a)
         : root.primary ? (ta.pressed ? #0f78d9 : ta.has-hover ? P.accent-hover : P.accent)
+        : root.danger ? (ta.pressed ? #ab3c44 : ta.has-hover ? #d9626a : #c94b53)
         : root.flat ? (ta.has-hover ? #ffffff14 : transparent)
         : (ta.pressed ? #364052 : ta.has-hover ? #2c3442 : #222833);
     animate background { duration: Motion.quick; easing: ease-out; }
@@ -129,7 +132,7 @@ export component Btn inherits Rectangle {
         text: root.text;
         color: root.enabled ? root.text-color : P.weak;
         font-size: root.font-size;
-        font-weight: root.primary ? 700 : 400;
+        font-weight: root.primary || root.danger ? 700 : 400;
         // Its own width can still be that of the text before, which cuts a longer one off.
         width: 100%;
         horizontal-alignment: center;

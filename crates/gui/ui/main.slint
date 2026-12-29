@@ -1141,12 +1141,14 @@ export component MainWindow inherits Window {
                                             // While the game runs, Play turns into the way to close it.
                                             HorizontalLayout {
                                                 spacing: 2px; height: 50px;
+                                                // Beside Cancel, both words have to fit next to the cog.
+                                                property <length> label-size: root.show-cancel ? min(20px * Fonts.scale, (pg.tile - 8px) / 12) : 20px * Fonts.scale;
                                                 Btn {
-                                                    horizontal-stretch: 1; height: 50px; text: root.primary-label; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: 20px * Fonts.scale;
+                                                    horizontal-stretch: 1; height: 50px; text: root.primary-label; primary: !root.show-close-game; text-color: root.show-close-game ? P.bad : P.text; font-size: parent.label-size;
                                                     enabled: root.primary-enabled;
                                                     clicked => { if root.page-virtual { root.install-version(); } else if root.show-close-game { root.close-game(); } else { root.primary-clicked(); } }
                                                 }
-                                                if root.show-cancel: Btn { width: 80px * Fonts.scale; height: 50px; text: "Cancel"; font-size: 14px * Fonts.scale; clicked => { root.cancel-update(); } }
+                                                if root.show-cancel: Btn { width: parent.label-size * 4.1; height: 50px; text: "Cancel"; danger: true; font-size: parent.label-size; clicked => { root.cancel-update(); } }
                                                 if !root.page-virtual: CogButton {
                                                     clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, "options", "", "", false, false, -1); }
                                                 }
