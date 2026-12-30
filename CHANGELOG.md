@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.5
+
+- Make the Close Game button red like the Cancel button
+- Keep each game's NVIDIA shader cache in its own Wine prefix
+- Say in plain words what went wrong, and point to the logs
+- Show the status of friends added while the launcher is running
+- Show Blizzard's flat game icons in the friends list
+
 ## 0.2.4
 
 - Sign in and download the way the official client does
