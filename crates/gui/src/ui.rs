@@ -319,7 +319,7 @@ fn sync_about(app: &App, w: &MainWindow) {
                 None => "Restart the launcher to use it.".to_string(),
             },
         ),
-        AppUpdate::Failed(e) => (e.clone(), false, false, if e.starts_with("The update failed") { "The update failed" } else { "Could not check for updates" }.to_string(), e.clone()),
+        AppUpdate::Failed(e) => (e.clone(), false, false, if e.starts_with("The update failed") { "The update failed" } else { "Could not check for updates" }.to_string(), e.split_once(". ").map_or(e.clone(), |(_, why)| why.to_string())),
     };
     w.set_update_popup_heading(ss(match &app.app_update {
         AppUpdate::Current => "You are up to date",
@@ -507,7 +507,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_lib_filter(app.lib_filter);
     }
 
-    w.set_error_text(ss(app.error.clone().unwrap_or_default()));
+    sync_error(app, w);
 
     w.set_view_news(app.cfg.settings.page_news);
     w.set_view_featured(app.cfg.settings.page_featured);
@@ -529,7 +529,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             Some(Check::Checking) => ("Checking for updates...".into(), false, true),
             Some(Check::Done(s)) if s.up_to_date || app.cleans(name) => (format!("Version {}", s.local_version), false, false),
             Some(Check::Done(s)) => (update_text(s), true, false),
-            Some(Check::Failed(e)) => (format!("Could not check for updates: {e}"), false, false),
+            Some(Check::Failed(e)) => (crate::problem::plain("Could not check for updates", e), false, false),
         };
         let failed = download_error(app, name).or_else(|| waiting_delete(app, name));
         let version = failed.clone().unwrap_or(version);
@@ -892,7 +892,7 @@ fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
 
 /// The error a paused download failed with, for the version line.
 fn download_error(app: &App, name: &str) -> Option<String> {
-    app.cfg.downloads.get(name).filter(|p| p.held).and_then(|p| p.error.as_ref()).map(|e| format!("Download failed: {e}"))
+    app.cfg.downloads.get(name).filter(|p| p.held).and_then(|p| p.error.as_ref()).map(|e| crate::problem::plain("Download failed", e))
 }
 
 /// What a game that is to be deleted waits for, for the version line.
@@ -1103,8 +1103,15 @@ fn format_time(us: u64) -> String {
     t.format("%d.%m.%Y %H:%M").to_string()
 }
 
+fn sync_error(app: &App, w: &MainWindow) {
+    w.set_error_text(ss(app.error.clone().unwrap_or_default()));
+    w.set_error_logged(app.error.as_ref().is_some_and(|e| e.ends_with(crate::problem::LOG_HINT)));
+}
+
 /// Pushes the friends list and the open conversation into the panel.
 fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
+    // What is done in the panel can fail too.
+    sync_error(app, w);
     let c = &app.chat;
     let soc = w.global::<Social>();
     let logged = app.chat_logged_in();
@@ -1120,7 +1127,14 @@ fn sync_chat(app: &App, w: &MainWindow, m: &Models) {
         _ if c.lost_at.is_some() => (String::new(), false),
         Link::Connecting => ("Connecting...".to_string(), false),
         Link::Verifying => ("Waiting for the security check window...".to_string(), false),
-        Link::Offline { reason, retrying } => (format!("Offline: {reason}{}", if *retrying { " (retrying)" } else { "" }), !*retrying),
+        Link::Offline { reason, retrying } => {
+            let mut why = crate::problem::plain("Offline", reason);
+            // Only the logs say more about an unknown cause.
+            if !why.contains(crate::problem::UNKNOWN) {
+                why = why.replace(crate::problem::LOG_HINT, "");
+            }
+            (why.trim_end().to_string() + if *retrying { " (retrying)" } else { "" }, !*retrying)
+        }
         _ => (String::new(), false),
     };
     soc.set_note(ss(note));
@@ -2782,7 +2796,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             let tag = tag.trim();
             match tag.split_once('#') {
                 Some((n, d)) if !n.is_empty() && !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => a.chat_send(Command::AddFriend { battletag: tag.to_string() }),
-                _ => a.error = Some("enter a BattleTag like Name#1234".into()),
+                _ => a.error = Some("Enter a BattleTag like Name#1234.".into()),
             }
         });
         chat!(on_set_status, |a, i| {
@@ -2986,6 +3000,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             if changed {
                 sync(&app.borrow(), &win, &m);
             }
+            // A failed save of the settings or a refused start from the tray redraws nothing itself.
+            sync_error(&app.borrow(), &win);
             give_popout_icon(&app.borrow(), &m);
             let chat_dirty = std::mem::take(&mut app.borrow_mut().chat.dirty);
             if chat_dirty {
@@ -3060,6 +3076,10 @@ mod tests {
         w.invoke_settings_changed();
         let s = app.borrow().cfg.settings.clone();
         assert_eq!((s.region.as_str(), s.limit_download, s.download_limit_kbps, s.show_whats_new), ("kr", true, 5000, false));
+
+        // An error from the friends' panel shows at once, not with the next change elsewhere.
+        w.global::<Social>().invoke_add_friend("test".into());
+        assert_eq!(w.get_error_text(), "Enter a BattleTag like Name#1234.");
 
         // Another region does not reopen the shop where the old one left it.
         app.borrow_mut().shop_go("https://kr.shop.battle.net/ko-kr/family/diablo-iv");

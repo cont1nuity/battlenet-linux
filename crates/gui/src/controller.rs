@@ -8,6 +8,7 @@ use bnet_core::social::{self, Social};
 use bnet_core::{launch, login};
 use crate::chat::Chats;
 use crate::downloads::{self as dl, World};
+use crate::problem::{self, explain};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -637,10 +638,9 @@ impl App {
         let (mut cfg, error) = match Config::load(&cfg_path) {
             Ok(c) => (c, None),
             Err(e) => {
-                // The error bar has one line; where the file is broken is for the terminal.
-                eprintln!("{e:#}");
+                let told = explain("The settings could not be read", &format!("{e:#}"));
                 let kept = Config::keep_unreadable(&cfg_path).ok().and_then(|p| Some(p.file_name()?.display().to_string()));
-                let text = kept.map_or_else(|| format!("{e:#}"), |k| format!("Your settings cannot be read, so the defaults are used. Quit the launcher before you repair {k} and put it back."));
+                let text = kept.map_or(told, |k| format!("Your settings cannot be read, so the defaults are used. Quit the launcher before you repair {k} and put it back."));
                 (Config::default(), Some(text))
             }
         };
@@ -797,7 +797,7 @@ impl App {
         self.cfg.fill_update_modes();
         match self.cfg.save(&self.cfg_path) {
             Ok(()) => self.queue_saved = self.cfg.queue.clone(),
-            Err(e) => self.error = Some(format!("saving config: {e:#}")),
+            Err(e) => self.error = Some(explain("The settings could not be saved", &format!("{e:#}"))),
         }
     }
 
@@ -1142,7 +1142,7 @@ impl App {
     pub(crate) fn open_picker(&mut self) {
         match crate::avatars::catalog() {
             Some(cat) => self.picker = Some((cat, 0)),
-            None => self.error = Some("The list of avatars has not been downloaded yet, try again in a moment".into()),
+            None => self.error = Some("The list of avatars is not downloaded yet. Try again in a moment.".into()),
         }
     }
 
@@ -1706,7 +1706,10 @@ impl App {
                     let updating = st.updating.is_some();
                     st.check = match r {
                         Ok(s) => Check::Done(s),
-                        Err(e) => Check::Failed(e),
+                        Err(e) => {
+                            login::note_launcher(&format!("could not check {n} for updates: {e}"));
+                            Check::Failed(e)
+                        }
                     };
                     let record = self.cfg.downloads.get(&n);
                     if up_to_date == Some(false) {
@@ -1772,7 +1775,7 @@ impl App {
                         // A game added meanwhile may use the prefix.
                         let prefix = prefix.filter(|p| !self.shared_prefix(p, "", &product));
                         std::thread::spawn(move || {
-                            let failed = |dir: &Path, e| send(Msg::ClearFailed(format!("could not delete everything in {}: {e}", dir.display())));
+                            let failed = |dir: &Path, e: std::io::Error| send(Msg::ClearFailed(explain(&format!("Not everything in {} could be deleted", dir.display()), &e.to_string())));
                             if let Err(e) = dl::clear(&root, &own) {
                                 failed(&root, e);
                             } else if let Some(p) = prefix
@@ -1832,7 +1835,7 @@ impl App {
                                     if p.exists()
                                         && let Err(e) = dl::clear_prefix(&p)
                                     {
-                                        send(Msg::ClearFailed(format!("Not everything in {} could be deleted: {e}", p.display())));
+                                        send(Msg::ClearFailed(explain(&format!("Not everything in {} could be deleted", p.display()), &e.to_string())));
                                     }
                                 });
                             }
@@ -1942,7 +1945,7 @@ impl App {
                         self.chat.dirty = true;
                     }
                     Err(e) => {
-                        login::note_launcher(&format!("login failed: {e}"));
+                        let e = explain("Logging in or out did not work", &e);
                         if let Some(f) = &mut self.login {
                             f.busy = false;
                             f.error = Some(e);
@@ -1952,7 +1955,7 @@ impl App {
                     }
                 },
                 Msg::WindowFailed(e) => {
-                    login::note_launcher(&format!("login window failed: {e}"));
+                    let e = explain("The login window did not work, so the page opens in your browser", &e);
                     // Without `window` the user has gone on in the browser already.
                     if let Some(f) = self.login.as_mut().filter(|f| f.window) {
                         f.window = false;
@@ -1971,7 +1974,7 @@ impl App {
                         }
                         Err(e) => {
                             st.account_failed = true;
-                            self.error = Some(e);
+                            self.error = Some(explain("The game's login could not be checked", &e));
                         }
                     }
                 }
@@ -2027,7 +2030,7 @@ impl App {
                     self.app_update = match r {
                         Ok(Some(rel)) if crate::selfupdate::newer(&rel.version, crate::selfupdate::VERSION) => AppUpdate::Available(rel),
                         Ok(_) => AppUpdate::Current,
-                        Err(e) => AppUpdate::Failed(format!("Could not check for updates: {e}")),
+                        Err(e) => AppUpdate::Failed(explain("Could not check for updates", &e)),
                     };
                     let manual = std::mem::take(&mut self.update_manual);
                     match &self.app_update {
@@ -2052,7 +2055,7 @@ impl App {
                     let version = if let AppUpdate::Downloading(v, _) = &self.app_update { v.clone() } else { String::new() };
                     self.app_update = match r {
                         Ok(()) => AppUpdate::Installed(version),
-                        Err(e) => AppUpdate::Failed(format!("The update failed: {e}")),
+                        Err(e) => AppUpdate::Failed(explain("The update failed", &e)),
                     };
                 }
                 Msg::Contributors(names) => self.contributors = names,
@@ -2091,7 +2094,7 @@ impl App {
                     let st = self.states.entry(n).or_default();
                     st.lookup_busy = false;
                     if let Err(e) = r {
-                        self.error = Some(e);
+                        self.error = Some(explain("The game accounts could not be looked up", &e));
                     }
                 }
                 Msg::News(slug, items) => {
@@ -2175,7 +2178,7 @@ impl App {
                                     f.fill(content, g);
                                 }
                             }
-                            Err(e) => f.error = Some(e),
+                            Err(e) => f.error = Some(explain("The game's details could not be read", &e)),
                         }
                     }
                 }
@@ -2196,7 +2199,7 @@ impl App {
                     if let Some(f) = self.add.as_mut().filter(|f| f.product == product) {
                         match r {
                             Ok((info, tags)) => (f.info, f.tags) = (Some(info), tags),
-                            Err(e) => self.error = Some(e),
+                            Err(e) => self.error = Some(explain("The game's details could not be read", &e)),
                         }
                         f.info_busy = false;
                     }
@@ -2209,7 +2212,10 @@ impl App {
                             let send = self.sender();
                             self.social = Some(Social::start(c, move |e| send(Msg::Social(run, e))));
                         }
-                        Err(e) => self.chat.link = crate::chat::Link::Offline { reason: e, retrying: false },
+                        Err(e) => {
+                            login::note_chat(&format!("offline: {e}"));
+                            self.chat.link = crate::chat::Link::Offline { reason: e, retrying: false };
+                        }
                     }
                     self.chat.dirty = true;
                 }
@@ -2224,7 +2230,7 @@ impl App {
                         self.gifts_busy = false;
                     }
                     if let social::Event::Failed(m) = &e {
-                        self.error = Some(m.clone());
+                        self.error = Some(problem::chat(m));
                     }
                     if let social::Event::SavedLogin(t) = &e {
                         login::save_chat_token(&self.cfg.settings.region, t.expose());
@@ -2285,7 +2291,7 @@ impl App {
                     st.running = false;
                     st.stopping = false;
                     if let Err(e) = r {
-                        self.error = Some(format!("could not start the game: {e}"));
+                        self.error = Some(explain("The game could not be started", &e));
                     }
                     // Its folder, or every download with "pause while playing", may go on.
                     self.scan_playing();
@@ -2476,12 +2482,12 @@ impl App {
         let found = bnet_core::install::scan_folder(&root);
         login::note_import(&format!("add all: {} holds {} installs ({})", f.root.trim(), found.len(), found.iter().map(|i| i.products.join(" ")).collect::<Vec<_>>().join("; ")));
         if found.is_empty() {
-            self.error = Some(format!("no Blizzard game found in {}", f.root.trim()));
+            self.error = Some(format!("No Blizzard game was found in {}.", f.root.trim()));
             return false;
         }
         let prefix = Some(typed_path(&f.prefix)).filter(|p| !p.as_os_str().is_empty());
         if self.add_folder(&found, prefix.as_deref(), &f.region, None).is_empty() {
-            self.error = Some("everything in that folder is in the list already".into());
+            self.error = Some("Everything in this folder is in your library already.".into());
             return false;
         }
         true
@@ -2505,7 +2511,7 @@ impl App {
         let region = self.cfg.settings.region.clone();
         let added = self.add_folder(&found, None, &region, Some(&item));
         if added.is_empty() {
-            self.error = Some(format!("{} is in the list already", item.title));
+            self.error = Some(format!("{} is in your library already.", item.title));
         }
         if let Some(f) = &mut self.add {
             f.imports.retain(|i| i.root != item.root);
@@ -2563,7 +2569,7 @@ impl App {
             }
             Err(e) => {
                 login::note_import(&format!("add: {} in {} was refused: {e:#}", f.product, root.display()));
-                self.error = Some(format!("{e:#}"));
+                self.error = Some(explain("The game could not be added", &format!("{e:#}")));
                 false
             }
         }
@@ -2721,16 +2727,16 @@ impl App {
             return false;
         }
         let Some((info, tags)) = self.add.as_ref().filter(|f| f.product == req.product).and_then(|f| Some((f.info.clone()?, &f.tags))) else {
-            self.error = Some("still reading the game's details, try again in a moment".into());
+            self.error = Some("The game's details are still being read. Try again in a moment.".into());
             return false;
         };
         if let Err(e) = bnet_core::fresh::check_choice(tags, &info.packages, &req.skip) {
-            self.error = Some(e.to_string());
+            self.error = Some(explain("The install cannot start", &e.to_string()));
             return false;
         }
         let Some(entry) = bnet_core::catalog::find(&req.product) else { return false };
         if req.root.trim().is_empty() {
-            self.error = Some("choose an install folder".into());
+            self.error = Some("Choose an install folder.".into());
             return false;
         }
         let again = self.add.as_ref().and_then(|f| f.again()).map(|(n, _)| n.clone()).filter(|n| self.cfg.games.contains_key(n));
@@ -2747,7 +2753,7 @@ impl App {
             return true;
         }
         if finished {
-            self.error = Some(format!("{} is already installed there; use \"Add existing install\"", entry.name));
+            self.error = Some(format!("{} is already installed there. Use \"Add existing install\".", entry.name));
             return false;
         }
         if self.cfg.games.iter().any(|(n, g)| Some(n) != again.as_ref() && g.product == req.product && dl::folder_key(&g.root) == dl::folder_key(&root)) {
@@ -3126,7 +3132,7 @@ impl App {
         // Looked at again: the install may have finished while the question was open.
         let own = self.clearable(&name);
         let Some(mut game) = self.cfg.games.get(&name).filter(|_| !own.is_empty()).cloned() else {
-            self.error = Some("nothing was deleted: the install has finished, or its files are gone".into());
+            self.error = Some("Nothing was deleted: the install has finished, or its files are gone.".into());
             return;
         };
         // Or it went on, and the list was too short.

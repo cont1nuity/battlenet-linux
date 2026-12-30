@@ -442,7 +442,7 @@ impl Drop for FolderLock {
 
 /// Keeps other launchers and `bnet-client` runs from writing in the game folder `root` until what it gives is dropped.
 pub fn lock_folder(root: &Path) -> Result<FolderLock> {
-    let dir = std::fs::File::open(root).with_context(|| format!("opening {}", root.display()))?;
+    let dir = std::fs::File::open(root).with_context(|| format!("opening the game folder {}", root.display()))?;
     // Not every file system can lock.
     if let Err(std::fs::TryLockError::WouldBlock) = dir.try_lock() {
         bail!("another launcher or bnet-client is working in {}, wait until it is done", root.display());

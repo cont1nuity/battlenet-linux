@@ -12,6 +12,7 @@ mod instance;
 mod news;
 mod official;
 mod pixweb;
+mod problem;
 mod selfupdate;
 mod tray;
 mod ui;

@@ -76,7 +76,7 @@ pub(crate) fn clear(root: &Path, own: &[PathBuf]) -> std::io::Result<()> {
     if !root.exists() {
         return Ok(());
     }
-    let _lock = bnet_core::update::lock_folder(root).map_err(std::io::Error::other)?;
+    let _lock = bnet_core::update::lock_folder(root).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
     let remove = |p: &Path| if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
     for p in own {
         // WoW's version folders are called `_retail_` and so on. In other games such names are the game's own.
