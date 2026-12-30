@@ -101,14 +101,25 @@ fn game_id(gameid: &str) -> &str {
     gameid.strip_prefix("umu-").filter(|id| !id.is_empty() && id.chars().all(|c| c.is_alphanumeric() || c == '_')).unwrap_or("0")
 }
 
+/// The game's environment. NVIDIA keeps the compiled shaders of all games in one cache of 1 GB, which a single big game
+/// overfills, so each prefix gets a bigger one of its own. A folder the game or the system names keeps its own limit.
+fn environment(game: &Game, prefix: &Path, set: impl Fn(&str) -> bool) -> BTreeMap<std::ffi::OsString, std::ffi::OsString> {
+    let (path, size) = ("__GL_SHADER_DISK_CACHE_PATH", "__GL_SHADER_DISK_CACHE_SIZE");
+    let ours = !set(path) && !game.env.contains_key(path);
+    let cache = [(path, prefix.into()), (size, "10737418240".into())];
+    let cache = cache.into_iter().filter(|(k, _)| ours && !set(k)).map(|(k, v)| (k.into(), v));
+    cache.chain(game.env.iter().map(|(k, v)| (k.into(), v.into()))).collect()
+}
+
 pub(crate) fn build(game: &Game, exe_arg: PathBuf, cwd: Option<PathBuf>, args: Vec<String>) -> Result<std::process::Command> {
     let prefix = game.prefix.clone().context("no prefix configured for this game (bnet-client add --prefix ...)")?;
     let runtime = pick_runtime(game.runtime.as_deref())?;
     std::fs::create_dir_all(&prefix)?;
+    let env = environment(game, &prefix.canonicalize()?, |k| std::env::var_os(k).is_some());
     let mut s = LaunchSpec::new(runtime, prefix, exe_arg);
     s.cwd = cwd;
     s.args = args.into_iter().map(Into::into).collect();
-    s.env = game.env.iter().map(|(k, v)| (k.into(), v.into())).collect();
+    s.env = env;
     s.game_id = game_id(umu_id(&game.env)).into();
     let mut cmd = match game.launcher {
         Launcher::Proton => s.command(),
@@ -280,6 +291,21 @@ mod tests {
         for none in ["umu-", "1234", "umu-a b"] {
             assert_eq!(game_id(none), "0", "{none}");
         }
+    }
+
+    #[test]
+    fn shaders_are_cached_in_the_prefix_unless_told_otherwise() {
+        let mut game: Game = toml::from_str("product = \"pro\"\nroot = \"/g\"\nregion = \"eu\"").unwrap();
+        let get = |game: &Game, set: &str| {
+            let env = environment(game, Path::new("/p"), |k| k == set);
+            ["PATH", "SIZE"].map(|k| env.get(std::ffi::OsStr::new(&format!("__GL_SHADER_DISK_CACHE_{k}"))).map(|v| v.to_string_lossy().into_owned()))
+        };
+        let size = Some("10737418240".to_string());
+        assert_eq!(get(&game, ""), [Some("/p".into()), size]);
+        assert_eq!(get(&game, "__GL_SHADER_DISK_CACHE_SIZE"), [Some("/p".into()), None], "set for the whole system");
+        assert_eq!(get(&game, "__GL_SHADER_DISK_CACHE_PATH"), [None, None], "another folder keeps its own limit");
+        game.env.insert("__GL_SHADER_DISK_CACHE_PATH".into(), "/mine".into());
+        assert_eq!(get(&game, ""), [Some("/mine".into()), None]);
     }
 
     #[test]

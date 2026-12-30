@@ -1805,7 +1805,7 @@ export component MainWindow inherits Window {
             }
             if root.delete-prefix != "": VerticalLayout {
                 spacing: 4px;
-                CheckBox { text: "Delete its Wine prefix too, with the saves and settings in it"; checked <=> root.delete-prefix-too; }
+                CheckBox { text: "Delete its Wine prefix too (saves, settings, shader cache)"; checked <=> root.delete-prefix-too; }
                 Text { text: root.delete-prefix; color: P.weak; font-size: 12px * Fonts.scale; overflow: elide; }
             }
             Rectangle { vertical-stretch: 1; }
