@@ -993,7 +993,7 @@ async fn handle<W: AsyncWrite + Unpin>(c: &mut Conn<W>, h: &Header, body: &[u8],
     }
     let method = h.method & 0x3fff_ffff;
     match h.hash {
-        Some(x) if SVC_FRIENDS_LISTENER.contains(&x) => friends_note(c, method, body, emit),
+        Some(x) if SVC_FRIENDS_LISTENER.contains(&x) => friends_note(c, method, body, emit).await,
         Some(x) if SVC_PRESENCE_LISTENER.contains(&x) => presence_note(c, method, body, emit),
         Some(x) if SVC_WHISPER_LISTENER.contains(&x) => whisper_note(c.me, method, body, emit),
         // Connection service: the server hanging up.
@@ -1264,7 +1264,7 @@ async fn presence_call<W: AsyncWrite + Unpin>(c: &mut Conn<W>, ids: &[u64], spli
     c.call(SVC_PRESENCE, 3, &w.0, Pending::Presence { ids: ids.to_vec(), split }).await
 }
 
-fn friends_note<W>(c: &mut Conn<W>, method: u64, body: &[u8], emit: &(dyn Fn(Event) + Send + Sync)) -> Result<()> {
+async fn friends_note<W: AsyncWrite + Unpin>(c: &mut Conn<W>, method: u64, body: &[u8], emit: &(dyn Fn(Event) + Send + Sync)) -> Result<()> {
     let m = Msg::parse(body)?;
     match method {
         1 => {
@@ -1274,18 +1274,31 @@ fn friends_note<W>(c: &mut Conn<W>, method: u64, body: &[u8], emit: &(dyn Fn(Eve
             if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
                 emit(Event::Diag(format!("friend notification: {}", record_shape(&records))));
             }
+            // A list that is still loading asks for everyone's presence at its end.
+            let loading = c.pending.values().any(|p| matches!(p, Pending::Friends));
+            let mut added = vec![];
             for record in records {
                 let new = parse_friend(&record)?;
-                let f = merged(c.friends.iter().find(|x| x.id == new.id), new, &record);
+                let known = c.friends.iter().find(|x| x.id == new.id);
+                if known.is_none() && !loading {
+                    added.push(new.id);
+                }
+                let f = merged(known, new, &record);
                 c.friends.retain(|x| x.id != f.id);
                 c.friends.push(f.clone());
                 emit(Event::FriendAdded(f));
+            }
+            if !added.is_empty() {
+                presence_call(c, &added, false).await?;
             }
         }
         2 => {
             for a in m.messages(2)? {
                 let id = a.uint(1, None)?;
                 c.friends.retain(|f| f.id != id);
+                // Added again, their presence counts as news.
+                c.presence.remove(&id);
+                c.presence_seen.remove(&id);
                 emit(Event::FriendRemoved(id));
             }
         }
@@ -1631,6 +1644,8 @@ mod tests {
     const ME: u64 = 424242;
     const FRIEND: u64 = 1001;
     const OTHER: u64 = 1002;
+    /// Becomes a friend during the session.
+    const NEW: u64 = 1003;
     const TOKEN: &str = "EU-0123456789abcdef0123456789abcdef-424242";
     const NEXT_TOKEN: &str = "EU-00112233445566778899aabbccddeeff-424242";
     const LISTENER_AUTH: u32 = SVC_AUTH_LISTENER;
@@ -1756,7 +1771,7 @@ mod tests {
             return;
         }
 
-        let (mut alive, mut echoed) = (0, false);
+        let (mut alive, mut echoed, mut listed) = (0, false, false);
         while let Some((h, body)) = read_request(&mut s).await {
             let ok = |b: &[u8]| response(h.token, 0, b);
             match (h.hash, h.method) {
@@ -1796,9 +1811,27 @@ mod tests {
                     while i < ids.len() {
                         got.push(crate::wire::read_varint(&ids, &mut i).unwrap());
                     }
-                    assert_eq!(got, vec![ME, FRIEND, OTHER], "own account first, ids are sent packed");
                     s.write_all(&ok(&[])).await.unwrap();
-                    s.write_all(&presence_push(&[(FRIEND, 1, Some("In App")), (OTHER, 0, None)])).await.unwrap();
+                    if std::mem::replace(&mut listed, true) {
+                        assert_eq!(got, vec![NEW], "only someone new is asked for later");
+                        s.write_all(&presence_push(&[(NEW, 1, None)])).await.unwrap();
+                    } else {
+                        assert_eq!(got, vec![ME, FRIEND, OTHER], "own account first, ids are sent packed");
+                        s.write_all(&presence_push(&[(FRIEND, 1, Some("In App")), (OTHER, 0, None)])).await.unwrap();
+                    }
+                }
+                (Some(SVC_FRIENDS), 9) => {
+                    assert_eq!(Msg::parse(&body).unwrap().uint(1, None).unwrap(), 5);
+                    s.write_all(&ok(&[])).await.unwrap();
+                    let mut n = Writer::default();
+                    n.bytes(2, &friend(NEW, "Carol#3333"));
+                    s.write_all(&frame(1, 0, Some(SVC_FRIENDS_LISTENER[0]), &n.0)).await.unwrap();
+                }
+                (Some(SVC_FRIENDS), 13) => {
+                    s.write_all(&ok(&[])).await.unwrap();
+                    let mut n = Writer::default();
+                    n.message(2, |a| a.varint(1, NEW));
+                    s.write_all(&frame(2, 0, Some(SVC_FRIENDS_LISTENER[0]), &n.0)).await.unwrap();
                 }
                 (Some(SVC_WHISPER), 1) if chat_refusals > 0 => {
                     chat_refusals -= 1;
@@ -2006,6 +2039,21 @@ mod tests {
         cmd.send(Command::Typing { peer: FRIEND, typing: true }).unwrap();
         // A request the server did not expect would panic its task and drop the connection.
         assert!(tokio::time::timeout(Duration::from_millis(300), async { while let Some(e) = rx.recv().await { assert!(!matches!(e, Event::Offline { .. } | Event::Failed(_)), "{e:?}") } }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_status_of_a_friend_made_during_the_session_is_asked_for() {
+        let (cmd, mut rx, _h) = start(0, 0);
+        collect_until(&mut rx, |e| matches!(e, Event::Conversations(_))).await;
+        // Removed and added again, the friend must not stay offline either.
+        for _ in 0..2 {
+            cmd.send(Command::Accept { id: 5, level: 1 }).unwrap();
+            let events = collect_until(&mut rx, |e| matches!(e, Event::Presence { account: NEW, .. })).await;
+            assert!(events.iter().any(|e| matches!(e, Event::FriendAdded(f) if f.id == NEW)), "{events:?}");
+            assert!(matches!(events.last(), Some(Event::Presence { status: Status::Online, .. })), "{events:?}");
+            cmd.send(Command::Remove { account: NEW }).unwrap();
+            collect_until(&mut rx, |e| matches!(e, Event::FriendRemoved(NEW))).await;
+        }
     }
 
     #[tokio::test]
