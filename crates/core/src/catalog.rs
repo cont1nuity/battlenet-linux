@@ -180,8 +180,8 @@ pub fn wow_product_of(activity: &str) -> &'static str {
     if activity.split(" - ").next().is_some_and(|first| first.trim().eq_ignore_ascii_case("forever")) { "wowf" } else { "wow" }
 }
 
-/// Blizzard's own picture of a game, for games that are not installed here (an installed game's icon comes from its
-/// executable). Public pictures from the same place the news site gets them.
+/// Blizzard's own flat picture of a game: the friends list shows it, the library only for a game that is not installed.
+/// Public pictures from the same place the news site gets them.
 pub fn icon_url(product: &str) -> Option<&'static str> {
     Some(match product {
         "wow" => "https://blz-contentstack-images.akamaized.net/v3/assets/blt286175c11a6b3f4c/blt637a995645d7e161/5d48a388a58fc57f3dafd9f1/world-of-warcraft.svg",

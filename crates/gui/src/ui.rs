@@ -1056,8 +1056,9 @@ fn game_look(app: &App, program: Option<&str>, activity: &str) -> (Option<slint:
     let other = if entry.is_none() { bnet_core::catalog::other_game(code) } else { None };
     // Every WoW reports the same program; the activity tells which one it is, and the icon is that game's own.
     let product = entry.map(|e| if bnet_core::catalog::family_id(e.product) == "wow" { bnet_core::catalog::wow_product_of(activity) } else { e.product }).or_else(|| other.map(|o| o.product));
-    let installed = product.and_then(|p| app.cfg.games.iter().find(|(_, g)| g.product == p)).and_then(|(n, _)| app.icons.get(&format!("game:{n}")));
-    let icon = installed.or_else(|| product.and_then(|p| app.icons.get(&format!("web:{p}"))));
+    // Blizzard's flat icon, as in the official friends list; the one from the game's folder only until that has loaded.
+    let flat = product.and_then(|p| app.icons.get(&format!("web:{p}")));
+    let icon = flat.or_else(|| product.and_then(|p| app.cfg.games.iter().find(|(_, g)| g.product == p)).and_then(|(n, _)| app.icons.get(&format!("game:{n}"))));
     let title = match (product, other) {
         (_, Some(o)) => o.name.to_string(),
         (Some("wow" | "wowf"), _) => bnet_core::catalog::game_title(product.unwrap_or("wow"), None),
