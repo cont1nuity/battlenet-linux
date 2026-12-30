@@ -128,6 +128,19 @@ pub enum AfterLaunch {
     Close,
 }
 
+/// What the window shows when the launcher starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartPage {
+    Installed = 1,
+    Favorites = 2,
+    Last = 3,
+    /// Also a value this version does not know: the rest of the config still loads.
+    #[default]
+    #[serde(other)]
+    Mine = 0,
+}
+
 /// Launcher-wide options, modelled on the official client's Settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -228,6 +241,13 @@ pub struct Settings {
     pub window_height: u32,
     #[serde(default)]
     pub window_maximized: bool,
+    #[serde(default)]
+    pub start_page: StartPage,
+    /// The game whose page was open last, and which of its versions, when that one is not set up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_game: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
     /// Text size in percent: the whole interface, and the chat messages on top of that.
     #[serde(default = "hundred")]
     pub interface_text_percent: u32,
@@ -299,6 +319,9 @@ impl Default for Settings {
             window_width: 0,
             window_height: 0,
             window_maximized: false,
+            start_page: StartPage::default(),
+            last_game: None,
+            last_version: None,
             interface_text_percent: 100,
             chat_text_percent: 100,
         }
@@ -951,6 +974,15 @@ mod tests {
         let off: Config = toml::from_str("[settings]\nshow_news = false\n").unwrap();
         assert!(off.settings.show_shop && !off.settings.show_news);
         assert_eq!((old.settings.interface_text_percent, old.settings.chat_text_percent), (100, 100), "text sizes default to the current look");
+    }
+
+    #[test]
+    fn a_start_page_of_a_later_version_does_not_cost_the_config() {
+        for (text, page) in [("recent", StartPage::Mine), ("last", StartPage::Last)] {
+            let c: Config = toml::from_str(&format!("[settings]\nregion = \"kr\"\nstart_page = \"{text}\"\n")).unwrap();
+            assert_eq!((c.settings.region.as_str(), c.settings.start_page), ("kr", page));
+        }
+        assert!(toml::to_string(&Config::default()).unwrap().contains("start_page = \"mine\""));
     }
 
     #[test]

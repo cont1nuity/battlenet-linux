@@ -458,7 +458,9 @@ pub(crate) struct App {
     /// Some game ran when the queue last looked.
     was_playing: bool,
     /// Not a preview, which starts no downloads.
-    live: bool,
+    pub(crate) live: bool,
+    /// The game whose page the launcher opened by itself at the start, until another page is opened.
+    pub(crate) reopened: Option<String>,
     /// The queue as last saved, so a change to it is written.
     queue_saved: Vec<String>,
 }
@@ -747,6 +749,7 @@ impl App {
             playing_scanned: None,
             was_playing: false,
             live,
+            reopened: None,
             queue_saved: Vec::new(),
         };
         app.queue_saved = app.cfg.queue.clone();
@@ -791,6 +794,38 @@ impl App {
         }
         (s.window_width, s.window_height, s.window_maximized) = (w, h, maximized);
         self.save();
+    }
+
+    /// Keeps the open game for the next start, in the file only if that opens it.
+    pub(crate) fn remember_game(&mut self) {
+        if self.reopened != self.selected {
+            self.reopened = None;
+        }
+        let Some(name) = self.selected.clone().filter(|n| self.cfg.games.contains_key(n)) else { return };
+        let version = self.virtual_version.clone().filter(|(n, _)| *n == name).map(|(_, product)| product);
+        let s = &mut self.cfg.settings;
+        if (s.last_game.as_ref(), &s.last_version) != (Some(&name), &version) {
+            (s.last_game, s.last_version) = (Some(name), version);
+            if s.start_page == bnet_core::config::StartPage::Last {
+                self.save();
+            }
+        }
+    }
+
+    /// Opens what the settings want to see at the start; without the last game that is "My Games".
+    pub(crate) fn open_start_page(&mut self) {
+        use bnet_core::config::StartPage;
+        let s = self.cfg.settings.clone();
+        self.lib_filter = match s.start_page {
+            StartPage::Installed => 1,
+            StartPage::Favorites => 2,
+            StartPage::Mine | StartPage::Last => 0,
+        };
+        let Some(name) = s.last_game.filter(|n| s.start_page == StartPage::Last && self.cfg.games.contains_key(n)) else { return };
+        let shown = self.version_entries(bnet_core::catalog::family_id(&self.cfg.games[&name].product));
+        self.virtual_version = s.last_version.filter(|v| shown.iter().any(|(_, _, p)| p == v)).map(|v| (name.clone(), v));
+        self.selected = Some(name);
+        self.reopened = self.selected.clone();
     }
 
     pub(crate) fn save(&mut self) {
@@ -1560,6 +1595,26 @@ impl App {
     /// Who is logged in for this game; one login covers every game.
     pub(crate) fn account(&self, name: &str) -> Option<login::Saved> {
         self.cfg.games.get(name).and_then(|g| login::account_login(g, name))
+    }
+
+    /// The chat is about to sign in: a second sign-in now would push it off. A region without a chat service never gets there.
+    pub(crate) fn lookup_waits(&self) -> bool {
+        use crate::chat::Link;
+        match self.chat.link {
+            _ if self.social_busy => true,
+            Link::Connecting | Link::Verifying => true,
+            Link::Offline { retrying, .. } => retrying && bnet_core::bgs::endpoint(&self.cfg.settings.region).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Whether the accounts of the open page are still to be looked up, and can be now. That may open a sign-in window, so
+    /// not for a page the launcher opened by itself.
+    pub(crate) fn lookup_due(&self) -> bool {
+        let (Some(n), Some(product)) = (&self.selected, self.page_product()) else { return false };
+        let dev = bnet_core::catalog::is_test_realm(&product);
+        let (tried, running) = self.states.get(n).map(|s| (if dev { s.dev_lookup_tried } else { s.lookup_tried }, s.running)).unwrap_or_default();
+        !tried && !running && self.reopened.is_none() && !self.lookup_waits() && self.account(n).is_some_and(|s| s.licenses_for(&product).is_empty())
     }
 
     pub(crate) fn start_lookup(&mut self, name: &str) {
