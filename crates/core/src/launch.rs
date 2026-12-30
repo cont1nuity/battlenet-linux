@@ -187,25 +187,27 @@ fn own_dir(game: &Game) -> PathBuf {
 }
 
 /// Asks the game to quit (SIGTERM), then kills what is left after `grace`. Other versions in its folder go on.
-pub fn stop_game(game: &Game, grace: std::time::Duration) -> Result<()> {
+/// `false`: no program of it ran, Proton at most, so it may still come up.
+pub fn stop_game(game: &Game, grace: std::time::Duration) -> Result<bool> {
     let signal = |sig: &str, pids: &[u32]| {
         let _ = std::process::Command::new("kill").arg(sig).args(pids.iter().map(u32::to_string)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     };
     let dir = own_dir(game);
     let pids = crate::update::game_pids(&game.root, &dir);
     if pids.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let ran = crate::update::program_running(&game.root, &dir);
     signal("-TERM", &pids);
     let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
         if !crate::update::program_running(&game.root, &dir) {
-            return Ok(());
+            return Ok(ran);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     signal("-KILL", &crate::update::game_pids(&game.root, &dir));
-    Ok(())
+    Ok(true)
 }
 
 /// Starts the game, logging its output to `log` when given.
@@ -356,10 +358,11 @@ mod tests {
         assert!(seen, "fake game not detected");
         assert_eq!(crate::update::running_in([d.path(), &game.root].into_iter()), [&game.root]);
         let t = std::time::Instant::now();
-        stop_game(&game, std::time::Duration::from_secs(5)).unwrap();
+        assert!(stop_game(&game, std::time::Duration::from_secs(5)).unwrap());
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "should stop on SIGTERM without waiting for the grace period");
         assert!(child.wait().is_ok());
         assert!(!crate::update::game_running(&game.root));
+        assert!(!stop_game(&game, std::time::Duration::from_secs(5)).unwrap(), "nothing to stop");
     }
 
     #[test]
@@ -390,7 +393,7 @@ mod tests {
 
         // Closing it ends its Proton, not the other version, whatever state the shared files are in.
         std::fs::remove_file(root.join(".build.info")).unwrap();
-        stop_game(&game, std::time::Duration::from_secs(5)).unwrap();
+        assert!(!stop_game(&game, std::time::Duration::from_secs(5)).unwrap(), "no program of it ran");
         assert!(child.wait().is_ok());
         assert!(other.try_wait().unwrap().is_none() && crate::update::game_running(&root), "the other version goes on");
         other.kill().unwrap();

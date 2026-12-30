@@ -38,6 +38,8 @@ pub(crate) enum Msg {
     /// Another start of the launcher asked for this one's window.
     ShowWindow,
     Exited(String, Result<(), String>),
+    /// The game was to be closed before any program of it ran.
+    NotStopped(String),
     LoginDone(String, Result<(), String>),
     WindowFailed(String),
     /// The user closed the login window.
@@ -386,7 +388,7 @@ pub(crate) struct App {
     /// Held while games are looked up for that window ahead of time.
     modify_ahead: Arc<Mutex<()>>,
     pub(crate) tray: Option<crate::tray::TrayHandle>,
-    tray_rx: Receiver<crate::tray::TrayEvent>,
+    pub(crate) tray_rx: Receiver<crate::tray::TrayEvent>,
     tray_menu: (bool, Vec<(String, String)>),
     avatar_tx: Option<tokio::sync::mpsc::UnboundedSender<u32>>,
     pub(crate) avatar_images: HashMap<u32, slint::Image>,
@@ -891,7 +893,8 @@ impl App {
     }
 
     pub(crate) fn play(&mut self, name: &str) {
-        if self.refused(name) {
+        // The click can be for what a button said before a start from the tray.
+        if self.states.get(name).is_some_and(|s| s.running) || self.refused(name) {
             return;
         }
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
@@ -900,6 +903,10 @@ impl App {
             return;
         }
         self.states.entry(name.into()).or_default().running = true;
+        let family = bnet_core::catalog::family_id(&game.product).to_string();
+        if self.cfg.settings.last_played.insert(family, name.into()).is_none_or(|before| before != name) {
+            self.save();
+        }
         // Holds back downloads into its folder, or all of them with "pause while playing".
         self.pump();
         // The service wants a fresh login token for each start. The chat connection can make it, which avoids a
@@ -1082,8 +1089,11 @@ impl App {
     pub(crate) fn stop_game(&mut self, name: &str) {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
         self.states.entry(name.into()).or_default().stopping = true;
+        let (send, name) = (self.sender(), name.to_string());
         std::thread::spawn(move || {
-            let _ = launch::stop_game(&game, Duration::from_secs(8));
+            if !launch::stop_game(&game, Duration::from_secs(8)).unwrap_or_default() {
+                send(Msg::NotStopped(name));
+            }
         });
     }
 
@@ -1103,8 +1113,9 @@ impl App {
         self.states.values().any(|s| s.running) || self.cfg.games.values().any(launch::game_running_for)
     }
 
-    /// Acts on what the tray asked for and keeps its menu current.
-    pub(crate) fn poll_tray(&mut self) {
+    /// Acts on what the tray asked for and keeps its menu current. `true`: a game was to start, which the buttons have to show.
+    pub(crate) fn poll_tray(&mut self) -> bool {
+        let mut played = false;
         while let Ok(e) = self.tray_rx.try_recv() {
             match e {
                 crate::tray::TrayEvent::Show => self.show_window(),
@@ -1112,7 +1123,10 @@ impl App {
                 crate::tray::TrayEvent::Hide => {
                     let _ = self.win.upgrade_in_event_loop(|w| crate::ui::hide_window(w.window()));
                 }
-                crate::tray::TrayEvent::Play(name) => self.tray_play(&name),
+                crate::tray::TrayEvent::Play(name) => {
+                    self.tray_play(&name);
+                    played = true;
+                }
                 crate::tray::TrayEvent::CheckUpdates => {
                     // The answer comes in a window, so there is one to show it in.
                     self.show_window();
@@ -1134,6 +1148,7 @@ impl App {
                 self.tray_menu = menu;
             }
         }
+        played
     }
 
     /// Starts a favorite game from the tray: the same thing the Play button would do.
@@ -2359,6 +2374,8 @@ impl App {
                         self.chat_send(c);
                     }
                 }
+                // It can be closed once it runs.
+                Msg::NotStopped(n) => self.states.entry(n).or_default().stopping = false,
                 Msg::Exited(n, r) => {
                     let st = self.states.entry(n).or_default();
                     st.running = false;
