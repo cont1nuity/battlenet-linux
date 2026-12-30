@@ -9,7 +9,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let old = path.with_file_name("config.toml").parent().and_then(|d| d.parent()).map(|b| b.join("bnr/config.toml"));
     let real = [Some(path), old].into_iter().flatten().find_map(|p| Config::load(&p).ok().filter(|c| c.games.contains_key("wow"))).and_then(|c| c.games.get("wow").cloned());
     let dir = std::env::temp_dir().join(format!("bnet-client-preview-{}", std::process::id()));
-    let (cfg, state) = (dir.join("config"), dir.join("state"));
+    let (cfg, state, data) = (dir.join("config"), dir.join("state"), dir.join("data"));
     std::fs::create_dir_all(cfg.join("bnet-client")).unwrap();
     std::fs::create_dir_all(state.join("bnet-client")).unwrap();
     // A saved chat login makes the panel show the list instead of the login prompt.
@@ -27,6 +27,8 @@ fn main() -> Result<(), slint::PlatformError> {
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", &cfg);
         std::env::set_var("XDG_STATE_HOME", &state);
+        // The launcher writes its menu entry there; the user's own must keep pointing at the real launcher.
+        std::env::set_var("XDG_DATA_HOME", &data);
     }
     let mut c = Config::default();
     c.games.insert(
