@@ -405,7 +405,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         Some(s) if s.running => ("Playing".to_string(), GOOD),
         Some(s) if s.updating.is_some() => (busy_label(app, n).to_string(), ACCENT),
         Some(_) if app.unavailable(n) => ("Not available".to_string(), WEAK),
-        Some(_) if app.outdated(n) => ("Update available".to_string(), WARN),
+        Some(_) if app.outdated(n) => app.newest(n).map_or(("Update available".to_string(), WARN), |v| (v.to_string(), WEAK)),
         Some(GameState { check: Check::NotInstalled, .. }) => ("Not installed".to_string(), WEAK),
         Some(GameState { check: Check::Done(c), .. }) if !c.up_to_date => ("Update available".to_string(), WARN),
         Some(GameState { check: Check::Done(c), .. }) => (c.local_version.clone(), WEAK),
@@ -456,7 +456,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
                 ("Playing".to_string(), GOOD)
             } else if let Some(n) = members.iter().find(|n| app.states.get(**n).is_some_and(|s| s.updating.is_some())) {
                 (busy_label(app, n).to_string(), ACCENT)
-            } else if installed.iter().any(|n| !app.unavailable(n) && (app.outdated(n) || matches!(app.states.get(*n).map(|s| &s.check), Some(Check::Done(c)) if !c.up_to_date))) {
+            } else if installed.iter().any(|n| !app.unavailable(n) && app.has_update(n)) {
                 ("Update available".to_string(), WARN)
             } else if installed.len() > 1 {
                 (format!("{} Installed", installed.len()), GOOD)
@@ -524,7 +524,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         let (version, can_update, checking) = match st.map(|s| &s.check) {
             _ if gone => (NOT_AVAILABLE.into(), false, false),
             None | Some(Check::Unknown) => (String::new(), false, false),
-            Some(Check::NotInstalled) if app.outdated(name) => ("Needs an update".into(), true, false),
+            Some(Check::NotInstalled) if app.outdated(name) => (unlisted_text(app, name), true, false),
             Some(Check::NotInstalled) => ("Not installed".into(), false, false),
             Some(Check::Checking) => ("Checking for updates...".into(), false, true),
             Some(Check::Done(s)) if s.up_to_date || app.cleans(name) => (format!("Version {}", s.local_version), false, false),
@@ -533,6 +533,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         };
         let failed = download_error(app, name).or_else(|| waiting_delete(app, name));
         let version = failed.clone().unwrap_or(version);
+        w.set_version_builds(ss(if version == UPDATE { update_builds(app, name) } else { String::new() }));
         // A version that is not set up shows its own page, with Install in place of Play.
         let family = bnet_core::catalog::family_id(&game.product);
         let virt = app.page_product().filter(|p| *p != game.product);
@@ -604,7 +605,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         }
         w.set_page_favorite(app.cfg.settings.favorites.iter().any(|f| f == name));
         w.set_version_text(ss(version));
-        w.set_version_warn(can_update || failed.is_some());
+        w.set_version_warn(can_update && app.newest(name).is_none() || failed.is_some());
         let not_installed = matches!(st.map(|s| &s.check), Some(Check::NotInstalled));
         let cleaning = app.cleaning_in_folder(name);
         let (label, enabled) = if running {
@@ -655,6 +656,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             w.set_progress_visible(cleaning.is_some());
             w.set_version_text(ss(if gone { NOT_AVAILABLE } else { "Not installed" }));
             w.set_version_warn(false);
+            w.set_version_builds(ss(""));
         }
 
         // WoW license picker: every license of the account, banned ones included.
@@ -862,7 +864,7 @@ fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
                         Some(p) if p.kind == DownloadKind::Repair => format!("Repair paused – {pct}%"),
                         Some(_) => format!("Paused – {pct}%"),
                         None if !app.outdated(n) && matches!(st.map(|s| &s.check), Some(Check::NotInstalled)) => format!("Paused – {pct}%"),
-                        None => "Update Available".into(),
+                        None => app.newest(n).map_or_else(|| "Update Available".into(), |v| format!("Version {v}")),
                     });
                     row.error = ss(download_error(app, n).unwrap_or_default());
                 }
@@ -886,7 +888,7 @@ fn sync_downloads(app: &App, w: &MainWindow, m: &Models) {
     w.set_dl_queued(queued.len() as i32);
     w.set_dl_available(available.len() as i32);
     w.set_dl_count((run.len() + queued.len()) as i32);
-    w.set_dl_updates(available.iter().any(|n| app.outdated(n) || matches!(app.states.get(n).map(|s| &s.check), Some(Check::Done(s)) if !s.up_to_date)));
+    w.set_dl_updates(available.iter().any(|n| app.has_update(n)));
     w.set_dl_active(!run.is_empty());
 }
 
@@ -909,7 +911,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
     let cleaning = app.cleaning_in_folder(game.unwrap_or(lead));
     let (version, warn, installed, can_update) = match (game, st.map(|s| &s.check)) {
         (_, check) if gone => (NOT_AVAILABLE.to_string(), false, game.is_some() && !matches!(check, Some(Check::NotInstalled)), false),
-        (Some(n), _) if app.outdated(n) => ("Needs an update".to_string(), true, true, true),
+        (Some(n), _) if app.outdated(n) => (unlisted_text(app, n), app.newest(n).is_none(), true, true),
         (None, _) | (_, Some(Check::NotInstalled)) => ("Not installed".to_string(), false, false, false),
         (Some(n), Some(Check::Done(s))) if s.up_to_date || app.cleans(n) => (format!("Version {}", s.local_version), false, true, false),
         (_, Some(Check::Done(s))) => (update_text(s), true, true, true),
@@ -963,6 +965,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
         label: ss(label),
         hover_label: ss(if updating && !running { "Pause" } else { "" }),
         enabled,
+        version_builds: ss(game.filter(|_| version == UPDATE).map(|n| update_builds(app, n)).unwrap_or_default()),
         version_text: ss(version),
         version_warn: warn,
         running,
@@ -1563,12 +1566,31 @@ fn language_name(locale: &str) -> &str {
     }
 }
 
-/// What a game with an update shows: the newer version, or that only a picked language is missing.
+const UPDATE: &str = "Update available";
+
+/// What a game with an update shows: that, or that only a picked language is missing.
 fn update_text(s: &bnet_core::update::Status) -> String {
     if s.local_version == s.remote_version {
         return format!("Version {} - download needed", s.local_version);
     }
-    format!("Version {} - {} available", s.local_version, s.remote_version)
+    UPDATE.to_string()
+}
+
+/// The same for a version that `.build.info` leaves out.
+fn unlisted_text(app: &App, name: &str) -> String {
+    app.newest(name).map_or(UPDATE.to_string(), |v| format!("Version {v}"))
+}
+
+/// The version a game has and the one its update brings, behind the text that there is one.
+fn update_builds(app: &App, name: &str) -> String {
+    // They stay together where the line wraps, unless a tile (48 of it are margins) is too narrow for both: about 165 at normal size.
+    let s = &app.cfg.settings;
+    let space = if s.tile_width * 100 < s.interface_text_percent * 165 + 4800 { ' ' } else { '\u{a0}' };
+    let both = |old: &str, new: &str| format!("{old}\u{a0}\u{2192}{space}{new}");
+    match app.states.get(name) {
+        Some(GameState { check: Check::Done(s), .. }) => both(&s.local_version, &s.remote_version),
+        _ => app.builds(name).filter(|(old, new)| old != new).map(|(old, new)| both(old, new)).unwrap_or_default(),
+    }
 }
 
 /// Writes the settings forms back to the config.
@@ -3078,6 +3100,28 @@ mod tests {
         let s = app.borrow().cfg.settings.clone();
         assert_eq!((s.region.as_str(), s.limit_download, s.download_limit_kbps, s.show_whats_new), ("kr", true, 5000, false));
 
+        // A click on the version line of another version's tile opens that version, as one on its artwork does.
+        {
+            use slint::platform::WindowEvent as E;
+            for (n, product) in [("wow", "wow"), ("era", "wow_classic_era")] {
+                app.borrow_mut().cfg.games.insert(n.into(), bnet_core::config::Game { product: product.into(), root: dir.join("wow"), ..crate::controller::account_game("eu".into()) });
+                let old = bnet_core::update::Status { local_version: "1".into(), remote_version: "2".into(), up_to_date: false };
+                app.borrow_mut().states.entry(n.into()).or_default().check = Check::Done(old);
+            }
+            app.borrow_mut().cfg.settings.side_by_side = vec!["wow".into(), "wow_classic_era".into()];
+            w.window().set_size(slint::PhysicalSize::new(1280, 900));
+            w.invoke_select_game("wow".into());
+            let (position, button) = (slint::LogicalPosition::new(w.get_tile_w_val() + 40. + 60., 868.), slint::platform::PointerEventButton::Left);
+            for e in [E::PointerMoved { position }, E::PointerPressed { position, button }, E::PointerReleased { position, button }] {
+                w.window().dispatch_event(e);
+            }
+            let mut a = app.borrow_mut();
+            assert_eq!(a.selected.take().as_deref(), Some("era"));
+            a.cfg.settings.side_by_side.clear();
+            a.cfg.games.retain(|n, _| n != "wow" && n != "era");
+            a.states.retain(|n, _| n != "wow" && n != "era");
+        }
+
         // An error from the friends' panel shows at once, not with the next change elsewhere.
         w.global::<Social>().invoke_add_friend("test".into());
         assert_eq!(w.get_error_text(), "Enter a BattleTag like Name#1234.");
@@ -3969,7 +4013,56 @@ mod tests {
         a.drain();
         assert!(matches!(a.resume_kind("classic"), DownloadKind::Delete { .. }), "Start now goes on deleting");
         a.pause("classic");
-        assert_eq!((line(&a).as_str(), a.available().contains(&"classic".to_string())), ("Needs an update", true));
+        assert_eq!((line(&a).as_str(), a.available().contains(&"classic".to_string())), (super::UPDATE, true));
+        // Behind it are the version it has and the new one, once both are known.
+        let builds = |a: &App| panel_row(a, "classic", "", Some("classic"), "wow_classic").0.version_builds.replace('\u{a0}', " ");
+        assert_eq!(builds(&a), "");
+        let found = |region: &str, old: &str| tell(crate::controller::Msg::Builds("classic".into(), region.into(), old.into(), "1.2".into()));
+        found(&a.cfg.games["classic"].region, "1.1");
+        a.drain();
+        assert_eq!(builds(&a), "1.1 \u{2192} 1.2");
+        // Another region has its own newest version.
+        for old in ["1.1", "1.2"] {
+            found("another", old);
+            a.drain();
+            assert_eq!((line(&a).as_str(), builds(&a).as_str(), a.has_update("classic")), (super::UPDATE, "", true));
+        }
+        // Its program can be the newest already. Only the button says then that there is something to do.
+        found(&a.cfg.games["classic"].region, "1.2");
+        a.drain();
+        let row = panel_row(&a, "classic", "", Some("classic"), "wow_classic").0;
+        assert_eq!((line(&a).as_str(), builds(&a).as_str(), row.version_warn, row.label.as_str()), ("Version 1.2", "", false, "Update"));
+        assert!(!a.has_update("classic") && a.available().contains(&"classic".to_string()), "the Download Manager still has it");
+        // Paused, or stopped for another download, and then it goes on by itself.
+        for held in [true, false] {
+            let unfinished = bnet_core::config::Partial { kind: DownloadKind::Update, held, error: None, build: String::new(), full: 0, done: 0, started: 0 };
+            a.cfg.downloads.insert("classic".into(), unfinished);
+            assert_eq!((line(&a).as_str(), builds(&a).as_str(), a.has_update("classic")), (super::UPDATE, "", true), "not all of it may be written");
+            a.cfg.downloads.clear();
+        }
+        // The other places say the same, until a new check has to find out again.
+        let favorites = std::mem::replace(&mut a.cfg.settings.favorites, vec!["classic".into()]);
+        for newest in [true, false] {
+            if !newest {
+                tell(crate::controller::Msg::NotInstalled("classic".into(), true, Some(String::new())));
+                a.drain();
+            }
+            drop(a);
+            w.invoke_select_game("classic".into());
+            let card = w.get_library().iter().find(|r| r.product == "wow").unwrap().status;
+            let row = w.get_dl_rows().iter().find(|r| r.name == "classic").unwrap().status;
+            let shown = [w.get_favorites().row_data(0).unwrap().status, w.get_version_text(), row];
+            assert_eq!(shown.each_ref().map(|s| s.as_str()), if newest { ["1.2", "Version 1.2", "Version 1.2"] } else { ["Update available", super::UPDATE, "Update Available"] });
+            assert_eq!((card == "Update available", w.get_version_warn(), w.get_dl_updates()), (!newest, !newest, !newest));
+            a = app.borrow_mut();
+        }
+        a.cfg.settings.favorites = favorites;
+        let waits = std::mem::take(&mut a.states.get_mut("classic").unwrap().check);
+        for (local, up_to_date, shows) in [("2", false, "2 \u{2192} 3"), ("3", false, ""), ("3", true, "")] {
+            a.states.get_mut("classic").unwrap().check = Check::Done(bnet_core::update::Status { local_version: local.into(), remote_version: "3".into(), up_to_date });
+            assert_eq!(builds(&a), shows, "{}", line(&a));
+        }
+        a.states.get_mut("classic").unwrap().check = waits;
         // It is deleted once its own files are, also when the shared data could not be or that was stopped for good.
         // Stopped for another download, it goes on later.
         for (error, stopped, files_gone, deleted) in [("offline", false, false, false), ("offline", false, true, true), ("cancelled", true, true, true), ("cancelled", true, false, false), ("cancelled", false, true, false)] {

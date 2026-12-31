@@ -100,6 +100,8 @@ export struct PanelRow {
     enabled: bool,
     version-text: string,
     version-warn: bool,
+    // the installed and the new version, behind the text
+    version-builds: string,
     running: bool,
     // the license it plays with, and what the service says of it
     license: string,
@@ -172,6 +174,16 @@ export struct NewsRow {
     has-thumb: bool,
 }
 
+// The line about a game's version. One text for both colours, so it wraps where the page is narrow.
+component VersionLine inherits StyledText {
+    in property <string> line;
+    in property <bool> warn;
+    in property <string> builds;
+    default-color: root.warn ? P.warn : P.weak; default-font-size: 12px * Fonts.scale;
+    accessible-role: text; accessible-label: root.line + " " + root.builds;
+    text: @markdown("\{root.line} <font color='\{P.weak}'>\{root.builds}</font>");
+}
+
 /// The green "Upgrade Available" of the official launcher: the license lacks the newest expansion.
 component UpgradeButton inherits Rectangle {
     callback clicked();
@@ -236,7 +248,11 @@ component GamePanel inherits FadeIn {
                 clicked => { root.cog(self.absolute-position.x + self.width + 6px, self.absolute-position.y); }
             }
         }
-        Text { text: root.p.version-text; color: root.p.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+        VersionLine {
+            line: root.p.version-text; warn: root.p.version-warn; builds: root.p.version-builds;
+            // Unlike a Text, it keeps the mouse from the artwork behind it.
+            TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.pick(); } }
+        }
     }
     Rectangle { border-width: root.highlight && root.p.selected ? 2px : 0px; border-color: P.accent; border-radius: root.highlight ? 4px : 0px; animate border-width { duration: Motion.quick; } }
     @children
@@ -668,6 +684,7 @@ export component MainWindow inherits Window {
     in property <string> page-subtitle;
     in property <string> version-text;
     in property <bool> version-warn;
+    in property <string> version-builds;
     in property <string> primary-label: "Play";
     in property <string> primary-hover;
     in property <bool> primary-enabled: true;
@@ -1194,7 +1211,7 @@ export component MainWindow inherits Window {
                                                     clicked => { Menu.show(self.absolute-position.x + self.width + 6px, self.absolute-position.y, 240px, root.page-virtual ? "clean" : "options", "", "", false, false, -1); }
                                                 }
                                             }
-                                            Text { text: root.version-text; color: root.version-warn ? P.warn : P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                                            VersionLine { line: root.version-text; warn: root.version-warn; builds: root.version-builds; }
                                         }
                                     }
                                 }

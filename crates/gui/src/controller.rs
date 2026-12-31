@@ -55,6 +55,8 @@ pub(crate) enum Msg {
     LookupAgain(String),
     /// The game, whether something of it is in its folder, and whether `.build.info` leaves that out.
     NotInstalled(String, bool, Option<String>),
+    /// The region asked, the version an outdated game has, and the one its update brings.
+    Builds(String, String, String, String),
     /// None if they could not be read.
     InstallSizes(String, Option<bnet_core::fresh::FileSizes>),
     FreeSpace(PathBuf, Option<u64>),
@@ -119,6 +121,8 @@ pub(crate) struct GameState {
     pub(crate) files: bool,
     /// Its files are there, but `.build.info` leaves it out.
     pub(crate) unlisted: bool,
+    /// The two versions of such an outdated game, once they are known.
+    pub(crate) builds: Option<(String, String, String)>,
     pub(crate) updating: Option<Arc<AtomicBool>>,
     pub(crate) progress: Option<(usize, usize, u64, u64)>,
     pub(crate) flow: Flow,
@@ -823,7 +827,16 @@ impl App {
             let finished = inst.as_ref().and_then(|i| i.info.product(&game.product)).filter(|r| !r.build_key.is_empty()).map(|r| r.tags.clone());
             let Some(tags) = finished else {
                 let files = inst.as_ref().is_some_and(|i| i.has(&game.product));
-                send(Msg::NotInstalled(name, files, inst.filter(|i| i.unlisted().contains(&game.product)).map(|i| i.tags_of(&game).unwrap_or_default())));
+                let waits = inst.filter(|i| i.unlisted().contains(&game.product));
+                send(Msg::NotInstalled(name.clone(), files, waits.as_ref().map(|i| i.tags_of(&game).unwrap_or_default())));
+                // `.build.info` does not tell its version, but its program does.
+                let old = waits.and_then(|i| launch::find_exe(&i.play_dir(&game.product), &game.product, game.exe.as_deref()).ok()).and_then(|e| crate::icons::exe_version(&e));
+                if let Some(old) = old
+                    && let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                    && let Ok(new) = rt.block_on(update::remote_version(&game.region, &game.product))
+                {
+                    send(Msg::Builds(name, game.region, old, new.versions_name));
+                }
                 return;
             };
             let r = (|| -> anyhow::Result<update::Status> {
@@ -2126,6 +2139,11 @@ impl App {
                         }
                     }
                 }
+                Msg::Builds(n, region, old, new) => {
+                    if let Some(st) = self.states.get_mut(&n) {
+                        st.builds = Some((region, old, new));
+                    }
+                }
                 Msg::NotInstalled(n, files, unlisted) => {
                     // A program that turns up later comes from elsewhere, unless the folder's drive is only missing.
                     if unlisted.is_none()
@@ -2150,7 +2168,7 @@ impl App {
                     }
                     let retry = had_failed && !failed(self);
                     let st = self.states.entry(n.clone()).or_default();
-                    (st.check, st.files, st.unlisted) = (Check::NotInstalled, files, unlisted);
+                    (st.check, st.files, st.unlisted, st.builds) = (Check::NotInstalled, files, unlisted, None);
                     let idle = st.updating.is_none();
                     // It failed for the missing entry, which an install does not need.
                     if retry && !self.unavailable(&n) {
@@ -3319,6 +3337,24 @@ impl App {
     /// Its files are there, but without an entry in `.build.info`, so it has to be updated before it can be played.
     pub(crate) fn outdated(&self, name: &str) -> bool {
         self.states.get(name).is_some_and(|s| s.unlisted && matches!(s.check, Check::NotInstalled))
+    }
+
+    /// The version an outdated one has, and the newest of its region: another one may have been set since they were found.
+    pub(crate) fn builds(&self, name: &str) -> Option<(&str, &str)> {
+        let (region, old, new) = self.states.get(name)?.builds.as_ref()?;
+        (self.cfg.games.get(name)?.region == *region).then_some((old, new))
+    }
+
+    /// The version of an `outdated` one whose program is the newest already: the official client leaves out such ones too.
+    /// An unfinished update may have written its program before the rest.
+    pub(crate) fn newest(&self, name: &str) -> Option<&str> {
+        let unfinished = self.cfg.downloads.contains_key(name);
+        let (old, new) = self.builds(name).filter(|_| self.outdated(name) && !unfinished)?;
+        (old == new).then_some(new)
+    }
+
+    pub(crate) fn has_update(&self, name: &str) -> bool {
+        self.outdated(name) && self.newest(name).is_none() || matches!(self.states.get(name).map(|s| &s.check), Some(Check::Done(s)) if !s.up_to_date)
     }
 
     /// The set-up games that could be downloaded and are not queued: the paused ones, last started first, then the
