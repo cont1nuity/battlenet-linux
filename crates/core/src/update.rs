@@ -701,12 +701,21 @@ pub(crate) fn holds(path: &Path, ckey: &Key) -> bool {
 
 /// Finds `rel` under `base` ignoring case in each component, so Windows-style duplicates map to one file.
 pub(crate) fn resolve_case(base: &Path, rel: &str) -> PathBuf {
-    let mut cur = base.to_path_buf();
+    resolve_known(&mut HashMap::new(), base, rel)
+}
+
+/// `resolve_case` for the files of one list, which `known` is kept for: Blizzard's lists can spell a folder in two ways, and
+/// before anything is written nothing on the disk tells that it is the same.
+fn resolve_known(known: &mut HashMap<String, PathBuf>, base: &Path, rel: &str) -> PathBuf {
+    let (mut cur, mut key) = (base.to_path_buf(), String::new());
     for comp in rel.split('\\').filter(|c| !c.is_empty()) {
-        let found = std::fs::read_dir(&cur).ok().and_then(|rd| {
-            rd.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().eq_ignore_ascii_case(comp))
-        });
-        cur.push(found.unwrap_or_else(|| comp.into()));
+        key = format!("{key}/{}", comp.to_ascii_lowercase());
+        cur = known.entry(key.clone()).or_insert_with(|| {
+            let found = std::fs::read_dir(&cur).ok().and_then(|rd| {
+                rd.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().eq_ignore_ascii_case(comp))
+            });
+            cur.join(found.unwrap_or_else(|| comp.into()))
+        }).clone();
     }
     cur
 }
@@ -717,7 +726,8 @@ fn stale_files<'a>(inst: &Install, game: &Game, man: &'a InstallManifest, row: &
     let tags = manifest_tag_list(&man.tags);
     let wanted = Wanted::new(&tags, &tag_groups(&row.tags));
     let entries = man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t)));
-    entries.map(|e| (resolve_case(&game_dir, &e.name), e)).filter(|(path, e)| !holds(path, &e.ckey)).collect()
+    let mut known = HashMap::new();
+    entries.map(|e| (resolve_known(&mut known, &game_dir, &e.name), e)).filter(|(path, e)| !holds(path, &e.ckey)).collect()
 }
 
 /// Writes the loose files next to the CASC data.
@@ -766,11 +776,12 @@ pub(crate) async fn install_files(root: &Path, remote: &crate::fresh::Remote, ta
     // One blob per file.
     let mut files: HashMap<Key, Vec<(PathBuf, Key)>> = HashMap::new();
     let mut missing: HashMap<Key, u64> = HashMap::new();
+    let mut known = HashMap::new();
     for e in man.entries.iter().filter(|e| wanted.accepts(|t| man.entry_has_tag(e, t))) {
         let (_, ekeys) = enc.ekeys_for_ckey(&e.ckey).with_context(|| format!("{} not in encoding", e.name))?;
         let ekey = *ekeys.first().context("empty ekey list")?;
         check_cancel(opts)?;
-        let path = resolve_case(root, &e.name);
+        let path = resolve_known(&mut known, root, &e.name);
         if holds(&path, &e.ckey) {
             continue;
         }
@@ -1201,6 +1212,22 @@ mod tests {
         std::fs::write(d.path().join("UTILS/LOCALES/KO.PAK"), "").unwrap();
         assert_eq!(resolve_case(d.path(), "Utils\\locales\\ko.pak"), d.path().join("UTILS/LOCALES/KO.PAK"));
         assert_eq!(resolve_case(d.path(), "new\\File.dll"), d.path().join("new/File.dll"));
+    }
+
+    #[test]
+    fn a_folder_the_file_list_spells_in_two_ways_is_made_once() {
+        let d = tempfile::tempdir().unwrap();
+        let file = |name: &str| [name.as_bytes(), &[0; 17], &3u32.to_be_bytes()].concat();
+        let list = [&b"IN\x01\x10\0\0\0\0\0\x03"[..], &file("Utils\\a.dll"), &file("UTILS\\Locales\\b.pak"), &file("utils\\locales\\c.pak")].concat();
+        let man = InstallManifest::parse(&list).unwrap();
+        let choice = crate::config::InstallChoice { locale: "enUS".into(), speech: None, skip: None, own_folder: false, own: vec![], own_prefix: false, cancelled: false };
+        let game = crate::fresh::new_game("fenris", d.path(), "eu", None, &Default::default(), choice);
+        let inst = Install { root: d.path().into(), info: Default::default() };
+        let row = BuildInfoRow { branch: "eu".into(), active: true, build_key: String::new(), cdn_key: String::new(), install_key: None, cdn_path: String::new(), cdn_hosts: vec![], cdn_servers: vec![], tags: String::new(), version: String::new(), key_ring: None, product: "fenris".into() };
+        let paths = || stale_files(&inst, &game, &man, &row).into_iter().map(|(p, _)| p).collect::<Vec<_>>();
+        assert_eq!(paths(), ["Utils/a.dll", "Utils/Locales/b.pak", "Utils/Locales/c.pak"].map(|p| d.path().join(p)));
+        std::fs::create_dir(d.path().join("UTILS")).unwrap();
+        assert_eq!(paths()[0], d.path().join("UTILS/a.dll"), "one that is there keeps its name");
     }
 
     #[tokio::test]
