@@ -2,7 +2,7 @@
 use crate::controller::{AddForm, App, Check, GameState, InstallRequest, Tab, human_bytes, human_eta, progress_line, speeds, time_left, PRODUCTS};
 use crate::chat::{Link, RowKind};
 use crate::{ChangeLine, DlRow, Fonts, Menu, Motion, Web, ChatMsg, ChatsWindow, FamilyRow, FriendRow, GameRow, HelpItem, LibRow, NewsRow, PanelLicense, PanelRow, ViewVersion, GsVersion, ImportRow, MainWindow, News, AvatarChoice, PackageRow, Social};
-use bnet_core::config::{AfterLaunch, DownloadKind, Launcher, UpdateMode, typed_path};
+use bnet_core::config::{AfterLaunch, DownloadKind, Launcher, StartPage, UpdateMode, typed_path};
 use bnet_core::install::Install;
 use bnet_core::login;
 use bnet_core::social::{Command, Status};
@@ -1495,6 +1495,7 @@ fn load_settings(app: &App, w: &MainWindow, m: &Models) {
     w.set_notify_messages(s.notify_messages);
     w.set_message_sound(s.message_sound);
     w.set_close_to_tray(s.close_to_tray);
+    w.set_start_page(s.start_page as i32);
     w.set_autostart(crate::desktop::autostart_enabled());
     w.set_show_whats_new(s.show_whats_new);
     w.set_check_for_updates(s.check_for_updates);
@@ -1591,6 +1592,12 @@ fn store_settings(app: &mut App, w: &MainWindow) {
     s.notify_messages = w.get_notify_messages();
     s.message_sound = w.get_message_sound();
     s.close_to_tray = w.get_close_to_tray();
+    s.start_page = match w.get_start_page() {
+        1 => StartPage::Installed,
+        2 => StartPage::Favorites,
+        3 => StartPage::Last,
+        _ => StartPage::Mine,
+    };
     // The entry itself is the setting: it is what the desktop reads at login.
     if w.get_autostart() != crate::desktop::autostart_enabled() {
         crate::desktop::set_autostart(w.get_autostart());
@@ -1934,6 +1941,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     }
 
     on!(on_select_game, |a, win, name| {
+        a.reopened = None;
         // A name that is no game leaves the page for the library.
         let before = a.page_product();
         a.selected = a.cfg.games.contains_key(name.as_str()).then(|| name.to_string());
@@ -1942,6 +1950,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         a.follow_version(before, after);
     });
     on!(on_pick_version, |a, win, title| {
+        a.reopened = None;
         let Some(name) = a.selected.clone().filter(|n| a.cfg.games.contains_key(n)) else { return };
         let family = bnet_core::catalog::family_id(&a.cfg.games[&name].product).to_string();
         let before = a.page_product();
@@ -2054,6 +2063,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         a.save();
     });
     on!(on_panel_select, |a, win, product, name| {
+        a.reopened = None;
         let before = a.page_product();
         if name.is_empty() {
             if let Some(n) = a.selected.clone() {
@@ -2982,11 +2992,11 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 a.web_wanted(want);
                 a.embed_tick(want.is_some() && !win.get_overlay_open());
                 a.poll_tray();
-                if let Some(n) = a.selected.clone() {
-                    let product = a.page_product().unwrap_or_default();
-                    let dev = bnet_core::catalog::is_test_realm(&product);
-                    let (tried, running) = a.states.get(&n).map(|s| (if dev { s.dev_lookup_tried } else { s.lookup_tried }, s.running)).unwrap_or_default();
-                    if a.account(&n).is_some_and(|s| s.licenses_for(&product).is_empty()) && !tried && !running {
+                a.remember_game();
+                // Not for the page a launcher in the tray reopened: it would start Wine at login.
+                if let Some(n) = a.selected.clone().filter(|_| a.live && win.window().is_visible()) {
+                    if a.lookup_due() {
+                        let dev = a.page_product().is_some_and(|p| bnet_core::catalog::is_test_realm(&p));
                         if dev {
                             a.states.entry(n.clone()).or_default().dev_lookup_tried = true;
                         }
@@ -3010,6 +3020,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             }
         });
     }
+    app.borrow_mut().open_start_page();
     sync(&app.borrow(), w, &m);
     sync_chat(&app.borrow(), w, &m);
     timer
@@ -3066,17 +3077,19 @@ mod tests {
             std::env::set_var("HOME", &dir);
         }
         std::fs::create_dir_all(dir.join("bnet-client")).unwrap();
-        std::fs::write(bnet_core::config::config_path(), "[settings]\nregion = \"kr\"\nlimit_download = true\ndownload_limit_kbps = 5000\n").unwrap();
+        std::fs::write(bnet_core::config::config_path(), "[settings]\nregion = \"kr\"\nlimit_download = true\ndownload_limit_kbps = 5000\nstart_page = \"favorites\"\n").unwrap();
         slint::platform::set_platform(Box::new(NoScreen(slint::platform::software_renderer::MinimalSoftwareWindow::new(Default::default())))).unwrap();
         let w = MainWindow::new().unwrap();
         let app = Rc::new(RefCell::new(App::new(w.as_weak(), false)));
         let _timer = wire(&w, &app);
+        assert_eq!(app.borrow().lib_filter, 2, "it starts on the favorites");
 
         // The checkbox of the "What's new" window.
         w.set_show_whats_new(false);
         w.invoke_settings_changed();
         let s = app.borrow().cfg.settings.clone();
-        assert_eq!((s.region.as_str(), s.limit_download, s.download_limit_kbps, s.show_whats_new), ("kr", true, 5000, false));
+        assert_eq!((s.region.as_str(), s.limit_download, s.download_limit_kbps, s.show_whats_new, s.start_page), ("kr", true, 5000, false, StartPage::Favorites));
+        app.borrow_mut().lib_filter = 0;
 
         // An error from the friends' panel shows at once, not with the next change elsewhere.
         w.global::<Social>().invoke_add_friend("test".into());
@@ -3108,6 +3121,62 @@ mod tests {
         }
         assert!(free(std::path::Path::new("/")).unwrap().is_some());
         app.borrow_mut().add = None;
+
+        // The launcher starts on what the settings say: a tab, or the game open last while it is still there.
+        {
+            let mut a = app.borrow_mut();
+            a.cfg.games.insert("wow".into(), bnet_core::config::Game { product: "wow".into(), root: dir.join("wow"), ..crate::controller::account_game("eu".into()) });
+            (a.selected, a.virtual_version) = (Some("wow".into()), Some(("wow".into(), "wow_classic".into())));
+            a.remember_game();
+            let saved = || bnet_core::config::Config::load(&bnet_core::config::config_path()).unwrap().settings;
+            assert_eq!(saved().last_game, None, "nothing to write for a start on My Games");
+            (a.cfg.settings.start_page, a.cfg.settings.last_game) = (StartPage::Last, None);
+            a.remember_game();
+            // Back in the library, the game stays the last one.
+            a.selected = None;
+            a.remember_game();
+            a.cfg.settings = saved();
+            let start = |a: &mut App, page| {
+                a.cfg.settings.start_page = page;
+                (a.lib_filter, a.selected, a.virtual_version) = (3, None, None);
+                a.open_start_page();
+                (a.lib_filter, a.page_product())
+            };
+            for (page, shows) in [(StartPage::Mine, (0, None)), (StartPage::Installed, (1, None)), (StartPage::Favorites, (2, None)), (StartPage::Last, (0, Some("wow_classic".into())))] {
+                assert_eq!(start(&mut a, page), shows, "{page:?}");
+            }
+            a.cfg.settings.last_version = Some("gone".into());
+            assert_eq!(start(&mut a, StartPage::Last), (0, Some("wow".into())), "the version is gone");
+            // The lookup of its accounts leaves the chat's own sign-in alone, but does not wait for a region that never answers.
+            use crate::chat::Link;
+            let off = |retrying| Link::Offline { reason: "".into(), retrying };
+            a.selected = None;
+            a.remember_game();
+            for (i, (link, region, waits)) in [(Link::Connecting, "us", true), (Link::Verifying, "us", true), (off(true), "eu", true), (off(true), "us", true), (off(true), "tw", false), (off(false), "eu", false), (Link::Online, "eu", false)].into_iter().enumerate() {
+                (a.chat.link, a.cfg.settings.region) = (link, region.into());
+                assert_eq!(a.lookup_waits(), waits, "case {i}");
+            }
+            // For a page the launcher opened by itself, no sign-in window opens.
+            assert_eq!(start(&mut a, StartPage::Last), (0, Some("wow".into())));
+            let record = login::logs_dir().with_file_name("login-wow.json");
+            std::fs::write(&record, r#"{"saved_at":0,"account_id":"1","region":"EU"}"#).unwrap();
+            (a.chat.link, a.cfg.settings.region) = (Link::Online, "eu".into());
+            assert!(!a.lookup_due());
+            a.selected = None;
+            a.remember_game();
+            a.selected = Some("wow".into());
+            a.remember_game();
+            assert!(a.lookup_due(), "the player opened it");
+            a.social_busy = true;
+            assert!(!a.lookup_due(), "the chat is getting its login");
+            a.social_busy = false;
+            std::fs::remove_file(&record).unwrap();
+            (a.chat.link, a.cfg.settings.region) = (Link::Off, "kr".into());
+            a.cfg.games.remove("wow");
+            assert_eq!(start(&mut a, StartPage::Last), (0, None), "the game is gone");
+            (a.cfg.settings.last_game, a.cfg.settings.last_version, a.cfg.settings.start_page) = (None, None, StartPage::Mine);
+            a.save();
+        }
 
         // The button that says "Updating" pauses, but not with the second click of a double click that started it.
         {
@@ -3201,7 +3270,13 @@ mod tests {
                 a.sender()(crate::controller::Msg::InstallInfo("fenris".into(), Ok((info, vec![("base".into(), 5), ("hires".into(), 5)]))));
                 a.drain();
             }
-            w.invoke_select_game("my-d4".into());
+            // A click opens it, also when it was open.
+            let clicks: [&dyn Fn(); 3] = [&|| w.invoke_pick_version("".into()), &|| w.invoke_panel_select("fenris".into(), "my-d4".into()), &|| w.invoke_select_game("my-d4".into())];
+            for (i, click) in clicks.iter().enumerate() {
+                app.borrow_mut().reopened = Some("my-d4".into());
+                click();
+                assert!(app.borrow().reopened.is_none(), "click {i}");
+            }
             assert_eq!((w.get_inst_locale_index(), w.get_inst_dir().as_str(), w.get_inst_prefix().as_str()), (1, root.to_str().unwrap(), "/shared"));
             assert_eq!((region_code(w.get_inst_region_index()), region_code(w.get_add_region_index())), ("us".to_string(), app.borrow().cfg.settings.region.clone()));
             w.set_inst_region_index(region_index("kr"));

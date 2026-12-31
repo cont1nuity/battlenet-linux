@@ -764,6 +764,7 @@ export component MainWindow inherits Window {
     in-out property <bool> message-sound: true;
     in-out property <bool> close-to-tray;
     in-out property <bool> autostart;
+    in-out property <int> start-page;
     // Parts of the window that can be switched off in the settings.
     in-out property <bool> show-shop: true;
     in-out property <bool> show-news: true;
@@ -1414,6 +1415,8 @@ export component MainWindow inherits Window {
                         Text { text: "Start-up"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
                         CheckBox { text: "Start the launcher when I log in"; checked <=> root.autostart; toggled => { root.settings-changed(); } }
                         Text { text: "It starts in the system tray when there is one, else it opens its window."; color: P.weak; font-size: 12px * Fonts.scale; wrap: word-wrap; }
+                        Text { text: "On startup, view"; color: P.text; font-size: 15px * Fonts.scale; font-weight: 700; }
+                        ComboBox { width: 280px; model: ["My Games", "Installed Games", "Favorites", "Last shown Game"]; current-index <=> root.start-page; selected(v) => { root.settings-changed(); } }
                     }
                 }
                 if root.settings-tab == 1: VerticalLayout {
