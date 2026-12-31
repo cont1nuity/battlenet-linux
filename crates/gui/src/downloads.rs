@@ -260,6 +260,11 @@ pub(crate) fn begun(g: &Game, p: Option<&Partial>) -> bool {
     g.install.as_ref().is_some_and(|c| c.cancelled || p.is_some_and(|p| p.kind == DownloadKind::Install))
 }
 
+/// Whether a download or a deletion of `g` is still to go on, `p`, or its install was cancelled: that is the player's to finish.
+pub(crate) fn pending(g: &Game, p: Option<&Partial>) -> bool {
+    p.is_some() || begun(g, None)
+}
+
 /// Whether the update or repair `p` is left from before `g` was deleted. If the drive is not there, which leaves an empty
 /// folder at most, it goes on later.
 pub(crate) fn outlived(g: &Game, p: &Partial) -> bool {
@@ -381,6 +386,9 @@ mod tests {
         // Older launchers kept the choice after the install was done.
         assert!(begun(&g, Some(&part(DownloadKind::Install, 0))) && !begun(&g, None) && !begun(&g, Some(&part(DownloadKind::Update, 10))));
         assert!(!begun(&crate::controller::account_game("eu".into()), Some(&part(DownloadKind::Install, 10))), "an old version that is brought up to date");
+
+        let cancelled = Game { install: Some(InstallChoice { cancelled: true, ..choice.clone() }), ..g.clone() };
+        assert!(pending(&g, Some(&part(DownloadKind::Update, 10))) && pending(&cancelled, None) && !pending(&g, None));
 
         // An update cannot work without the entry, and the old choice says nothing about the files there now.
         let mut p = Partial { held: true, error: Some("no entry".into()), ..part(DownloadKind::Update, 10) };

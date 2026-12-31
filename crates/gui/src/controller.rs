@@ -55,8 +55,10 @@ pub(crate) enum Msg {
     LookupAgain(String),
     /// The game, whether something of it is in its folder, and whether `.build.info` leaves that out.
     NotInstalled(String, bool, Option<String>),
-    /// The region asked, the version an outdated game has, and the one its update brings.
+    /// The region asked, the version an outdated game has, and the one its update brings. The same twice if it is complete.
     Builds(String, String, String, String),
+    /// `.build.info` lists the game again.
+    Relisted(String),
     /// None if they could not be read.
     InstallSizes(String, Option<bnet_core::fresh::FileSizes>),
     FreeSpace(PathBuf, Option<u64>),
@@ -855,6 +857,7 @@ impl App {
         }
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
         self.states.entry(name.into()).or_default().check = Check::Checking;
+        let pending = dl::pending(&game, self.cfg.downloads.get(name));
         let send = self.sender();
         let name = name.to_string();
         std::thread::spawn(move || {
@@ -863,14 +866,31 @@ impl App {
             let Some(tags) = finished else {
                 let files = inst.as_ref().is_some_and(|i| i.has(&game.product));
                 let waits = inst.filter(|i| i.unlisted().contains(&game.product));
+                let relist = waits.is_some() && !pending;
                 send(Msg::NotInstalled(name.clone(), files, waits.as_ref().map(|i| i.tags_of(&game).unwrap_or_default())));
+                let (Some(i), Ok(rt)) = (waits, tokio::runtime::Builder::new_current_thread().enable_all().build()) else { return };
                 // `.build.info` does not tell its version, but its program does.
-                let old = waits.and_then(|i| launch::find_exe(&i.play_dir(&game.product), &game.product, game.exe.as_deref()).ok()).and_then(|e| crate::icons::exe_version(&e));
-                if let Some(old) = old
-                    && let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                    && let Ok(new) = rt.block_on(update::remote_version(&game.region, &game.product))
-                {
-                    send(Msg::Builds(name, game.region, old, new.versions_name));
+                let old = launch::find_exe(&i.play_dir(&game.product), &game.product, game.exe.as_deref()).ok().and_then(|e| crate::icons::exe_version(&e));
+                let builds = old.and_then(|old| Some((old, rt.block_on(update::remote_version(&game.region, &game.product)).ok()?.versions_name)));
+                let tell = || {
+                    if let Some((old, new)) = builds.clone() {
+                        send(Msg::Builds(name.clone(), game.region.clone(), old, new));
+                    }
+                };
+                if builds.as_ref().is_some_and(|(old, new)| old != new) {
+                    tell();
+                }
+                if relist {
+                    match rt.block_on(update::relist(&game)) {
+                        Ok(update::Relist::Listed) => {
+                            login::note_launcher(&format!("{name}: complete, so .build.info lists it again"));
+                            send(Msg::Relisted(name));
+                        }
+                        // Only now it is known that it needs no update, although its program is the newest.
+                        Ok(update::Relist::InUse) => tell(),
+                        Ok(update::Relist::Incomplete) => {}
+                        Err(e) => login::note_launcher(&format!("{name}: could not see whether it is complete: {e:#}")),
+                    }
                 }
                 return;
             };
@@ -1822,6 +1842,12 @@ impl App {
                         self.save();
                     }
                 }
+                // A download that started meanwhile checks it at its end.
+                Msg::Relisted(n) => {
+                    if self.states.get(&n).is_none_or(|s| s.updating.is_none()) {
+                        self.check(&n);
+                    }
+                }
                 Msg::Executable(n, info) => {
                     if let Some(g) = self.cfg.games.get_mut(&n).filter(|g| g.exe.is_none()) {
                         let settings = self.cfg.game_settings.get_mut(bnet_core::catalog::family_id(&g.product));
@@ -1833,6 +1859,7 @@ impl App {
                 }
                 Msg::UpdateDone(n, r) => {
                     self.forget_modify();
+                    let folder = self.download_folder(&n);
                     let st = self.states.entry(n.clone()).or_default();
                     // The install was cancelled for good. It counts as stopping until its folder is gone.
                     if let Some((game, prefix)) = st.clear.take() {
@@ -1952,6 +1979,15 @@ impl App {
                         self.start_now(&n, kind);
                     }
                     self.pump();
+                    // While it had the folder, no other version there could be listed again.
+                    if !self.states.iter().any(|(o, s)| s.updating.is_some() && self.download_folder(o) == folder) {
+                        let waiting: Vec<String> = self.cfg.games.keys().filter(|o| **o != n && self.outdated(o) && self.download_folder(o) == folder).cloned().collect();
+                        for o in waiting {
+                            self.check(&o);
+                            // Until the check answers it cannot be played.
+                            self.states.entry(o).or_default().check = Check::NotInstalled;
+                        }
+                    }
                 }
                 Msg::Unused(n, found, asked) => {
                     // Versions in one folder share their data, so it is one question.
@@ -2195,7 +2231,10 @@ impl App {
                     }
                 }
                 Msg::Builds(n, region, old, new) => {
-                    if let Some(st) = self.states.get_mut(&n) {
+                    // One for the region set before can come after that for the new one.
+                    if self.cfg.games.get(&n).is_some_and(|g| g.region == region)
+                        && let Some(st) = self.states.get_mut(&n)
+                    {
                         st.builds = Some((region, old, new));
                     }
                 }

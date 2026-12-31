@@ -279,9 +279,9 @@ fn build_jobs(locs: &HashMap<Key, Loc>) -> (Vec<Job>, Vec<Key>) {
     (jobs, loose)
 }
 
-async fn plan(root: &Path, cdn: &CdnClient, (bc, cc, keys): (&BuildConfig, &CdnConfig, &KeyRing), row: &BuildInfoRow, storage: &Storage, opts: &Options, rep: Reporter<'_>) -> Result<Plan> {
+/// What of a build with the tags of `row` is not in the storage, with its size, and how many pieces that build has.
+async fn missing(cdn: &CdnClient, (bc, keys): (&BuildConfig, &KeyRing), row: &BuildInfoRow, storage: &Storage) -> Result<(HashMap<Key, u64>, usize)> {
     let dl_key = bc.download.1.context("build config has no download ekey")?;
-    rep(Event::Log("reading download manifest".into()));
     let dl = DownloadManifest::parse(&fetch_manifest(cdn, &dl_key, keys, Some(storage)).await?)?;
     let tags = manifest_tag_list(&dl.tags);
     let wanted = Wanted::new(&tags, &tag_groups(&row.tags));
@@ -301,6 +301,12 @@ async fn plan(root: &Path, cdn: &CdnClient, (bc, cc, keys): (&BuildConfig, &CdnC
             missing.insert(k, 0);
         }
     }
+    Ok((missing, selected))
+}
+
+async fn plan(root: &Path, cdn: &CdnClient, (bc, cc, keys): (&BuildConfig, &CdnConfig, &KeyRing), row: &BuildInfoRow, storage: &Storage, opts: &Options, rep: Reporter<'_>) -> Result<Plan> {
+    rep(Event::Log("reading download manifest".into()));
+    let (mut missing, mut selected) = missing(cdn, (bc, keys), row, storage).await?;
     rep(Event::Log(format!("{selected} blobs in build, {} missing locally", missing.len())));
     let mut locs = if missing.is_empty() { HashMap::new() } else { locate(&root.join("indices"), cdn, cc, &missing, opts, rep).await? };
     // Some builds keep the patch manifest only under /patch/, not in an archive or as loose data; it is not needed to run.
@@ -443,9 +449,14 @@ impl Drop for FolderLock {
 /// Keeps other launchers and `bnet-client` runs from writing in the game folder `root` until what it gives is dropped.
 pub fn lock_folder(root: &Path) -> Result<FolderLock> {
     let dir = std::fs::File::open(root).with_context(|| format!("opening the game folder {}", root.display()))?;
+    let start = Instant::now();
     // Not every file system can lock.
-    if let Err(std::fs::TryLockError::WouldBlock) = dir.try_lock() {
-        bail!("another launcher or bnet-client is working in {}, wait until it is done", root.display());
+    while let Err(std::fs::TryLockError::WouldBlock) = dir.try_lock() {
+        // `relist` only takes a moment.
+        if start.elapsed() > Duration::from_secs(5) {
+            bail!("another launcher or bnet-client is working in {}, wait until it is done", root.display());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(FolderLock(dir))
 }
@@ -551,6 +562,72 @@ pub async fn update(inst: &Install, game: &Game, opts: &Options, rep: Reporter<'
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Relist {
+    Listed,
+    /// Something is missing, getting that is an update.
+    Incomplete,
+    /// All of it is there, but the official client or a game may use the folder: neither cares about the lock.
+    InUse,
+}
+
+/// Lists `game` in `.build.info` again when all of its newest build is there: the official client leaves out finished
+/// versions too.
+pub async fn relist(game: &Game) -> Result<Relist> {
+    // Each reads all the program files of its version, and they share one `.build.info`.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    relist_build(game, &crate::fresh::fetch_remote(&game.region, &game.product).await?).await
+}
+
+async fn relist_build(game: &Game, remote: &crate::fresh::Remote) -> Result<Relist> {
+    let root = game.root.join(installed_info(&remote.cdn, &remote.cdn_entry, &remote.version).await?.storage);
+    if whole(game, remote, &root).await?.is_none() {
+        return Ok(Relist::Incomplete);
+    }
+    // While a game starts, only Proton is there.
+    let in_use = || agent_running() || game_running(&game.root) || !game_pids(&game.root, &game.root).is_empty();
+    if in_use() {
+        return Ok(Relist::InUse);
+    }
+    let _lock = lock_folder(&game.root)?;
+    // Again, now that nothing else works in the folder: the first look may have taken a while.
+    let Some((inst, tags)) = whole(game, remote, &root).await? else { return Ok(Relist::Incomplete) };
+    if in_use() {
+        return Ok(Relist::InUse);
+    }
+    save_configs(&root, &remote.version, &remote.bc_text, &remote.cc_text)?;
+    // An unfinished row that is still there may name other tags than the ones looked for.
+    let game = Game { modify: Some(tags), ..game.clone() };
+    rewrite_build_info(&inst, &game, &root, &remote.version, &remote.cdn_entry)?;
+    Ok(Relist::Listed)
+}
+
+/// The install with a row for `game`, and its tags, if `.build.info` leaves it out although all of `remote` is there. Only
+/// looks at what is on the disk.
+async fn whole(game: &Game, remote: &crate::fresh::Remote, root: &Path) -> Result<Option<(Install, String)>> {
+    let mut inst = Install::open(&game.root)?;
+    let Some(tags) = inst.tags_of(game).filter(|_| game.modify.is_none() && inst.unlisted().contains(&game.product)) else { return Ok(None) };
+    let (cdn, bc, keys) = (&remote.cdn, &remote.bc, &remote.keys);
+    let storage = Storage::open(&root.join("data"))?;
+    // An older or damaged build lacks these, and they would be downloaded.
+    let stored = |key: Option<Key>| stored_manifest(&storage, &key?, keys);
+    let (Some(files), Some(_)) = (stored(bc.install.1), stored(bc.download.1)) else { return Ok(None) };
+    let files = InstallManifest::parse(&files)?;
+    let tags = crate::fresh::in_region(&tags, &files.tags.iter().map(|t| (t.name.clone(), t.kind)).collect::<Vec<_>>(), &game.region);
+    // The official client leaves that column empty for World of Warcraft.
+    let row = BuildInfoRow { install_key: None, ..crate::fresh::render_row(game, remote, &tags, false) };
+    let (missing, _) = missing(cdn, (bc, keys), &row, &storage).await?;
+    // The patch manifest is not needed to run, and some builds do not have it here.
+    if missing.keys().any(|k| Some(*k) != bc.patch) || !stale_files(&inst, game, &files, &row).is_empty() {
+        return Ok(None);
+    }
+    // One left of an install that broke off can be of another region.
+    inst.info.rows.retain(|r| r.product != game.product);
+    inst.info.rows.push(row);
+    Ok(Some((inst, tags)))
+}
+
 /// What the game's own configuration says. Only that knows where its storage is: a folder that looks like one can be a copy.
 pub(crate) async fn installed_info(cdn: &CdnClient, entry: &CdnEntry, v: &VersionEntry) -> Result<crate::fresh::ProductInfo> {
     match v.product_config {
@@ -570,6 +647,8 @@ fn save_configs(root: &Path, v: &VersionEntry, bc: &str, cc: &str) -> Result<()>
 
 fn rewrite_build_info(inst: &Install, game: &Game, root: &Path, v: &VersionEntry, cdn: &CdnEntry) -> Result<()> {
     let mut info = crate::install::read_build_info(&inst.root)?;
+    // Another version's unfinished install would keep this one from starting; that comes back when it is done.
+    info.rows.retain(|r| !r.build_key.is_empty());
     // An install beside other versions is not listed before it is done.
     if info.product(&game.product).is_none() {
         info.rows.push(inst.row(&game.product)?.clone());
@@ -585,8 +664,6 @@ fn rewrite_build_info(inst: &Install, game: &Game, root: &Path, v: &VersionEntry
     row.cdn_path = cdn.path.clone();
     row.cdn_hosts = cdn.hosts.clone();
     row.cdn_servers = cdn.servers.clone();
-    // Another version's unfinished install would keep this one from starting; that comes back when it is done.
-    info.rows.retain(|r| !r.build_key.is_empty());
     let path = inst.root.join(".build.info");
     // The install folder itself may be read-only (Battle.net installs on NTFS often are), so the backup goes to the storage.
     let _ = std::fs::copy(&path, root.join(".build.info.bnr-bak"));
@@ -864,6 +941,104 @@ mod tests {
         assert_eq!(stored, [key(&one), key(&two)]);
         let all = body.len() as u64;
         assert_eq!(*last.lock().unwrap(), Some((all, all, all, all)));
+    }
+
+    #[tokio::test]
+    async fn a_version_the_official_client_left_out_is_listed_again_when_it_is_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let (data, dir) = (d.path().join("Data/data"), d.path().join("_classic_"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".flavor.info"), "Product Flavor!STRING:0\nwow_classic\n").unwrap();
+        std::fs::write(dir.join("WowClassic.exe"), "new").unwrap();
+        let blob = |content: &[u8]| -> (Key, Vec<u8>) {
+            let b = [b"BLTE\0\0\0\0N", content].concat();
+            (Md5::digest(&b).into(), b)
+        };
+        let tag = b"Windows\0\0\x01\x80EU\0\0\x02\x80US\0\0\x02\x80";
+        let install = blob(&[&b"IN\x01\x10\0\x03\0\0\0\x01"[..], tag, b"WowClassic.exe\0", &Md5::digest("new"), &3u32.to_be_bytes()].concat());
+        let (piece, encoding) = (blob(b"piece"), blob(b"encoding"));
+        let download = blob(&[&b"DL\x01\x10\0\0\0\0\x01\0\x03"[..], &piece.0, &[0, 0, 0, 0, 5, 0], tag].concat());
+        let pair = |(key, _): &(Key, Vec<u8>)| format!("{} {}", "0".repeat(32), hex_key(key));
+        let bc_text = format!("root = {0}\ninstall = {1}\ndownload = {2}\nencoding = {3}\npatch = {0}\n", "0".repeat(32), pair(&install), pair(&download), pair(&encoding));
+        let cc_text = format!("archives = {}\n", "0".repeat(32));
+        let remote = crate::fresh::Remote {
+            version: VersionEntry { region: "eu".into(), build_config: "ab".repeat(16), cdn_config: "cd".repeat(16), key_ring: None, build_id: 2, versions_name: "5.5.4.2".into(), product_config: None },
+            cdn_entry: CdnEntry { name: "eu".into(), path: "tpr/wow".into(), hosts: vec![], servers: vec![], config_path: String::new() },
+            cdn: CdnClient::new(vec!["127.0.0.1:1".into()], "tpr/x".into()),
+            bc: BuildConfig::parse(&bc_text).unwrap(),
+            cc: CdnConfig::parse(&cc_text).unwrap(),
+            bc_text,
+            cc_text,
+            keys: KeyRing::new(),
+        };
+        let choice = crate::config::InstallChoice { locale: "enUS".into(), speech: None, skip: None, own_folder: false, own: vec![], own_prefix: false, cancelled: false };
+        let mut game = crate::fresh::new_game("wow_classic", d.path(), "eu", None, &Default::default(), choice);
+        let other = BuildInfoRow { product: "wow".into(), build_key: "ef".repeat(16), ..crate::fresh::render_row(&game, &remote, "Windows", true) };
+        let listed = |game: &Game, tags| BuildInfoRow { install_key: None, ..crate::fresh::render_row(game, &remote, tags, true) };
+        let rows = || crate::install::read_build_info(d.path()).unwrap().rows;
+        let write = |rows| std::fs::write(d.path().join(".build.info"), bnet_ngdp::buildinfo::BuildInfo { rows }.render()).unwrap();
+        write(vec![other.clone()]);
+        Storage::create(&data, "z:/x/Data/data").unwrap();
+        let add = |blobs: &[&(Key, Vec<u8>)]| {
+            let mut u = Storage::open(&data).unwrap().begin_update().unwrap();
+            blobs.iter().for_each(|(k, b)| u.append(k, b).unwrap());
+            u.commit().unwrap();
+        };
+        // It stays out as long as anything is missing: its languages, the new build, a piece of that, or a program file.
+        assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Incomplete);
+        game.installed_tags = Some("Windows".into());
+        assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Incomplete);
+        let damaged = (install.0, [&install.1[..install.1.len() - 1], b"?"].concat());
+        add(&[&damaged, &download, &encoding, &piece]);
+        assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Incomplete);
+        for lacks in [&download, &encoding, &piece] {
+            std::fs::remove_dir_all(&data).unwrap();
+            Storage::create(&data, "z:/x/Data/data").unwrap();
+            add(&[&install, &download, &encoding, &piece].into_iter().filter(|b| b.0 != lacks.0).collect::<Vec<_>>());
+            assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Incomplete);
+        }
+        add(&[&piece]);
+        std::fs::write(dir.join("WowClassic.exe"), "old").unwrap();
+        assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Incomplete);
+        assert_eq!(rows(), std::slice::from_ref(&other));
+        std::fs::write(dir.join("WowClassic.exe"), "new").unwrap();
+        let picked = Game { modify: Some("Windows HighRes".into()), ..game.clone() };
+        assert_eq!(relist_build(&picked, &remote).await.unwrap(), Relist::Incomplete);
+        // Of a game that starts, only Proton is there at first. It is told apart from one that lacks something.
+        let exe = dir.join("WowClassic.exe");
+        let mut proton = std::process::Command::new("bash").args(["-c", "read _", "proton", exe.to_str().unwrap()]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::InUse);
+        assert!(!game_running(d.path()));
+        std::fs::write(&exe, "old").unwrap();
+        assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Incomplete);
+        std::fs::write(&exe, "new").unwrap();
+        proton.kill().unwrap();
+        proton.wait().unwrap();
+        assert_eq!(rows(), std::slice::from_ref(&other));
+        // It waits for who else works in the folder, and looks again after that.
+        let (lock, exe) = (lock_folder(d.path()).unwrap(), dir.join("WowClassic.exe"));
+        let other_launcher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::write(exe, "old").unwrap();
+            drop(lock);
+        });
+        assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Incomplete);
+        other_launcher.join().unwrap();
+        assert_eq!(rows(), std::slice::from_ref(&other));
+        std::fs::write(dir.join("WowClassic.exe"), "new").unwrap();
+        // A row left of an install that broke off names more than what was looked for.
+        for left in [None, Some(crate::fresh::render_row(&game, &remote, "Windows HighRes", false))] {
+            write(std::iter::once(other.clone()).chain(left).collect());
+            assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Listed);
+            assert_eq!(rows(), [other.clone(), listed(&game, "Windows")]);
+        }
+        assert!(d.path().join("Data/config/ab/ab").join("ab".repeat(16)).is_file());
+        assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Incomplete, "it is listed now");
+        // Another region was set since.
+        write(vec![other.clone(), crate::fresh::render_row(&game, &remote, "Windows EU", false)]);
+        (game.installed_tags, game.region) = (Some("Windows EU".into()), "us".into());
+        assert_eq!(relist_build(&game, &remote).await.unwrap(), Relist::Listed);
+        assert_eq!(rows()[1], listed(&game, "Windows US"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
