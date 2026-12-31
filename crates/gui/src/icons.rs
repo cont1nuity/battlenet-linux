@@ -100,6 +100,25 @@ fn ico_bytes(data: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
+macro_rules! file_version {
+    ($pe:ident, $file:expr) => {{
+        use pelite::$pe::Pe;
+        let info = $file.resources().ok()?.version_info().ok()?;
+        info.translation().iter().find_map(|&lang| info.value(lang, "FileVersion"))
+    }};
+}
+
+/// The version a game program says it has.
+pub(crate) fn exe_version(exe: &Path) -> Option<String> {
+    // All versions are checked at the same time, and each program is some 100 MB in memory.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock();
+    match pelite::PeFile::from_bytes(&std::fs::read(exe).ok()?).ok()? {
+        pelite::PeFile::T64(f) => file_version!(pe64, f),
+        pelite::PeFile::T32(f) => file_version!(pe32, f),
+    }
+}
+
 /// The picture (SVG) of a game that is not installed, from the cache or else from Blizzard's site.
 pub(crate) async fn game_svg(client: &reqwest::Client, product: &str) -> Option<Vec<u8>> {
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
@@ -161,6 +180,7 @@ mod tests {
         for exe in std::env::split_paths(&list) {
             let first = exe_icon(&exe).unwrap_or_else(|| panic!("no icon in {}", exe.display()));
             assert!(first.w >= 32 && first.w == first.h, "{}x{}", first.w, first.h);
+            assert!(exe_version(&exe).is_some(), "no version in {}", exe.display());
             let cached = cache_file(&exe).unwrap();
             assert!(cached.is_file(), "no cache file for {}", exe.display());
             assert_eq!(exe_icon(&exe).unwrap().w, first.w, "cached copy differs");
