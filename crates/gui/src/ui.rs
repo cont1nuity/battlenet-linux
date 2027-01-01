@@ -4096,12 +4096,14 @@ mod tests {
         found(&a.cfg.games["classic"].region, "1.1");
         a.drain();
         assert_eq!(builds(&a), "1.1 \u{2192} 1.2");
-        // Another region has its own newest version.
-        for old in ["1.1", "1.2"] {
-            found("another", old);
-            a.drain();
-            assert_eq!((line(&a).as_str(), builds(&a).as_str(), a.has_update("classic")), (super::UPDATE, "", true));
-        }
+        // Another region has its own newest version, and an answer for the one before can still come after that.
+        let region = std::mem::replace(&mut a.cfg.games.get_mut("classic").unwrap().region, "another".into());
+        assert_eq!((line(&a).as_str(), builds(&a).as_str()), (super::UPDATE, ""));
+        found("another", "1.1");
+        found(&region, "1.2");
+        a.drain();
+        assert_eq!((line(&a).as_str(), builds(&a).as_str(), a.has_update("classic")), (super::UPDATE, "1.1 \u{2192} 1.2", true));
+        a.cfg.games.get_mut("classic").unwrap().region = region;
         // Its program can be the newest already. Only the button says then that there is something to do.
         found(&a.cfg.games["classic"].region, "1.2");
         a.drain();

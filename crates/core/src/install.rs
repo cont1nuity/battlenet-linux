@@ -66,7 +66,7 @@ impl Install {
     }
 
     /// The versions here that `.build.info` does not list with a build: the official client drops those waiting for an
-    /// update, and an interrupted update leaves none. One without its game program was uninstalled.
+    /// update and some finished ones, and an interrupted update leaves none. One without its game program was uninstalled.
     pub fn unlisted(&self) -> Vec<String> {
         let waits = |(dir, p): &(PathBuf, String)| self.info.product(p).is_none_or(|r| r.build_key.is_empty()) && crate::launch::find_exe(dir, p, None).is_ok();
         let mut out: Vec<String> = self.flavors().into_iter().filter(waits).map(|(_, p)| p).collect();

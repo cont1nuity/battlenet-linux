@@ -357,7 +357,7 @@ fn one_of(offered: &[String], locale: &str) -> String {
 }
 
 /// The remembered `tags` for `region`: another one may have been set since.
-fn in_region(tags: &str, manifest: &[(String, u16)], region: &str) -> String {
+pub(crate) fn in_region(tags: &str, manifest: &[(String, u16)], region: &str) -> String {
     let (upper, separator) = (region.to_uppercase(), [' ', ':', '?']);
     let kind = |tag: &str| manifest.iter().find(|(t, _)| t == tag).map(|(_, k)| k);
     let Some(regions) = kind(&upper) else { return tags.to_string() };
@@ -379,7 +379,7 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     line.split_whitespace().nth(3)?.parse::<u64>().ok().map(|k| k * 1024)
 }
 
-fn render_row(game: &Game, remote: &Remote, tags: &str, complete: bool) -> BuildInfoRow {
+pub(crate) fn render_row(game: &Game, remote: &Remote, tags: &str, complete: bool) -> BuildInfoRow {
     BuildInfoRow {
         branch: game.region.to_lowercase(),
         active: true,
