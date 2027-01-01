@@ -379,7 +379,7 @@ async fn main() -> Result<()> {
             if let Err(e) = tokio::task::block_in_place(|| login::set_region(g, n)) {
                 eprintln!("could not set the region the game signs in at ({e:#})");
             }
-            let status = launch::start(g, &args, None)?.wait()?;
+            let status = launch::start(g, None, &args, None)?.wait()?;
             if !status.success() {
                 bail!("game exited with {status}");
             }

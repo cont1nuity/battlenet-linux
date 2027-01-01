@@ -9,9 +9,9 @@ use bnet_core::{launch, login};
 use crate::chat::Chats;
 use crate::downloads::{self as dl, World};
 use crate::problem::{self, explain};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,16 +35,18 @@ pub(crate) enum Msg {
     New(String, Vec<String>),
     /// The folder of a cancelled install could not be emptied.
     ClearFailed(String),
-    Started,
+    Started(String, Option<String>),
+    /// A start waits until the game started before it in the same prefix has signed in.
+    Waits(String, Option<String>),
     /// What Blizzard says about a game that has no executable yet.
     Executable(String, bnet_core::fresh::ProductInfo),
     /// Another start of the launcher asked for this one's window.
     ShowWindow,
     /// Games that run and that the launcher did not start.
-    Running(Vec<String>),
-    Exited(String, Result<(), String>),
+    Running(Vec<(String, Option<String>)>),
+    Exited(String, Option<String>, Result<(), String>),
     /// The game was to be closed before any program of it ran.
-    NotStopped(String),
+    NotStopped(String, Option<String>),
     LoginDone(String, Result<(), String>),
     WindowFailed(String),
     /// The user closed the login window.
@@ -137,7 +139,8 @@ pub(crate) struct GameState {
     pub(crate) flow: Flow,
     /// Bytes received and written so far, for the speeds.
     pub(crate) samples: VecDeque<(Instant, u64, u64)>,
-    pub(crate) running: bool,
+    /// One for each game account it runs with.
+    pub(crate) copies: Vec<GameCopy>,
     /// Current WoW license, once the helper has read it.
     pub(crate) account: Option<Option<String>>,
     pub(crate) account_busy: bool,
@@ -146,7 +149,6 @@ pub(crate) struct GameState {
     /// Asking the game service for the BattleTag and the license list.
     pub(crate) lookup_busy: bool,
     pub(crate) lookup_tried: bool,
-    pub(crate) stopping: bool,
     /// When its download started, so the scheduler knows which is the newest.
     pub(crate) started: Option<Instant>,
     /// When its download last began or ended: the main button does something else since.
@@ -539,9 +541,27 @@ pub(crate) fn human_bytes(b: f64) -> String {
     if i == 0 { format!("{v:.0} {}", U[i]) } else { format!("{v:.1} {}", U[i]) }
 }
 
-#[derive(Clone, Copy)]
+/// A running copy of a game.
+#[derive(Default)]
+pub(crate) struct GameCopy {
+    /// The game account the launcher started it with, or `launch::NO_ACCOUNT`. None when something else started it.
+    pub(crate) started_as: Option<String>,
+    /// The one it is taken to play with: None is the one picked, until another one is.
+    pub(crate) account: Option<String>,
+    pub(crate) stopping: bool,
+    /// It waits for its login, or for another start.
+    pub(crate) waiting: bool,
+    /// It waits for another start.
+    pub(crate) behind: bool,
+    /// When it was found running.
+    pub(crate) found: Option<Instant>,
+    /// Set by closing it: a start that still waits is not made.
+    pub(crate) called_off: Arc<AtomicBool>,
+}
+
 pub(crate) enum Wanted {
-    Play,
+    /// With this game account.
+    Play(Option<String>),
     Lookup,
 }
 
@@ -795,11 +815,13 @@ impl App {
     /// not on this thread.
     fn find_running(&mut self) {
         self.running_looked = Some(Instant::now());
-        let idle = self.cfg.games.iter().filter(|(n, _)| !self.states.get(*n).is_some_and(|s| s.running));
-        let idle: BTreeMap<String, Game> = idle.map(|(n, g)| (n.clone(), g.clone())).collect();
+        let games = self.cfg.games.clone();
+        let known: Vec<_> = self.states.iter().flat_map(|(n, s)| s.copies.iter().map(|c| (n.clone(), c.started_as.clone()))).collect();
         let send = self.sender();
         self.running_look = Some(std::thread::spawn(move || {
-            let found = launch::running(&idle);
+            let mut found = launch::running(&games);
+            // One of those can have ended meanwhile.
+            found.retain(|f| !known.contains(f));
             if !found.is_empty() {
                 send(Msg::Running(found));
             }
@@ -807,17 +829,41 @@ impl App {
     }
 
     /// Shows a game as running that the launcher did not start, until it has ended.
-    fn found_running(&mut self, name: String) {
+    fn found_running(&mut self, name: String, account: Option<String>) {
         let Some(game) = self.cfg.games.get(&name).cloned() else { return };
         let st = self.states.entry(name.clone()).or_default();
-        if std::mem::replace(&mut st.running, true) {
+        if st.copies.iter().any(|c| c.started_as == account) {
             return;
         }
+        let known = account.clone().filter(|a| a != launch::NO_ACCOUNT);
+        st.copies.push(GameCopy { started_as: account.clone(), account: known, found: Some(Instant::now()), ..Default::default() });
+        self.button_switched(&name, &account);
         let send = self.sender();
         std::thread::spawn(move || {
-            let r = launch::wait(&game, None, GAME_GONE).map_err(|e| e.to_string());
-            send(Msg::Exited(name, r));
+            // It may not have signed in yet: the launcher can have been opened again right after the start.
+            let lock = launch::start_turn(&game);
+            let turn = if launch::signed_in(&game, account.as_deref()) { None } else { lock.try_lock().ok() };
+            let r = launch::wait(&game, account.as_deref(), None, GAME_GONE, turn).map_err(|e| e.to_string());
+            send(Msg::Exited(name, account, r));
         });
+    }
+
+    /// The running copy the game's page is about: the one the launcher started with the picked game account, any of its
+    /// own while none is picked.
+    pub(crate) fn copy(&self, name: &str) -> Option<&GameCopy> {
+        let copies = self.states.get(name).map(|s| &s.copies).filter(|c| !c.is_empty())?;
+        let picked = self.account(name).and_then(|s| s.choice(&self.cfg.games.get(name)?.product));
+        copies.iter().filter(|c| c.started_as.is_some()).filter(|c| picked.is_none() || c.account.is_none() || c.account == picked).min_by_key(|c| (c.started_as != picked, c.stopping))
+    }
+
+    /// The running copy that something else started. Nobody knows its account, so the game can be started beside it.
+    pub(crate) fn outside(&self, name: &str) -> Option<&GameCopy> {
+        self.states.get(name)?.copies.iter().find(|c| c.started_as.is_none())
+    }
+
+    /// The running copy a click closes that is not made on the game's page: that one, else any other.
+    pub(crate) fn copy_to_close(&self, name: &str) -> Option<&GameCopy> {
+        self.copy(name).filter(|c| !c.stopping).or_else(|| self.states.get(name)?.copies.iter().find(|c| !c.stopping))
     }
 
     pub(crate) fn sender(&self) -> impl Fn(Msg) + Send + Sync + 'static + use<> {
@@ -950,7 +996,7 @@ impl App {
 
     pub(crate) fn play(&mut self, name: &str) {
         // The click can be for what a button said before a start from the tray.
-        if self.states.get(name).is_some_and(|s| s.running) || self.refused(name) {
+        if self.copy(name).is_some() || self.refused(name) {
             return;
         }
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
@@ -958,7 +1004,11 @@ impl App {
         if self.folder_downloading(name) {
             return;
         }
-        self.states.entry(name.into()).or_default().running = true;
+        let st = self.states.entry(name.into()).or_default();
+        let account = login::account_login(&game, name).and_then(|s| s.license_for(&game.product, st.account.clone().flatten().as_deref()));
+        let started_as = Some(account.clone().unwrap_or_else(|| launch::NO_ACCOUNT.into()));
+        st.copies.push(GameCopy { started_as: started_as.clone(), account, waiting: true, ..Default::default() });
+        st.switched = Some(Instant::now());
         let family = bnet_core::catalog::family_id(&game.product).to_string();
         if self.cfg.settings.last_played.insert(family, name.into()).is_none_or(|before| before != name) {
             self.save();
@@ -970,21 +1020,38 @@ impl App {
         let online = game.uses_launcher_login() && self.chat_makes_login(&game);
         if let (true, Ok(key)) = (online, login::launch_key(&game)) {
             let title = bnet_core::bgs::program_code(&key);
-            self.token_wait.push((name.to_string(), title, Instant::now(), Wanted::Play));
+            self.token_wait.push((name.to_string(), title, Instant::now(), Wanted::Play(started_as)));
             self.chat_send(social::Command::GameToken { title });
             return;
         }
-        self.launch(name, None);
+        self.launch(name, started_as, None);
     }
 
     /// Starts the game, with a login token the chat connection just made or, without one, a new sign-in for it.
-    fn launch(&mut self, name: &str, minted: Option<social::Secret>) {
+    fn launch(&mut self, name: &str, account: Option<String>, minted: Option<social::Secret>) {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
+        let Some(copy) = self.states.get(name).and_then(|s| s.copies.iter().find(|c| c.started_as == account)) else { return };
+        let called_off = copy.called_off.clone();
         let log_path = login::logs_dir().join(format!("{name}.log"));
         let send = Arc::new(self.sender());
         let name = name.to_string();
         std::thread::spawn(move || {
+            let lock = launch::start_turn(&game);
+            let mut told = false;
+            let turn = loop {
+                match lock.try_lock() {
+                    Err(std::sync::TryLockError::WouldBlock) if !called_off.load(Ordering::Relaxed) => {
+                        if !std::mem::replace(&mut told, true) {
+                            send(Msg::Waits(name.clone(), account.clone()));
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                    turn => break turn.ok(),
+                }
+            };
             let fresh = match &minted {
+                _ if called_off.load(Ordering::Relaxed) => return send(Msg::Exited(name, account, Ok(()))),
                 Some(t) => login::store_minted_game_login(&game, &name, t.expose()).map(|_| true),
                 None => login::prepare_launch(&game, &name),
             };
@@ -993,18 +1060,25 @@ impl App {
                 false
             });
             // Else the game could sign in where another version of it did, or with that one's game account.
-            if let Err(e) = login::keep_versions_apart(&game, &name, stored) {
+            if let Err(e) = login::keep_versions_apart(&game, &name, account.as_deref().filter(|a| *a != launch::NO_ACCOUNT), stored) {
                 login::note_launcher(&format!("{name}: the region or game account was not set: {e:#}"));
+                // It would play where the running one does, or with its account.
+                if login::version_running(&game) {
+                    return send(Msg::Exited(name, account, Err("the region or game account could not be set while the game runs".into())));
+                }
             }
-            match launch::start(&game, &[], Some(&log_path)) {
+            if called_off.load(Ordering::Relaxed) {
+                return send(Msg::Exited(name, account, Ok(())));
+            }
+            match launch::start(&game, account.as_deref(), &[], Some(&log_path)) {
                 Ok(mut c) => {
-                    send(Msg::Started);
-                    let r = launch::wait(&game, Some(&mut c), GAME_GONE).map_err(|e| e.to_string());
-                    send(Msg::Exited(name, r));
+                    send(Msg::Started(name.clone(), account.clone()));
+                    let r = launch::wait(&game, account.as_deref(), Some(&mut c), GAME_GONE, turn).map_err(|e| e.to_string());
+                    send(Msg::Exited(name, account, r));
                     // Proton may outlive the game; it is still ours to collect when it ends.
                     let _ = c.wait();
                 }
-                Err(e) => send(Msg::Exited(name, Err(format!("{e:#}")))),
+                Err(e) => send(Msg::Exited(name, account, Err(format!("{e:#}")))),
             }
         });
     }
@@ -1146,13 +1220,47 @@ impl App {
         }
     }
 
-    pub(crate) fn stop_game(&mut self, name: &str) {
+    /// A click on "Close Game" on the game's page: closes the copy it is about.
+    pub(crate) fn close_clicked(&mut self, name: &str) {
+        if !self.just_switched(name)
+            && let Some(account) = self.copy(name).map(|c| c.started_as.clone())
+        {
+            self.stop_game(name, account);
+        }
+    }
+
+    /// A click on the "Close Game" beside "Play": closes the copy that something else started. The button may have come
+    /// up just before, under a click that was meant for something else.
+    pub(crate) fn close_outside(&mut self, name: &str) {
+        if !self.just_switched(name) && self.outside(name).is_some_and(|c| c.found.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))) {
+            self.stop_game(name, None);
+        }
+    }
+
+    /// Notes that the main button changes with the copy started with `account`, unless the page is about another one.
+    fn button_switched(&mut self, name: &str, account: &Option<String>) {
+        if self.copy(name).is_some_and(|c| c.started_as == *account)
+            && let Some(st) = self.states.get_mut(name)
+        {
+            st.switched = Some(Instant::now());
+        }
+    }
+
+    /// The main button said something else just before: a click now is the second of a double click, or meant for that.
+    fn just_switched(&self, name: &str) -> bool {
+        self.states.get(name).and_then(|s| s.switched).is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+    }
+
+    /// Closes the copy of a game that was started with `account`, unless it is being closed or has ended.
+    pub(crate) fn stop_game(&mut self, name: &str, account: Option<String>) {
         let Some(game) = self.cfg.games.get(name).cloned() else { return };
-        self.states.entry(name.into()).or_default().stopping = true;
+        let Some(copy) = self.states.get_mut(name).and_then(|s| s.copies.iter_mut().find(|c| c.started_as == account && !c.stopping)) else { return };
+        copy.stopping = true;
+        copy.called_off.store(true, Ordering::Relaxed);
         let (send, name) = (self.sender(), name.to_string());
         std::thread::spawn(move || {
-            if !launch::stop_game(&game, Duration::from_secs(8)).unwrap_or_default() {
-                send(Msg::NotStopped(name));
+            if !launch::stop_game(&game, account.as_deref(), Duration::from_secs(8)).unwrap_or_default() {
+                send(Msg::NotStopped(name, account));
             }
         });
     }
@@ -1170,7 +1278,7 @@ impl App {
     }
 
     fn in_game(&self) -> bool {
-        self.states.values().any(|s| s.running) || self.cfg.games.values().any(launch::game_running_for)
+        self.states.values().any(|s| !s.copies.is_empty()) || self.cfg.games.values().any(launch::game_running_for)
     }
 
     /// Acts on what the tray asked for and keeps its menu current. `true`: a game was to start, which the buttons have to show.
@@ -1214,7 +1322,7 @@ impl App {
     /// Starts a favorite game from the tray: the same thing the Play button would do.
     fn tray_play(&mut self, name: &str) {
         let Some(st) = self.states.get(name) else { return };
-        if st.running || st.updating.is_some() || (matches!(st.check, Check::NotInstalled) && !self.outdated(name)) || self.folder_downloading(name) {
+        if self.copy(name).is_some() || st.updating.is_some() || (matches!(st.check, Check::NotInstalled) && !self.outdated(name)) || self.folder_downloading(name) {
             return;
         }
         match self.download_kind(name) {
@@ -1704,7 +1812,7 @@ impl App {
         if bnet_core::catalog::is_test_realm(&product) {
             return false;
         }
-        let (tried, running) = self.states.get(n).map(|s| (s.lookup_tried, s.running)).unwrap_or_default();
+        let (tried, running) = self.states.get(n).map(|s| (s.lookup_tried, !s.copies.is_empty())).unwrap_or_default();
         !tried && !running && self.reopened.is_none() && !self.lookup_waits() && self.account(n).is_some_and(|s| s.licenses_for(&product).is_empty())
     }
 
@@ -1731,14 +1839,14 @@ impl App {
     /// The chat connection made the game's login token (or did not in time): carry on with what was waiting for it.
     fn token_ready(&mut self, name: &str, wanted: Wanted, minted: Option<social::Secret>) {
         match wanted {
-            Wanted::Play => self.launch(name, minted),
+            Wanted::Play(account) => self.launch(name, account, minted),
             Wanted::Lookup => {
                 let Some(game) = self.cfg.games.get(name).cloned() else { return };
                 let send = self.sender();
                 let name = name.to_string();
                 std::thread::spawn(move || {
                     if let Some(t) = &minted {
-                        let _ = login::store_minted_game_login(&game, &name, t.expose());
+                        let _ = login::store_for_lookup(&game, &name, t.expose());
                     }
                     let running = login::version_running(&game);
                     let r = login::lookup_account(&game, &name).map(|_| ()).map_err(|e| format!("{e:#}"));
@@ -1776,6 +1884,10 @@ impl App {
         let st = self.states.entry(name.into()).or_default();
         st.account_busy = true;
         let current = st.account.clone().flatten();
+        // A running copy nobody knows the account of plays with the one shown so far, not with the one picked now.
+        let shown = login::account_login(&game, name).and_then(|s| s.license_for(product, current.as_deref())).unwrap_or_default();
+        let same = self.states.iter_mut().filter(|(n, _)| self.cfg.games.get(*n).is_some_and(|g| g.product == product));
+        same.flat_map(|(_, s)| &mut s.copies).filter(|c| c.started_as.is_some() && c.account.is_none()).for_each(|c| c.account = Some(shown.clone()));
         let send = self.sender();
         let (name, product, account) = (name.to_string(), product.to_string(), account.to_string());
         std::thread::spawn(move || {
@@ -1827,7 +1939,7 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             any = true;
             match m {
-                Msg::Running(names) => names.into_iter().for_each(|n| self.found_running(n)),
+                Msg::Running(names) => names.into_iter().for_each(|(n, a)| self.found_running(n, a)),
                 Msg::ShowWindow => self.show_window(),
                 Msg::Status(n, r, tags) => {
                     // Asked before the game was deleted.
@@ -2067,17 +2179,28 @@ impl App {
                     }
                     self.unused_ask = asks;
                 }
-                Msg::Started => match self.cfg.settings.after_launch {
-                    AfterLaunch::Keep => {}
-                    AfterLaunch::Minimize => {
-                        if let Some(w) = self.win.upgrade() {
-                            slint::ComponentHandle::window(&w).set_minimized(true);
+                Msg::Waits(n, account) => {
+                    self.button_switched(&n, &account);
+                    self.states.entry(n).or_default().copies.iter_mut().filter(|c| c.started_as == account).for_each(|c| c.behind = true);
+                }
+                Msg::Started(n, account) => {
+                    // Closed too late to call it off: it can be closed once it runs.
+                    let copies = &mut self.states.entry(n).or_default().copies;
+                    copies.iter_mut().filter(|c| c.started_as == account).for_each(|c| (c.waiting, c.behind, c.stopping) = (false, false, false));
+                    match self.cfg.settings.after_launch {
+                        AfterLaunch::Keep => {}
+                        AfterLaunch::Minimize => {
+                            if let Some(w) = self.win.upgrade() {
+                                slint::ComponentHandle::window(&w).set_minimized(true);
+                            }
+                        }
+                        // Not while another start waits: it would never be made.
+                        AfterLaunch::Close if self.states.values().flat_map(|s| &s.copies).any(|c| c.waiting) => {}
+                        AfterLaunch::Close => {
+                            let _ = slint::quit_event_loop();
                         }
                     }
-                    AfterLaunch::Close => {
-                        let _ = slint::quit_event_loop();
-                    }
-                },
+                }
                 Msg::LoginDone(n, r) => match r {
                     // The account's own login: no game is involved.
                     Ok(()) if n.is_empty() => {
@@ -2418,7 +2541,9 @@ impl App {
                                 self.gifts_busy = false;
                             }
                         } else {
-                            for (name, _, _, wanted) in take_where(&mut self.token_wait, |w| w.1 == *title) {
+                            // A token is good for one sign-in, so only for the one that waits longest.
+                            if let Some(i) = self.token_wait.iter().position(|w| w.1 == *title) {
+                                let (name, _, _, wanted) = self.token_wait.remove(i);
                                 self.token_ready(&name, wanted, token.as_ref().ok().cloned());
                             }
                         }
@@ -2461,11 +2586,14 @@ impl App {
                     }
                 }
                 // It can be closed once it runs.
-                Msg::NotStopped(n) => self.states.entry(n).or_default().stopping = false,
-                Msg::Exited(n, r) => {
-                    let st = self.states.entry(n).or_default();
-                    st.running = false;
-                    st.stopping = false;
+                Msg::NotStopped(n, account) => {
+                    // One that still waits is called off and about to go.
+                    let copies = &mut self.states.entry(n).or_default().copies;
+                    copies.iter_mut().filter(|c| c.started_as == account && !c.waiting).for_each(|c| c.stopping = false);
+                }
+                Msg::Exited(n, account, r) => {
+                    self.button_switched(&n, &account);
+                    self.states.entry(n).or_default().copies.retain(|c| c.started_as != account);
                     if let Err(e) = r {
                         self.error = Some(explain("The game could not be started", &e));
                     }
@@ -3079,8 +3207,8 @@ impl App {
         if let Some(s) = self.states.remove(name) {
             if s.updating.is_some() {
                 self.states.insert(name.into(), s);
-            } else if s.running {
-                self.states.insert(name.into(), GameState { running: true, stopping: s.stopping, ..Default::default() });
+            } else if !s.copies.is_empty() {
+                self.states.insert(name.into(), GameState { copies: s.copies, ..Default::default() });
             }
         }
         if self.selected.as_deref() == Some(name) {
@@ -3456,7 +3584,7 @@ impl App {
 
     /// Some game runs, as far as the queue knows.
     fn game_runs(&self) -> bool {
-        !self.playing_found.is_empty() || self.states.values().any(|s| s.running)
+        !self.playing_found.is_empty() || self.states.values().any(|s| !s.copies.is_empty())
     }
 
     /// Start now outlasts "pause while playing" only when pressed during a game, so the first game to start ends it.
@@ -3546,9 +3674,9 @@ impl App {
 
     /// What a click on the game's main button does: pauses its download, starts one, or plays.
     pub(crate) fn main_action(&mut self, name: &str) {
+        let switched = self.just_switched(name);
         let st = self.states.entry(name.into()).or_default();
-        // The second click of a double click, or one meant for what the button said just before.
-        if st.cancelling || st.switched.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        if st.cancelling || switched {
             return;
         }
         if st.updating.is_some() {
@@ -3582,7 +3710,7 @@ impl App {
 
     /// Folders a game runs in, whoever started it.
     fn playing_folders(&self) -> Vec<PathBuf> {
-        let started = self.states.iter().filter(|(_, s)| s.running).filter_map(|(n, _)| self.download_folder(n));
+        let started = self.states.iter().filter(|(_, s)| !s.copies.is_empty()).filter_map(|(n, _)| self.download_folder(n));
         started.chain(self.playing_found.iter().cloned()).collect()
     }
 

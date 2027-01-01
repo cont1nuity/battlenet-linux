@@ -97,6 +97,8 @@ export struct PanelRow {
     logo: image,
     label: string,
     hover-label: string,
+    // the button that closes a copy something else started, empty when there is none
+    outside-label: string,
     enabled: bool,
     version-text: string,
     version-warn: bool,
@@ -163,9 +165,13 @@ export struct LibRow {
     // what the button on the card says, whether it can be clicked, and the game it is for
     quick: string,
     quick-on: bool,
+    // what a second button says about the game that runs, while the first one can start it once more
+    quick-running: string,
     // what it says after a click while the game runs, for a second one that closes it; empty: it cannot be closed
     quick-close: string,
     quick-name: string,
+    // the game account of the copy it closes
+    quick-copy: string,
 }
 
 /// An article of a game's news.
@@ -213,6 +219,7 @@ component GamePanel inherits FadeIn {
     callback pick();
     callback cog(length, length);
     callback upgrade();
+    callback close-outside();
     background: #14171d;
     border-radius: root.highlight ? 4px : 0px;
     clip: true;
@@ -221,6 +228,8 @@ component GamePanel inherits FadeIn {
     // the logo gives way when the tile is short
     property <length> logo-h: max(48px, min((root.width - 80px) * 0.955, root.height - 250px));
     FadeImage { x: (parent.width - self.width) / 2; y: 14px; width: root.logo-h / 0.955; height: root.logo-h; source: root.p.logo; fit: contain; }
+    // A short tile with the account box and the second button has no room for the texts: Play would be cut off.
+    property <bool> tight: root.p.outside-label != "" && root.p.license-visible && root.show-account && root.height < 220px;
     // a click on the artwork makes this the version on the page
     TouchArea { enabled: !root.main; mouse-cursor: MouseCursor.pointer; clicked => { root.pick(); } }
     if !root.main: VerticalLayout {
@@ -238,9 +247,11 @@ component GamePanel inherits FadeIn {
             }
             Text { text: root.p.notice; color: P.warn; font-size: 13px * Fonts.scale; vertical-alignment: center; }
         }
-        if root.p.gametime != "": Text { text: root.p.gametime; color: P.weak; font-size: 12px * Fonts.scale; }
-        Text { text: root.p.title; color: P.text; font-size: 16px * Fonts.scale; font-weight: 700; overflow: elide; }
+        if root.p.gametime != "" && !root.tight: Text { text: root.p.gametime; color: P.weak; font-size: 12px * Fonts.scale; }
+        if !root.tight: Text { text: root.p.title; color: P.text; font-size: 16px * Fonts.scale; font-weight: 700; overflow: elide; }
         if root.p.license-visible && root.show-account: UpCombo { kind: "plicenses"; arg: root.p.product; menu-height: root.p.license-count * 32px + 10px; current-value: root.p.license; enabled: root.p.license-enabled; }
+        // Above the main button, which stays where it is when this one comes and goes.
+        if root.p.outside-label != "": Btn { height: 36px; text: root.p.outside-label; danger: true; enabled: root.p.outside-label == "Close Game"; clicked => { root.close-outside(); } }
         HorizontalLayout {
             spacing: 2px; height: 50px;
             Btn {
@@ -387,6 +398,49 @@ component LibTab inherits Rectangle {
     ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
 }
 
+/// A button on a game's card. While the game runs it takes two clicks to close it.
+component CardButton inherits Rectangle {
+    in property <LibRow> game;
+    in property <string> text;
+    in property <bool> on;
+    // what it says after the first click, for the second one; empty: it closes nothing
+    in property <string> close;
+    in property <length> space;
+    out property <bool> has-hover: quick-ta.has-hover;
+    callback clicked();
+    callback stop();
+    border-radius: 3px;
+    // It does not shrink under the mouse after the click: the second one of a double click would open the page.
+    property <length> clicked-width;
+    // the running game the first click was for; the second one closes it
+    property <string> asked;
+    property <string> product: root.game.product;
+    changed product => { self.asked = ""; }
+    property <bool> closes: root.close != "" && self.asked == root.game.quick-name + "/" + root.game.quick-copy;
+    width: min(root.space, max(self.clicked-width, quick-full.preferred-width + 20px)); height: 28px * Fonts.scale;
+    background: self.closes ? (quick-ta.has-hover ? #d9626a : #c94b53) : !root.on ? #1b202a : quick-ta.has-hover ? P.accent-hover : P.accent;
+    // The same text at full size, unseen: its width says how far the shown text has to shrink to fit.
+    quick-full := Text { text: parent.closes ? root.close : root.text; font-size: 13px * Fonts.scale; font-weight: 700; opacity: 0; x: 0; y: 0; width: self.preferred-width; }
+    Text {
+        x: 10px; width: parent.width - 20px; height: 100%; text: quick-full.text; color: parent.closes || root.on ? white : P.weak; font-weight: 700; overflow: elide; vertical-alignment: center;
+        font-size: 13px * Fonts.scale * min(1, self.width / quick-full.preferred-width);
+    }
+    quick-ta := TouchArea {
+        mouse-cursor: root.on || root.close != "" ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            parent.clicked-width = parent.width;
+            if parent.closes { parent.asked = ""; root.stop(); }
+            else if root.close != "" { parent.asked = root.game.quick-name + "/" + root.game.quick-copy; }
+            // meant for the game, which has ended since: it does not start again
+            else if parent.asked != "" { parent.asked = ""; }
+            else if root.on { root.clicked(); }
+        }
+        // The second click of one that started the game asks for nothing.
+        double-clicked => { parent.asked = ""; }
+        changed has-hover => { if !self.has-hover { parent.clicked-width = 0; parent.asked = ""; } }
+    }
+}
+
 /// One game of the library.
 component LibCard inherits Rectangle {
     in property <LibRow> game;
@@ -455,38 +509,20 @@ component LibCard inherits Rectangle {
         Text { text: root.game.favorite ? "★" : "☆"; color: root.game.favorite ? P.warn : white; font-size: 16px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
         star-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.star(); } }
     }
-    Rectangle {
-        x: body.x + 8px; y: body.y + 250px - self.height - 8px; border-radius: 3px;
-        // It does not shrink under the mouse after the click: the second one of a double click would open the page.
-        property <length> clicked-width;
-        // the running game the first click was for; the second one closes it
-        property <string> asked;
-        property <string> product: root.game.product;
-        changed product => { self.asked = ""; }
-        property <bool> closes: root.game.quick-close != "" && self.asked == root.game.quick-name;
-        width: min(parent.width - 16px, max(self.clicked-width, quick-full.preferred-width + 20px)); height: 28px * Fonts.scale;
-        visible: !root.drag-active && (quick-ta.has-hover || ta.has-hover);
-        background: self.closes ? (quick-ta.has-hover ? #d9626a : #c94b53) : !root.game.quick-on ? #1b202a : quick-ta.has-hover ? P.accent-hover : P.accent;
-        // The same text at full size, unseen: its width says how far the shown text has to shrink to fit.
-        quick-full := Text { text: parent.closes ? root.game.quick-close : root.game.quick; font-size: 13px * Fonts.scale; font-weight: 700; opacity: 0; x: 0; y: 0; width: self.preferred-width; }
-        Text {
-            x: 10px; width: parent.width - 20px; height: 100%; text: quick-full.text; color: parent.closes || root.game.quick-on ? white : P.weak; font-weight: 700; overflow: elide; vertical-alignment: center;
-            font-size: 13px * Fonts.scale * min(1, self.width / quick-full.preferred-width);
-        }
-        quick-ta := TouchArea {
-            mouse-cursor: root.game.quick-on || root.game.quick-close != "" ? MouseCursor.pointer : MouseCursor.default;
-            clicked => {
-                parent.clicked-width = parent.width;
-                if parent.closes { parent.asked = ""; root.quick-stop(); }
-                else if root.game.quick-close != "" { parent.asked = root.game.quick-name; }
-                // meant for the game, which has ended since: it does not start again
-                else if parent.asked != "" { parent.asked = ""; }
-                else if root.game.quick-on { root.quick(); }
-            }
-            // The second click of one that started the game asks for nothing.
-            double-clicked => { parent.asked = ""; }
-            changed has-hover => { if !self.has-hover { parent.clicked-width = 0; parent.asked = ""; } }
-        }
+    // The one below is where the mouse is after a start, which takes the other one away.
+    property <bool> both: root.game.quick-running != "";
+    lower := CardButton {
+        x: body.x + 8px; y: body.y + 250px - self.height - 8px; space: root.width - 16px;
+        visible: !root.drag-active && (self.has-hover || upper.has-hover || ta.has-hover);
+        game: root.game; text: root.game.quick; on: root.game.quick-on; close: root.both ? "" : root.game.quick-close;
+        clicked => { root.quick(); }
+        stop => { root.quick-stop(); }
+    }
+    upper := CardButton {
+        x: lower.x; y: lower.y - self.height - 6px; space: lower.space;
+        visible: root.both && lower.visible;
+        game: root.game; text: root.game.quick-running; close: root.game.quick-close;
+        stop => { root.quick-stop(); }
     }
 }
 
@@ -708,7 +744,7 @@ export component MainWindow inherits Window {
     callback install-product(string);
     callback set-lib-filter(int);
     callback quick-start(string);
-    callback quick-stop(string);
+    callback quick-stop(string, string);
     callback lib-search-changed(string);
     callback toggle-favorite(string);
     // moves a favorite to a place (an index in the favorites strip)
@@ -753,6 +789,7 @@ export component MainWindow inherits Window {
     callback check-updates();
     callback show-files();
     callback close-game();
+    callback close-outside(string);
     callback cancel-update();
     callback pick-license(string);
     callback dismiss-error();
@@ -1219,6 +1256,7 @@ export component MainWindow inherits Window {
                                         pick => { root.panel-select(p.product, p.name); }
                                         act => { if p.name == "" { root.panel-install(p.product); } else { root.panel-action(p.product, p.name); } }
                                         upgrade => { root.open-upgrade(p.product); }
+                                        close-outside => { root.close-outside(p.name); }
                                         cog(x, y) => { root.panel-select(p.product, p.name); Menu.show(x, y, 240px, p.name == "" ? "clean" : "options", "", "", false, false, -1); }
                                         if p.selected: VerticalLayout {
                                             padding-left: 24px; padding-right: 24px; padding-bottom: 24px; spacing: 8px;
@@ -1240,6 +1278,7 @@ export component MainWindow inherits Window {
                                             if root.view-version-box || (root.view-account-box && root.license-visible): Text { text: root.view-version-box && root.view-account-box ? "GAME VERSION & ACCOUNT" : root.view-version-box ? "GAME VERSION" : "ACCOUNT"; color: P.weak; font-size: 12px * Fonts.scale; font-weight: 700; }
                                             if root.view-version-box: UpCombo { kind: "versions"; menu-height: root.version-menu-height; current-value: root.version-current; enabled: root.versions.length + root.versions-dev.length > 1; }
                                             if root.license-visible && root.view-account-box: UpCombo { kind: "licenses"; menu-height: root.licenses.length * 32px + 10px; current-value: root.license-current; enabled: root.license-enabled; }
+                                            if p.outside-label != "": Btn { height: 36px; text: p.outside-label; danger: true; enabled: p.outside-label == "Close Game"; clicked => { root.close-outside(p.name); } }
                                             // While the game runs, Play turns into the way to close it.
                                             HorizontalLayout {
                                                 spacing: 2px; height: 50px;
@@ -1292,6 +1331,7 @@ export component MainWindow inherits Window {
                                         pick => { root.panel-select(p.product, p.name); }
                                         act => { if p.name == "" { root.panel-install(p.product); } else { root.panel-action(p.product, p.name); } }
                                         upgrade => { root.open-upgrade(p.product); }
+                                        close-outside => { root.close-outside(p.name); }
                                         cog(x, y) => { root.panel-select(p.product, p.name); Menu.show(x, y, 240px, p.name == "" ? "clean" : "options", "", "", false, false, -1); }
                                     }
                                 }
@@ -1377,7 +1417,7 @@ export component MainWindow inherits Window {
                                         drag-cancel => { area.from = -1; }
                                         open => { if r.name != "" { root.select-game(r.name); } else { root.install-product(r.product); } }
                                         star => { root.toggle-favorite(r.name); }
-                                        quick-stop => { root.quick-stop(r.quick-name); }
+                                        quick-stop => { root.quick-stop(r.quick-name, r.quick-copy); }
                                         quick => { if r.quick-name != "" { root.quick-start(r.quick-name); } else { root.install-product(r.product); } }
                                     }
                                 }

@@ -23,6 +23,7 @@ const CLEAR: &[&str] = &[
     "the game is not installed",
     "another game or program is installed in it",
     "unmount it first",
+    "account could not be set while the game runs",
 ];
 
 /// What errors contain (in lower case), and what they mean for the user. The first match counts: the token helper's

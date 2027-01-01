@@ -117,7 +117,8 @@ pub fn run_preview(events: Vec<bnet_core::social::Event>) -> Result<(), slint::P
     }
     // `BNET_CLIENT_PREVIEW_RUNNING=1` shows the page of a game that is running (Play turns into Close Game).
     if std::env::var_os("BNET_CLIENT_PREVIEW_RUNNING").is_some() {
-        app.borrow_mut().states.entry("wow".into()).or_default().running = true;
+        let copy = controller::GameCopy { started_as: Some(bnet_core::launch::NO_ACCOUNT.into()), ..Default::default() };
+        app.borrow_mut().states.entry("wow".into()).or_default().copies.push(copy);
     }
     win.show()?;
     slint::run_event_loop_until_quit()?;

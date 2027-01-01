@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use bnet_proton::{LaunchSpec, Runtime, discover_runtimes, find_runtime};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 // Fallback order when a product has no known exe name.
 const EXE_NAMES: &[&str] = &["Wow.exe", "WowClassic.exe", "WowT.exe", "WowB.exe", "WowClassicT.exe", "WowClassicB.exe"];
@@ -180,11 +181,51 @@ pub fn game_running_for(game: &Game) -> bool {
     crate::update::game_running(&game.root)
 }
 
-/// The names of those of `games` that run, whoever started them. A version without its program has no folder to tell it by.
-pub fn running(games: &BTreeMap<String, Game>) -> Vec<String> {
+/// In the environment of every process of a game: the game account it was started with. Two copies are told apart by it.
+const ACCOUNT: &str = "BNET_GAME_ACCOUNT";
+/// Stands there for the account when none was known. It still tells that this launcher started the game.
+pub const NO_ACCOUNT: &str = "-";
+
+/// The game account a process was started with, if this launcher started it. The outer None is for one that has just ended.
+fn account_of(pid: u32) -> Option<Option<String>> {
+    let env = match std::fs::read(format!("/proc/{pid}/environ")) {
+        Ok(env) if env.is_empty() => return None,
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => return None,
+        env => env.unwrap_or_default(),
+    };
+    Some(String::from_utf8_lossy(&env).split('\0').find_map(|v| v.strip_prefix(ACCOUNT)?.strip_prefix('=')).filter(|a| !a.is_empty()).map(String::from))
+}
+
+/// Those of `pids` that are of the copy started with `account`.
+fn of_copy(pids: Vec<u32>, account: Option<&str>) -> Vec<u32> {
+    pids.into_iter().filter(|p| account_of(*p).is_some_and(|a| a.as_deref() == account)).collect()
+}
+
+/// Those of `games` that run, whoever started them, once for each game account they were started with. A version without
+/// its program has no folder to tell it by.
+pub fn running(games: &BTreeMap<String, Game>) -> Vec<(String, Option<String>)> {
     let roots = crate::update::running_in(games.values().map(|g| g.root.as_path()));
-    let runs = |g: &Game| roots.contains(&g.root.as_path()) && installed(g) && crate::update::runs_here(&g.root, &own_dir(g), false);
-    games.iter().filter(|(_, g)| runs(g)).map(|(n, _)| n.clone()).collect()
+    let copies = |g: &Game| -> std::collections::BTreeSet<Option<String>> {
+        let here = roots.contains(&g.root.as_path()) && installed(g);
+        here.then(|| crate::update::programs_here(&g.root, &own_dir(g), false)).into_iter().flatten().filter_map(account_of).collect()
+    };
+    games.iter().flat_map(|(n, g)| copies(g).into_iter().map(|a| (n.clone(), a))).collect()
+}
+
+/// Whether the copy of the game started with `account` is connected to the login server.
+pub fn signed_in(game: &Game, account: Option<&str>) -> bool {
+    of_copy(crate::update::programs_here(&game.root, &own_dir(game), true), account).iter().any(|p| crate::update::connected_to(*p, LOGIN_PORT))
+}
+
+/// The lock to hold while a game starts, until it has signed in: it reads its login and its game account from the prefix
+/// some time after its start, and would get those of the next one.
+pub fn start_turn(game: &Game) -> Arc<Mutex<()>> {
+    type Turns = BTreeMap<(Option<PathBuf>, String), Arc<Mutex<()>>>;
+    static TURNS: Mutex<Turns> = Mutex::new(BTreeMap::new());
+    // The first start makes a missing prefix: its name has to be the same before and after.
+    let prefix = game.prefix.as_ref().and_then(|p| p.ancestors().find_map(|a| Some(a.canonicalize().ok()?.join(p.strip_prefix(a).ok()?))));
+    let login = crate::login::launch_key(game).unwrap_or_default();
+    TURNS.lock().unwrap_or_else(|e| e.into_inner()).entry((prefix, login)).or_default().clone()
 }
 
 /// The folder of the game's own programs: other versions can run from the same install root. Also known while
@@ -193,35 +234,44 @@ fn own_dir(game: &Game) -> PathBuf {
     Install { root: game.root.clone(), info: Default::default() }.play_dir(&game.product)
 }
 
-/// Asks the game to quit (SIGTERM), then kills what is left after `grace`. Other versions in its folder go on.
-/// `false`: no program of it ran, Proton at most, so it may still come up.
-pub fn stop_game(game: &Game, grace: std::time::Duration) -> Result<bool> {
+/// Asks the copy of the game started with `account` to quit (SIGTERM), then kills what is left after `grace`. Other
+/// copies and other versions in its folder go on. `false`: no program of it ran, Proton at most, so it may still come up.
+pub fn stop_game(game: &Game, account: Option<&str>, grace: std::time::Duration) -> Result<bool> {
     let signal = |sig: &str, pids: &[u32]| {
         let _ = std::process::Command::new("kill").arg(sig).args(pids.iter().map(u32::to_string)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     };
     let dir = own_dir(game);
-    let pids = crate::update::game_pids(&game.root, &dir);
+    let all = || {
+        let pids = crate::update::game_pids(&game.root, &dir);
+        // A container's process can hide its environment: beside a copy with a known account it may be that one's.
+        let known = pids.iter().any(|p| account_of(*p).flatten().is_some());
+        let hidden = |p: u32| std::fs::File::open(format!("/proc/{p}/environ")).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        of_copy(pids, account).into_iter().filter(|p| !known || !hidden(*p)).collect::<Vec<_>>()
+    };
+    let runs = || !of_copy(crate::update::programs_here(&game.root, &dir, true), account).is_empty();
+    let pids = all();
     if pids.is_empty() {
         return Ok(false);
     }
-    let ran = crate::update::runs_here(&game.root, &dir, true);
+    let ran = runs();
     signal("-TERM", &pids);
     let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
-        if !crate::update::runs_here(&game.root, &dir, true) {
+        if !runs() {
             return Ok(ran);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    signal("-KILL", &crate::update::game_pids(&game.root, &dir));
+    signal("-KILL", &all());
     Ok(true)
 }
 
 /// Starts the game, logging its output to `log` when given.
-pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<std::process::Child> {
+pub fn start(game: &Game, account: Option<&str>, extra_args: &[String], log: Option<&Path>) -> Result<std::process::Child> {
     // Its files may be being deleted or replaced, by another launcher too.
     let _lock = crate::update::lock_folder(&game.root)?;
     let mut cmd = command(game, extra_args)?;
+    cmd.env(ACCOUNT, account.unwrap_or(NO_ACCOUNT));
     let dropped = crate::fresh::drop_unfinished(&game.root);
     if let Some((mut f, f2)) = log.and_then(|p| std::fs::File::create(p).ok()).and_then(|f| f.try_clone().ok().map(|c| (f, c))) {
         // The game may start all the same.
@@ -235,14 +285,36 @@ pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<s
     cmd.spawn().context("starting the game")
 }
 
-/// Waits until the game that `child` started, or that ran already without one, has ended: its own programs are gone for `quiet`, as one of them may only
-/// start the next. Proton can stay longer, until every other program in the Wine prefix has ended, the Battle.net app
-/// included. It is left alone: another version of the game may be starting beside it.
-pub fn wait(game: &Game, mut child: Option<&mut std::process::Child>, quiet: std::time::Duration) -> std::io::Result<()> {
+/// The port the games sign in at.
+const LOGIN_PORT: u16 = 1119;
+/// What a game gets after the connection to pick its game account, and how long the next start waits at most.
+const LOGIN_TAKES: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+const LOGIN_LATEST: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Waits until the copy of the game started with `account` has ended, which `child` started, or which ran already without
+/// one: its own programs are gone for `quiet`, as one of them may only start the next. Proton can stay longer, until every
+/// other program in the Wine prefix has ended, the Battle.net app included. It is left alone: another copy or version of
+/// the game may be starting beside it. `turn` (see `start_turn`) is given up once the game has signed in.
+pub fn wait(game: &Game, account: Option<&str>, mut child: Option<&mut std::process::Child>, quiet: std::time::Duration, mut turn: Option<MutexGuard<()>>) -> std::io::Result<()> {
     let dir = own_dir(game);
-    let mut last_seen = child.is_none().then(std::time::Instant::now);
+    let begun = std::time::Instant::now();
+    let mut last_seen = child.is_none().then_some(begun);
+    let mut seen: Option<std::time::Instant> = None;
     while child.as_mut().map_or(Ok(None), |c| c.try_wait())?.is_none() {
-        if crate::update::runs_here(&game.root, &dir, true) {
+        let programs = of_copy(crate::update::programs_here(&game.root, &dir, true), account);
+        if turn.is_some() {
+            if seen.is_none() && signed_in(game, account) {
+                seen = Some(std::time::Instant::now());
+            }
+            let late = begun.elapsed() >= LOGIN_LATEST;
+            if late {
+                crate::login::note_launcher(&format!("{}: no sign-in seen, the next start does not wait any longer", game.product));
+            }
+            if late || seen.is_some_and(|t| t.elapsed() >= LOGIN_TAKES) {
+                turn = None;
+            }
+        }
+        if !programs.is_empty() {
             last_seen = Some(std::time::Instant::now());
         } else if last_seen.is_some_and(|t| t.elapsed() >= quiet) {
             break;
@@ -342,7 +414,7 @@ mod tests {
     fn a_game_does_not_start_while_its_folder_is_worked_in() {
         let d = tempfile::tempdir().unwrap();
         let game = Game { product: "wow".into(), root: d.path().into(), region: "eu".into(), prefix: None, runtime: None, launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: None, args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None };
-        let refused = || start(&game, &[], None).unwrap_err().to_string().contains("is working in");
+        let refused = || start(&game, None, &[], None).unwrap_err().to_string().contains("is working in");
         let lock = crate::update::lock_folder(d.path()).unwrap();
         assert!(refused());
         drop(lock);
@@ -364,14 +436,82 @@ mod tests {
         });
         assert!(seen, "fake game not detected");
         // Nothing tells whether it is of this install: it is not shown as running, but closing it still works.
-        assert!(!crate::update::runs_here(&game.root, &game.root, false) && crate::update::runs_here(&game.root, &game.root, true));
+        assert!(crate::update::programs_here(&game.root, &game.root, false).is_empty() && !crate::update::programs_here(&game.root, &game.root, true).is_empty());
         assert_eq!(crate::update::running_in([d.path(), &game.root].into_iter()), [&game.root]);
         let t = std::time::Instant::now();
-        assert!(stop_game(&game, std::time::Duration::from_secs(5)).unwrap());
+        assert!(stop_game(&game, None, std::time::Duration::from_secs(5)).unwrap());
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "should stop on SIGTERM without waiting for the grace period");
         assert!(child.wait().is_ok());
         assert!(!crate::update::game_running(&game.root));
-        assert!(!stop_game(&game, std::time::Duration::from_secs(5)).unwrap(), "nothing to stop");
+        assert!(!stop_game(&game, None, std::time::Duration::from_secs(5)).unwrap(), "nothing to stop");
+    }
+
+    #[test]
+    fn two_game_accounts_play_one_game_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        let d = tempfile::tempdir().unwrap();
+        let (root, proton) = (d.path().join("Two Accounts_51bd"), d.path().join("proton-fake"));
+        [&root, &proton].iter().for_each(|p| std::fs::create_dir(p).unwrap());
+        std::fs::write(root.join(".build.info"), "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0\neu|1|aa|bb||0|tpr/wow|h|s|tags||t|1.0||wow\n").unwrap();
+        std::fs::write(root.join("Game.exe"), "").unwrap();
+        // The game signs in once the test says so.
+        let play = "for i in {1..300}; do [ -e sign-in ] && [ -z \"$on\" ] && on=1 && exec 3<>/dev/tcp/127.0.0.1/1119; sleep 0.1; done";
+        std::fs::write(proton.join("proton"), format!("#!/bin/bash\nexec -a \"$2\" bash -c '{play}'\n")).unwrap();
+        std::fs::set_permissions(proton.join("proton"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let game = Game { product: "pro".into(), root: root.clone(), region: "eu".into(), prefix: Some(d.path().join("prefix")), runtime: Some(proton.display().to_string()), launcher: Launcher::Proton, launcher_login: false, launch_key: None, exe: Some("Game.exe".into()), args: vec![], env: Default::default(), install: None, update_mode: None, locale: None, speech: None, modify: None, installed_tags: None };
+        let games: BTreeMap<String, Game> = [("game".to_string(), game.clone())].into();
+        let accounts = || running(&games).into_iter().map(|(_, a)| a.unwrap_or_default()).collect::<Vec<_>>();
+        let soon = |what: &str, ok: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < end, "{what}: {:?}", accounts());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        // Each in a prefix that is there now, as the launcher has it.
+        std::fs::create_dir(d.path().join("prefix")).unwrap();
+        let lock = start_turn(&game);
+        assert!(Arc::ptr_eq(&lock, &start_turn(&Game { root: "/elsewhere".into(), ..game.clone() })));
+        assert!(!Arc::ptr_eq(&lock, &start_turn(&Game { prefix: Some(d.path().into()), ..game.clone() })), "another prefix has its own login");
+
+        // Another run of the tests can have the port for a while.
+        let server = (0..100).find_map(|_| std::net::TcpListener::bind("127.0.0.1:1119").inspect_err(|_| std::thread::sleep(Duration::from_millis(200))).ok()).unwrap();
+        let ended = |account: &'static str, mut child: std::process::Child| {
+            let (game, lock) = (game.clone(), lock.clone());
+            std::thread::spawn(move || wait(&game, Some(account), Some(&mut child), Duration::from_millis(300), Some(lock.lock().unwrap())).unwrap())
+        };
+        let first = ended("WoW1", start(&game, Some("WoW1"), &[], None).unwrap());
+        soon("the first", &|| accounts() == ["WoW1"] && lock.try_lock().is_err());
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(lock.try_lock().is_err(), "it has not read its login yet");
+        std::fs::write(root.join("sign-in"), "").unwrap();
+        let _session = server.accept().unwrap();
+        soon("signed in", &|| lock.try_lock().is_ok());
+        let second = ended("WoW2", start(&game, Some("WoW2"), &[], None).unwrap());
+        // One that something else started.
+        let mut other = std::process::Command::new("bash").args(["-c", "exec -a \"$0\" sleep 60"]).arg(root.join("Game.exe")).spawn().unwrap();
+        soon("all three", &|| accounts() == ["", "WoW1", "WoW2"]);
+        assert!(signed_in(&game, Some("WoW1")) && !signed_in(&game, None));
+
+        // Closing one leaves the others, and only its own wait ends.
+        assert!(stop_game(&game, Some("WoW1"), Duration::from_secs(5)).unwrap());
+        first.join().unwrap();
+        assert_eq!(accounts(), ["", "WoW2"]);
+        assert!(!second.is_finished());
+        assert!(stop_game(&game, None, Duration::from_secs(5)).unwrap());
+        other.wait().unwrap();
+        assert_eq!(accounts(), ["WoW2"]);
+        assert!(stop_game(&game, Some("WoW2"), Duration::from_secs(5)).unwrap());
+        second.join().unwrap();
+        assert!(accounts().is_empty() && lock.try_lock().is_ok());
+
+        // Without an account it is still told apart from one that something else started.
+        let mut unknown = start(&game, None, &[], None).unwrap();
+        soon("without an account", &|| accounts() == [NO_ACCOUNT]);
+        assert!(!stop_game(&game, None, Duration::from_secs(5)).unwrap());
+        assert!(stop_game(&game, Some(NO_ACCOUNT), Duration::from_secs(5)).unwrap());
+        unknown.wait().unwrap();
     }
 
     #[test]
@@ -396,7 +536,7 @@ mod tests {
         std::fs::copy("/usr/bin/sleep", root.join("_classic_/WowClassic.exe")).unwrap();
         let mut other = bash(r"exec -a 'Z:\a link\Fake Root_9c1e\_classic_\WowClassic.exe' ../_classic_/WowClassic.exe 60");
         let t = std::time::Instant::now();
-        wait(&game, Some(&mut child), std::time::Duration::from_secs(1)).unwrap();
+        wait(&game, None, Some(&mut child), std::time::Duration::from_secs(1), None).unwrap();
         let took = t.elapsed().as_secs_f32();
         assert!((2.4..10.0).contains(&took), "{took}");
         assert!(child.try_wait().unwrap().is_none() && other.try_wait().unwrap().is_none(), "nothing is stopped");
@@ -413,7 +553,8 @@ mod tests {
         let twin = Game { root: twin, ..of("wow_classic") };
         assert!(installed(&twin));
         let games = [("retail", retail), ("classic", of("wow_classic")), ("beta", of("wow_beta")), ("twin", twin.clone())].map(|(n, g)| (n.to_string(), g)).into();
-        assert_eq!(running(&games), ["classic"]);
+        let names = || running(&games).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(names(), ["classic"]);
         // When both run, closing one ends its program and its Proton, not those of the other.
         // Both are `C:\...` to Wine, each in its own prefix.
         for (prefix, g) in [("one", &game), ("two", &twin)] {
@@ -431,22 +572,22 @@ mod tests {
         let mut stays = start("sleep 60; true", "one");
         let both = (0..100).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            running(&games) == ["classic", "twin"]
+            names() == ["classic", "twin"]
         });
-        assert!(both, "{:?}", running(&games));
-        stop_game(&twin, std::time::Duration::from_secs(5)).unwrap();
+        assert!(both, "{:?}", names());
+        stop_game(&twin, None, std::time::Duration::from_secs(5)).unwrap();
         ended.iter_mut().for_each(|c| assert!(c.wait().is_ok()));
-        wait(&twin, None, std::time::Duration::from_millis(100)).unwrap();
-        assert_eq!(running(&games), ["classic"]);
+        wait(&twin, None, None, std::time::Duration::from_millis(100), None).unwrap();
+        assert_eq!(names(), ["classic"]);
         assert!(stays.try_wait().unwrap().is_none());
         stays.kill().unwrap();
         stays.wait().unwrap();
         let classic = of("wow_classic");
-        let gone = std::thread::spawn(move || wait(&classic, None, std::time::Duration::from_millis(600)).unwrap());
+        let gone = std::thread::spawn(move || wait(&classic, None, None, std::time::Duration::from_millis(600), None).unwrap());
 
         // Closing it ends its Proton, not the other version, whatever state the shared files are in.
         std::fs::remove_file(root.join(".build.info")).unwrap();
-        assert!(!stop_game(&game, std::time::Duration::from_secs(5)).unwrap(), "no program of it ran");
+        assert!(!stop_game(&game, None, std::time::Duration::from_secs(5)).unwrap(), "no program of it ran");
         assert!(child.wait().is_ok());
         assert!(other.try_wait().unwrap().is_none() && crate::update::game_running(&root), "the other version goes on");
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -455,7 +596,7 @@ mod tests {
         other.wait().unwrap();
         gone.join().unwrap();
         // One that ended before the first look is not waited for forever.
-        wait(&of("wow_classic"), None, std::time::Duration::from_millis(100)).unwrap();
+        wait(&of("wow_classic"), None, None, std::time::Duration::from_millis(100), None).unwrap();
         assert!(!crate::update::game_running(&root));
     }
 

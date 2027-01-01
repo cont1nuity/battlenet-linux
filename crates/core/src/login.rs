@@ -452,7 +452,14 @@ pub fn finish_login(game: &Game, name: &str, input: &str) -> Result<Saved> {
     if let Some(p) = &game.prefix {
         std::fs::create_dir_all(p)?;
     }
-    store_game_token(game, name, &game_token)
+    in_turn(game, || store_game_token(game, name, &game_token))
+}
+
+/// Storing a login sets the region too, so it waits until a starting version of the game has read its own.
+fn in_turn<T>(game: &Game, store: impl FnOnce() -> T) -> T {
+    let turn = crate::launch::start_turn(game);
+    let _held = turn.lock().unwrap_or_else(|e| e.into_inner());
+    store()
 }
 
 /// The region a login token belongs to: its prefix ("EU-...").
@@ -520,15 +527,16 @@ fn launch_region(game: &Game) -> String {
 
 /// All versions of the game read one region and one game account, but each needs its own (a PTR signs in on the test
 /// servers, Classic may play with another license than Retail): they are set before each start. A development build
-/// asks for its game account in the game. `region_set`: a login stored just now set the region already.
-pub fn keep_versions_apart(game: &Game, name: &str, region_set: bool) -> Result<()> {
+/// asks for its game account in the game. `account`: the one the launcher shows, if any. `region_set`: a login stored
+/// just now set the region already.
+pub fn keep_versions_apart(game: &Game, name: &str, account: Option<&str>, region_set: bool) -> Result<()> {
     let product = game.product.as_str();
     let mut s = account_login(game, name);
     if crate::catalog::is_test_realm(product) {
         return ask_in_game(game, s.as_ref());
     }
     let wanted = s.as_ref().and_then(|s| {
-        s.choice(product).or_else(|| {
+        account.map(String::from).or_else(|| s.choice(product)).or_else(|| {
             if !s.applied && s.before_test().is_none() {
                 return None;
             }
@@ -540,13 +548,15 @@ pub fn keep_versions_apart(game: &Game, name: &str, region_set: bool) -> Result<
     let wanted = wanted.filter(|w| valid_game_account(w));
     let region = launch_region(game);
     let values: Vec<(&str, &str)> = [("REGION", region.as_str())].into_iter().filter(|_| !region_set).chain(wanted.as_deref().map(|w| ("GAME_ACCOUNT", w))).collect();
-    if values.is_empty() {
-        return Ok(());
+    if !values.is_empty() {
+        set_values(game, &values)?;
     }
-    set_values(game, &values)?;
     if let (Some(_), Some(s)) = (&wanted, s.as_mut().filter(|s| !s.applied)) {
         s.applied = true;
         let _ = write_saved(name, s);
+    }
+    if account.is_some() && wanted.is_none() {
+        bail!("the game account has a name that cannot be set");
     }
     Ok(())
 }
@@ -660,6 +670,22 @@ fn version_folders<'a>(cfg: &'a crate::config::Config, game: &'a Game) -> Vec<&'
     others.chain([game]).map(|g| g.root.as_path()).collect()
 }
 
+fn refuse_while_running(game: &Game) -> Result<()> {
+    if version_running(game) {
+        bail!("close the game first: looking up accounts is a game session of its own");
+    }
+    Ok(())
+}
+
+/// Stores a login token for `lookup_account`, which is refused while a version runs: then that one's region stays too.
+pub fn store_for_lookup(game: &Game, name: &str, token: &str) -> Result<()> {
+    let token = parse_token(token)?;
+    in_turn(game, || {
+        refuse_while_running(game)?;
+        store_game_token(game, name, &token).map(|_| ())
+    })
+}
+
 /// Asks the game service who the saved login belongs to and which WoW licenses the account has, and remembers the answer.
 ///
 /// This is a game session of its own, so it is refused while the game or another version of it runs.
@@ -668,14 +694,13 @@ pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
     if crate::catalog::is_test_realm(&game.product) {
         bail!("a test version (PTR, beta) asks for its game account in the game");
     }
-    let refuse_while_running = || if version_running(game) { Err(anyhow::anyhow!("close the game first: looking up accounts is a game session of its own")) } else { Ok(()) };
-    refuse_while_running()?;
+    refuse_while_running(game)?;
     let mut saved = account_login(game, name).context("not logged in")?;
     let token = match export_token(game) {
         Ok(t) => t,
         // This game has no game login of its own yet: the app login makes one.
         Err(_) if chat_login_saved(&game.region) => {
-            refresh_game_login(game, name)?;
+            store_for_lookup(game, name, &mint_game_token(game)?)?;
             export_token(game)?
         }
         Err(e) => return Err(e),
@@ -686,7 +711,7 @@ pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
     let (locale, _) = locales_of(game);
     let ask = |token: &str| {
         // Getting here can take minutes, and a game may have started meanwhile.
-        refuse_while_running()?;
+        refuse_while_running(game)?;
         rt.block_on(crate::bgs::lookup(
             &game.region,
             &crate::bgs::Params { token, build: u64::from(build), program: crate::bgs::program_code(&key), platform: "Wn64", locale: &locale, region_id: crate::bgs::endpoint(&game.region)?.1 },
@@ -695,7 +720,7 @@ pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
     let found = match ask(&token) {
         // The saved game login went stale; the app login can make a new one.
         Err(e) if e.downcast_ref::<crate::bgs::SecurityCheck>().is_some() && chat_login_saved(&game.region) => {
-            refresh_game_login(game, name)?;
+            store_for_lookup(game, name, &mint_game_token(game)?)?;
             ask(&export_token(game)?)?
         }
         Err(e) if e.downcast_ref::<crate::bgs::SecurityCheck>().is_some() => bail!("the saved game login has expired; log in again"),
@@ -1148,6 +1173,19 @@ mod tests {
         assert_eq!(s.first_known("wowt", [Some("WoW1"), Some("WoW2")]), None);
         let region = |product: &str, region: &str| launch_region(&Game { product: product.into(), region: region.into(), ..Game::default() });
         assert_eq!([region("wow", "eu"), region("wowxptr", "eu"), region("wow_classic_ptr", "us"), region("wow_beta", "cn")], ["EU", "XX", "XX", "CXX"]);
+    }
+
+    #[test]
+    fn a_login_is_stored_when_no_game_starts() {
+        let game = Game { product: "wow".into(), root: "/no-such-game".into(), ..Default::default() };
+        let turn = crate::launch::start_turn(&game);
+        let starting = turn.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = std::thread::spawn(move || in_turn(&game, || tx.send(()).unwrap()));
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "it would set the region of the game that starts");
+        drop(starting);
+        store.join().unwrap();
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

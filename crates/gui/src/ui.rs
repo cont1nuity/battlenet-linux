@@ -351,13 +351,25 @@ fn give_popout_icon(app: &App, m: &Models) {
     }
 }
 
+/// Why a start has not been made yet.
+const WAITS: &str = "Waiting for another game to sign in";
+
+/// What the button says that closes a copy something else started. Not beside another "Close Game", which would be
+/// for the launcher's own copy.
+fn outside_button(app: &App, name: &str) -> &'static str {
+    match app.outside(name) {
+        Some(c) if app.copy(name).is_none_or(|own| own.behind && !own.stopping) => if c.stopping { "Closing..." } else { "Close Game" },
+        _ => "",
+    }
+}
+
 /// What the main button of a set-up game says, and whether it can be clicked.
 fn main_button(app: &App, name: &str) -> (&'static str, bool) {
     let st = app.states.get(name);
-    let (running, updating, stopping) = st.map(|s| (s.running, s.updating.is_some(), s.stopping)).unwrap_or_default();
+    let updating = st.is_some_and(|s| s.updating.is_some());
     let not_installed = matches!(st.map(|s| &s.check), Some(Check::NotInstalled));
-    if running {
-        (if stopping { "Closing..." } else { "Close Game" }, !stopping)
+    if let Some(copy) = app.copy(name) {
+        (if copy.stopping { "Closing..." } else if copy.behind { "Cancel Start" } else { "Close Game" }, !copy.stopping)
     } else if updating {
         (busy_label(app, name), !st.is_some_and(|s| s.cancelling) && !app.cleans(name))
     } else if app.cfg.queue.iter().any(|q| q == name) {
@@ -427,8 +439,10 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     }
 
     // The games the launcher knows, flat: the favorites strip and the "+" menu come from here.
+    let only_waits = |n: &String| app.states.get(n).is_some_and(|s| !s.copies.is_empty() && s.copies.iter().all(|c| c.behind));
     let status_of = |n: &String| match app.states.get(n) {
-        Some(s) if s.running => ("Playing".to_string(), GOOD),
+        _ if only_waits(n) => ("Waiting to start".to_string(), WARN),
+        Some(s) if !s.copies.is_empty() => ("Playing".to_string(), GOOD),
         Some(s) if s.updating.is_some() => (busy_label(app, n).to_string(), ACCENT),
         Some(_) if app.unavailable(n) => ("Not available".to_string(), WEAK),
         Some(_) if app.outdated(n) => app.newest(n).map_or(("Update available".to_string(), WARN), |v| (v.to_string(), WEAK)),
@@ -478,13 +492,13 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
                 Some(n) if family_name(fam) == fam.as_str() => game_title(app, n, &app.cfg.games[n].product),
                 _ => family_name(fam).to_string(),
             };
-            let played: Vec<&String> = members.iter().copied().filter(|n| app.states.get(*n).is_some_and(|s| s.running)).collect();
+            let played: Vec<&String> = members.iter().copied().filter(|n| app.states.get(*n).is_some_and(|s| !s.copies.is_empty())).collect();
             let playing = !played.is_empty();
             let loading = members.iter().find(|n| app.states.get(**n).is_some_and(|s| s.updating.is_some()));
             // The card's own button is the main button of the version played last. While the game is busy it says with what.
             let ready = |n: &&String| installed.contains(n) && !app.unavailable(n);
             let last = members.iter().copied().find(|n| app.cfg.settings.last_played.get(fam) == Some(*n));
-            let closes = |n: &&String| played.contains(n) && !app.states[*n].stopping;
+            let closes = |n: &&String| app.copy_to_close(n).is_some();
             let close = last.filter(closes).or_else(|| played.iter().copied().find(closes));
             let quick_name = close.or_else(|| last.filter(ready)).or_else(|| installed.iter().copied().find(ready)).or_else(|| members.iter().copied().find(|n| app.installs(n) && !app.unavailable(n))).or(lead);
             let (label, quick_on) = if playing {
@@ -500,12 +514,23 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
                 let title = game_title(app, n, &app.cfg.games[n].product);
                 format!("{label} {}", title.strip_prefix("WoW: ").unwrap_or(&title))
             };
+            // One that something else started, or with another game account: as on the page, it can be started beside it.
+            let again = close.filter(|n| app.copy(n).is_none()).map(|n| main_button(app, n)).filter(|b| *b == ("Play", true));
+            let quick_running = if again.is_some() { label } else { "" };
+            let (label, quick_on) = again.unwrap_or((label, quick_on));
             let quick = match quick_name {
                 Some(n) if quick_on && (installed.len() > 1 || (label == "Resume" && members.len() > 1)) => named(label, n),
                 _ => label.to_string(),
             };
-            let quick_close = close.map(|n| if played.len() > 1 { named("Close", n) } else { "Close Game".into() });
-            let (status, color) = if playing {
+            let copy = close.and_then(|n| app.copy_to_close(n));
+            let quick_close = close.map(|n| match copy.and_then(|c| c.account.as_ref()).filter(|a| !a.is_empty()) {
+                Some(account) if app.states[n].copies.len() > 1 => format!("Close {account}"),
+                _ if played.len() > 1 => named("Close", n),
+                _ => "Close Game".into(),
+            });
+            let (status, color) = if playing && played.iter().all(|n| only_waits(n)) {
+                ("Waiting to start".to_string(), WARN)
+            } else if playing {
                 ("Playing".to_string(), GOOD)
             } else if let Some(n) = loading {
                 (busy_label(app, n).to_string(), ACCENT)
@@ -551,8 +576,10 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
                     can_favorite: lead.is_some(),
                     quick: ss(quick),
                     quick_on,
+                    quick_running: ss(quick_running),
                     quick_close: ss(quick_close.unwrap_or_default()),
                     quick_name: ss(quick_name.map_or("", |n| n.as_str())),
+                    quick_copy: ss(copy.and_then(|c| c.started_as.as_deref()).unwrap_or_default()),
                 });
             }
         }
@@ -576,9 +603,12 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     if let Some(name) = app.selected.as_deref().filter(|n| app.cfg.games.contains_key(*n)) {
         let game = &app.cfg.games[name];
         let st = app.states.get(name);
-        let (running, updating) = st.map(|s| (s.running, s.updating.is_some())).unwrap_or_default();
+        let (running, updating) = st.map(|s| (!s.copies.is_empty(), s.updating.is_some())).unwrap_or_default();
+        // With the account that is picked: another one can be started beside it.
+        let closes = app.copy(name).is_some();
         let gone = app.unavailable(name);
         let (version, can_update, checking) = match st.map(|s| &s.check) {
+            _ if app.copy(name).is_some_and(|c| c.behind) => (WAITS.into(), false, false),
             _ if gone => (NOT_AVAILABLE.into(), false, false),
             None | Some(Check::Unknown) => (String::new(), false, false),
             Some(Check::NotInstalled) if app.outdated(name) => (unlisted_text(app, name), true, false),
@@ -667,9 +697,9 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         let cleaning = app.cleaning_in_folder(name);
         let (label, enabled) = main_button(app, name);
         w.set_primary_label(ss(label));
-        w.set_primary_hover(ss(if updating && !running { "Pause" } else { "" }));
+        w.set_primary_hover(ss(if updating && !closes { "Pause" } else { "" }));
         w.set_primary_enabled(enabled);
-        w.set_show_close_game(running);
+        w.set_show_close_game(closes);
         w.set_show_cancel(updating || app.installs(name));
         w.set_repair_enabled(!running && !updating && !not_installed && !gone);
         w.set_delete_enabled(!running && !updating && !app.deletes(name) && virt.is_none() && (!not_installed || st.is_some_and(|s| s.files)));
@@ -714,7 +744,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
             set_vec(&m.licenses, names.iter().map(|n| SharedString::from(label(n))).collect());
             w.set_license_current(ss(shown));
             // Not greyed out by a lookup, which can wait for another version to be closed.
-            w.set_license_enabled(!running && !account_busy);
+            w.set_license_enabled(!account_busy);
             w.set_license_visible(names.len() > 1);
         } else {
             w.set_license_visible(false);
@@ -946,10 +976,11 @@ fn waiting_delete(app: &App, name: &str) -> Option<String> {
 /// One version shown beside the page's own: the same Play, Install, Update or Close as on the page.
 fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &str) -> (PanelRow, Vec<PanelLicense>) {
     let st = game.and_then(|n| app.states.get(n));
-    let (running, updating) = st.map(|s| (s.running, s.updating.is_some())).unwrap_or_default();
+    let (running, updating) = (game.is_some_and(|n| app.copy(n).is_some()), st.is_some_and(|s| s.updating.is_some()));
     let gone = app.cfg.settings.unavailable.contains(product);
     let cleaning = app.cleaning_in_folder(game.unwrap_or(lead));
     let (version, warn) = match (game, st.map(|s| &s.check)) {
+        (Some(n), _) if app.copy(n).is_some_and(|c| c.behind) => (WAITS.to_string(), false),
         _ if gone => (NOT_AVAILABLE.to_string(), false),
         (Some(n), _) if app.outdated(n) => (unlisted_text(app, n), app.newest(n).is_none()),
         (None, _) | (_, Some(Check::NotInstalled)) => ("Not installed".to_string(), false),
@@ -990,6 +1021,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
         logo: logo.cloned().unwrap_or_default(),
         label: ss(label),
         hover_label: ss(if updating && !running { "Pause" } else { "" }),
+        outside_label: ss(game.map_or("", |n| outside_button(app, n))),
         enabled,
         version_builds: ss(game.filter(|_| version == UPDATE).map(|n| update_builds(app, n)).unwrap_or_default()),
         version_text: ss(version),
@@ -1003,7 +1035,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
         progress_visible: updating || cleaning.is_some(),
         progress_value: progress.0,
         progress_text: ss(progress.1),
-        license_enabled: !running && !account_busy,
+        license_enabled: !account_busy,
         notice: ss(notice),
         notice_kind,
         gametime: ss(gametime),
@@ -2146,11 +2178,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             {
                 let mut a = app.borrow_mut();
                 // Close it, or what the page's button does; nothing while it closes
-                match a.states.get(&n) {
-                    Some(st) if st.stopping => {}
-                    Some(st) if st.running => a.stop_game(&n),
-                    _ => a.main_action(&n),
-                }
+                if a.copy(&n).is_some() { a.close_clicked(&n) } else { a.main_action(&n) }
             }
             sync(&app.borrow(), &win, &m);
         });
@@ -2170,11 +2198,8 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
             click_main(&app, &win, &m, &n);
         });
     }
-    on!(on_quick_stop, |a, win, n| {
-        // It can have ended since the button said so.
-        if a.states.get(n.as_str()).is_some_and(|s| s.running && !s.stopping) {
-            a.stop_game(&n);
-        }
+    on!(on_quick_stop, |a, win, n, account| {
+        a.stop_game(&n, Some(account.to_string()).filter(|a| !a.is_empty()));
     });
     on!(on_scan_repair, |a, win| {
         if let Some(n) = a.selected.clone() {
@@ -2233,8 +2258,11 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
     });
     on!(on_close_game, |a, win| {
         if let Some(n) = a.selected.clone() {
-            a.stop_game(&n);
+            a.close_clicked(&n);
         }
+    });
+    on!(on_close_outside, |a, win, name| {
+        a.close_outside(&name);
     });
     on!(on_cancel_update, |a, win| {
         if let Some(n) = a.selected.clone() {
@@ -3288,8 +3316,8 @@ mod tests {
         app.borrow_mut().drain();
         w.invoke_primary_clicked();
         assert_eq!(button(), ("Update".into(), "".into(), true));
-        assert!(app.borrow().cfg.queue.is_empty() && !app.borrow().states["ow"].running);
-        // A game that something else starts shows "Close Game" until it has ended.
+        assert!(app.borrow().cfg.queue.is_empty() && app.borrow().states["ow"].copies.is_empty());
+        // A game that something else starts can be closed and started until it has ended.
         {
             let root = dir.join(format!("Found Root_{}", std::process::id()));
             std::fs::create_dir_all(&root).unwrap();
@@ -3301,22 +3329,207 @@ mod tests {
             app.borrow_mut().cfg.games.insert("found".into(), game.clone());
             let label = |running: bool| {
                 let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
-                while app.borrow().states.get("found").is_some_and(|s| s.running) != running && std::time::Instant::now() < end {
+                while app.borrow().states.get("found").is_some_and(|s| !s.copies.is_empty()) != running && std::time::Instant::now() < end {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     app.borrow_mut().drain();
                 }
                 panel_row(&app.borrow(), "found", "", Some("found"), "pro").0.label.to_string()
             };
-            assert_eq!(label(true), "Close Game");
+            let outside = || panel_row(&app.borrow(), "found", "", Some("found"), "pro").0.outside_label.to_string();
+            assert_eq!((label(true), outside()), ("Play".into(), "Close Game".into()));
+            // The button has only just come up.
+            w.invoke_close_outside("found".into());
+            assert_eq!(outside(), "Close Game");
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            assert!(bnet_core::launch::start_turn(&game).try_lock().is_err(), "it may not have signed in yet");
             // Taken out and added again it is still the same running game, with the one that watches it.
             app.borrow_mut().states.get_mut("found").unwrap().lookup_tried = true;
             app.borrow_mut().remove_game("found");
-            app.borrow_mut().cfg.games.insert("found".into(), game);
-            assert!(app.borrow().states["found"].running && !app.borrow().states["found"].lookup_tried, "its account may be another one now");
+            app.borrow_mut().cfg.games.insert("found".into(), game.clone());
+            let twice = game;
+            assert!(!app.borrow().states["found"].copies.is_empty() && !app.borrow().states["found"].lookup_tried, "its account may be another one now");
+            w.invoke_close_outside("found".into());
+            assert_eq!((label(true), outside()), ("Play".into(), "Closing...".into()));
+            other.wait().unwrap();
+            assert_eq!((label(false), outside()), ("Play".into(), "".into()));
+            app.borrow_mut().remove_game("found");
+
+            // With a second game account it can be started once more.
+            use std::os::unix::fs::PermissionsExt;
+            let proton = dir.join("proton-fake");
+            std::fs::create_dir_all(&proton).unwrap();
+            std::fs::write(proton.join("proton"), "#!/bin/bash\n[[ $2 != *Game.exe && -e $0.fails ]] && exit 1\n[[ -e $0.online ]] && exec 3<>/dev/tcp/127.0.0.1/1119\n[[ $2 == *Game.exe ]] && exec -a \"$2\" sleep 60\necho \"${@:3}\" >> \"$0.calls\"\no=${BNET_CLIENT_OUT#Z:}; echo ok > \"${o//\\\\//}\"\n").unwrap();
+            std::fs::set_permissions(proton.join("proton"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let game = bnet_core::config::Game { prefix: Some(dir.join("prefix-two")), runtime: Some(proton.display().to_string()), launcher: bnet_core::config::Launcher::Proton, ..twice };
+            let record = login::logs_dir().with_file_name("login-two.json");
+            std::fs::write(&record, r#"{"saved_at":0,"account_id":"1","region":"EU","licenses":[{"id":1,"name":"WoW1"},{"id":2,"name":"WoW2"},{"id":3,"name":"TooLongToBeSetAsOne"}]}"#).unwrap();
+            app.borrow_mut().cfg.games.insert("two".into(), game.clone());
+            app.borrow_mut().states.entry("two".into()).or_default().check = Check::Done(bnet_core::update::Status { local_version: "1".into(), remote_version: "1".into(), up_to_date: true });
+            let row = || panel_row(&app.borrow(), "two", "", Some("two"), "pro").0;
+            let label = || row().label.to_string();
+            let games = std::collections::BTreeMap::from([("two".to_string(), game)]);
+            let accounts = || bnet_core::launch::running(&games).into_iter().map(|(_, a)| a.unwrap_or_default()).collect::<Vec<_>>();
+            let soon = |what: &str, ok: &dyn Fn() -> bool| {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                while !ok() {
+                    assert!(std::time::Instant::now() < end, "{what}: {:?}, {}", accounts(), label());
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    app.borrow_mut().drain();
+                }
+            };
+            let pick = |account: &str| {
+                app.borrow_mut().set_account("two", "pro", account);
+                soon("picked", &|| row().license_enabled && row().license.starts_with(account));
+            };
+            let close = |account: &str| app.borrow_mut().stop_game("two", Some(account.into()));
+            pick("WoW1");
+            // The second click of a double click is none on "Close Game".
+            w.invoke_select_game("two".into());
+            w.invoke_primary_clicked();
+            w.invoke_close_game();
+            w.invoke_panel_action("pro".into(), "two".into());
+            assert_eq!(label(), "Close Game");
+            soon("the first", &|| accounts() == ["WoW1"] && label() == "Close Game");
+            assert!(row().license_enabled);
+            w.invoke_select_game("two".into());
+            assert!(w.get_license_enabled() && w.get_show_close_game());
+            w.invoke_select_game("ow".into());
+            pick("WoW2");
+            assert_eq!(label(), "Play");
+            // It waits for the first to sign in, and closing it calls it off.
+            app.borrow_mut().play("two");
+            app.borrow_mut().play("two");
+            assert_eq!(app.borrow().states["two"].copies.len(), 2);
+            assert_eq!(label(), "Close Game");
+            soon("it says why", &|| label() == "Cancel Start" && row().version_text == WAITS);
+            w.invoke_select_game("two".into());
+            assert_eq!(w.get_version_text(), WAITS);
+            w.invoke_select_game("ow".into());
+            close("WoW2");
+            assert_eq!(label(), "Closing...");
+            soon("called off", &|| label() == "Play");
+            assert_eq!(accounts(), ["WoW1"]);
+            // Whatever is picked while it waits, it starts with its own account once the first has ended.
+            app.borrow_mut().play("two");
+            pick("WoW1");
+            assert_eq!(label(), "Close Game");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert_eq!(accounts(), ["WoW1"], "the second waits");
+            close("WoW1");
+            soon("the second", &|| accounts() == ["WoW2"] && label() == "Play");
+            let set = std::fs::read_to_string(proton.join("proton.calls")).unwrap();
+            assert!(set.lines().last().is_some_and(|l| l.starts_with("set Pro REGION ") && l.ends_with(" GAME_ACCOUNT WoW2")), "{set}");
+            assert_eq!(app.borrow().copy_to_close("two").unwrap().account.as_deref(), Some("WoW2"), "the card closes the one that runs");
+            // A launcher started now knows which account it is.
+            let watched = std::mem::take(&mut app.borrow_mut().states.get_mut("two").unwrap().copies);
+            soon("found again", &|| app.borrow().states["two"].copies.iter().any(|c| c.account.as_deref() == Some("WoW2")));
+            assert_eq!((label(), watched.len()), ("Play".into(), 1));
+            pick("WoW2");
+            assert_eq!(label(), "Close Game");
+            close("WoW2");
+            soon("closed", &|| label() == "Play" && accounts().is_empty());
+            // One the launcher started without knowing the account plays with the one shown, until another one is picked.
+            let unknown = crate::controller::GameCopy { started_as: Some(bnet_core::launch::NO_ACCOUNT.into()), ..Default::default() };
+            app.borrow_mut().states.get_mut("two").unwrap().copies = vec![unknown];
+            assert_eq!(label(), "Close Game");
+            pick("WoW1");
+            assert_eq!(label(), "Play");
+            pick("WoW2");
+            assert_eq!(label(), "Close Game");
+            // One that something else started is never the one the page is about, whatever is picked.
+            app.borrow_mut().states.get_mut("two").unwrap().copies = vec![Default::default()];
+            assert_eq!((label(), row().outside_label.as_str()), ("Play".into(), "Close Game"));
+            pick("WoW1");
+            pick("WoW2");
+            assert_eq!((label(), row().outside_label.as_str()), ("Play".into(), "Close Game"));
+            assert!(app.borrow().outside("two").unwrap().account.is_none());
+            // What is left from the copies above comes in before the next ones.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            app.borrow_mut().drain();
+            let marked = crate::controller::GameCopy { started_as: Some("WoW2".into()), account: Some("WoW2".into()), stopping: true, ..Default::default() };
+            app.borrow_mut().states.get_mut("two").unwrap().copies = vec![Default::default(), marked];
+            assert_eq!((label(), row().outside_label.as_str()), ("Closing...".into(), ""));
+            // A start that waits for it can be called off, or it closed.
+            app.borrow_mut().states.get_mut("two").unwrap().copies[1].stopping = false;
+            app.borrow().sender()(crate::controller::Msg::Waits("two".into(), Some("WoW2".into())));
+            app.borrow_mut().drain();
+            assert_eq!((label(), row().outside_label.as_str()), ("Cancel Start".into(), "Close Game"));
+            w.invoke_close_outside("two".into());
+            assert!(!app.borrow().outside("two").unwrap().stopping, "the second click of a double click on Play");
+            app.borrow_mut().states.get_mut("two").unwrap().copies.clear();
+
+            // When its account cannot be set, a second one is not started: it would play with that of the first.
+            let bind = |_| std::net::TcpListener::bind("127.0.0.1:1119").inspect_err(|_| std::thread::sleep(std::time::Duration::from_millis(200))).ok();
+            let _server = (0..100).find_map(bind).unwrap();
+            std::fs::write(proton.join("proton.online"), "").unwrap();
+            app.borrow_mut().play("two");
+            soon("one again", &|| accounts() == ["WoW2"] && label() == "Close Game");
+            let refused = |name: &str| {
+                app.borrow_mut().play(name);
+                soon("refused", &|| app.borrow().error.as_deref().is_some_and(|e| e.contains("account could not be set")) && app.borrow().states[name].copies.iter().all(|c| !c.waiting));
+                assert_eq!(accounts(), ["WoW2"]);
+                app.borrow_mut().error = None;
+            };
+            pick("TooLongToBeSetAsOne");
+            refused("two");
+            std::fs::write(proton.join("proton.fails"), "").unwrap();
+            pick("WoW1");
+            refused("two");
+            assert_eq!(label(), "Play");
+            // Nor is another version: it would play where the running one does.
+            let other = bnet_core::config::Game { root: dir.join("no-such-version"), ..app.borrow().cfg.games["two"].clone() };
+            app.borrow_mut().cfg.games.insert("other-two".into(), other);
+            app.borrow_mut().save();
+            refused("other-two");
+            app.borrow_mut().remove_game("other-two");
+            close("WoW2");
+            soon("closed again", &|| app.borrow().states["two"].copies.is_empty());
+            // Without a game account the launcher starts it beside one that something else started, and knows its own later.
+            std::fs::remove_file(record.with_file_name("license-choices.json")).unwrap();
+            std::fs::remove_file(proton.join("proton.fails")).unwrap();
+            app.borrow_mut().states.get_mut("two").unwrap().account = None;
+            let mut other = std::process::Command::new("bash").args(["-c", &program]).spawn().unwrap();
+            let here = |_: &i32| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                accounts() == [""]
+            };
+            (0..300).find(here).unwrap();
+            app.borrow_mut().play("two");
+            soon("without an account", &|| accounts() == ["", bnet_core::launch::NO_ACCOUNT]);
+            app.borrow_mut().states.get_mut("two").unwrap().copies.clear();
+            soon("both found", &|| app.borrow().states["two"].copies.len() == 2);
+            assert_eq!((label(), row().outside_label.as_str()), ("Close Game".into(), ""));
+            assert!(app.borrow().copy("two").unwrap().account.is_none());
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            close(bnet_core::launch::NO_ACCOUNT);
+            soon("the other is left", &|| label() == "Play" && row().outside_label == "Close Game");
+            // That button, too, has only just come up, though the game was found before.
+            w.invoke_close_outside("two".into());
+            assert_eq!(row().outside_label, "Close Game");
             other.kill().unwrap();
             other.wait().unwrap();
-            assert_eq!(label(false), "Play");
-            app.borrow_mut().remove_game("found");
+            soon("closed for good", &|| app.borrow().states["two"].copies.is_empty());
+            // A test version asks for its account in the game: the launcher starts it without knowing one.
+            let ptr = bnet_core::config::Game { product: "wowt".into(), region: "eu".into(), launch_key: None, ..app.borrow().cfg.games["two"].clone() };
+            std::fs::create_dir_all(dir.join("prefix-two")).unwrap();
+            app.borrow_mut().cfg.games.insert("ptr".into(), ptr);
+            app.borrow_mut().play("ptr");
+            assert!(app.borrow().copy("ptr").is_some_and(|c| c.started_as.as_deref() == Some(bnet_core::launch::NO_ACCOUNT) && c.account.is_none()));
+            soon("the test version", &|| accounts() == [bnet_core::launch::NO_ACCOUNT]);
+            assert!(std::fs::read_to_string(proton.join("proton.calls")).unwrap().ends_with("ask WoW XX\n"));
+            app.borrow_mut().stop_game("ptr", Some(bnet_core::launch::NO_ACCOUNT.into()));
+            soon("the test version closed", &|| ["ptr", "two"].iter().all(|n| app.borrow().states[*n].copies.is_empty()));
+            app.borrow_mut().remove_game("ptr");
+            app.borrow_mut().remove_game("two");
+            std::fs::remove_file(&record).unwrap();
+
+            // A login token is good for one sign-in: it goes to the one that waits longest.
+            app.borrow_mut().token_wait = ["a", "b"].map(|n| (n.to_string(), 7, std::time::Instant::now(), crate::controller::Wanted::Lookup)).into();
+            let token = bnet_core::social::Event::GameToken { title: 7, token: Err("none".into()) };
+            let run = app.borrow().social_run;
+            app.borrow().tx.lock().unwrap().send(crate::controller::Msg::Social(run, token)).unwrap();
+            app.borrow_mut().drain();
+            assert_eq!(app.borrow_mut().token_wait.drain(..).map(|t| t.0).collect::<Vec<_>>(), ["b"]);
         }
         // Stopping a deletion ends it for good, so there the button is grey and does nothing.
         for (kind, label) in [(DownloadKind::Clean, "Freeing"), (DownloadKind::Delete { keep: true, prefix: false, last: true }, "Deleting")] {
@@ -3906,12 +4119,12 @@ mod tests {
             {
                 let mut a = app.borrow_mut();
                 a.play("beta");
-                assert!(!a.states.get("beta").is_some_and(|s| s.running) && a.error.take().is_some_and(|e| e.ends_with("is not available right now.")));
+                assert!(!a.states.get("beta").is_some_and(|s| !s.copies.is_empty()) && a.error.take().is_some_and(|e| e.ends_with("is not available right now.")));
                 a.enqueue("beta", bnet_core::config::DownloadKind::Update);
                 assert!(a.cfg.queue.is_empty() && a.error.take().is_some());
                 // It can be deleted; here that waits for the game to close.
                 a.cfg.games.get_mut("beta").unwrap().root = std::env::temp_dir().join("bnet-no-such-beta");
-                a.states.entry("beta".into()).or_default().running = true;
+                a.states.entry("beta".into()).or_default().copies = vec![Default::default()];
                 a.enqueue("beta", bnet_core::config::DownloadKind::Delete { keep: true, prefix: false, last: false });
                 assert!(a.error.is_none() && a.cfg.queue == ["beta"] && a.states["beta"].updating.is_none());
                 a.cfg.queue.clear();
@@ -3980,12 +4193,12 @@ mod tests {
         let done = || Check::Done(bnet_core::update::Status { local_version: "1.2".into(), remote_version: "1.2".into(), up_to_date: true });
         assert!(!a.can_clean("wow"), "nothing is installed");
         let wow = a.states.entry("wow".into()).or_default();
-        (wow.check, wow.running) = (Check::NotInstalled, true);
+        (wow.check, wow.copies) = (Check::NotInstalled, vec![Default::default()]);
         a.states.entry("classic".into()).or_default().check = done();
         assert!(!a.can_clean("classic"), "a version in the folder runs");
-        let running = std::mem::take(&mut a.states.get_mut("wow").unwrap().running);
+        a.states.get_mut("wow").unwrap().copies.clear();
         assert!(a.can_clean("wow") && a.can_clean("classic") && !a.can_clean("ow"));
-        a.states.get_mut("wow").unwrap().running = running;
+        a.states.get_mut("wow").unwrap().copies = vec![Default::default()];
         a.cfg.downloads.insert("wow".into(), bnet_core::config::Partial { kind: DownloadKind::Install, held: true, error: None, build: String::new(), full: 0, done: 0, started: 0 });
         a.ask_clean("wow");
         assert!(a.error.take().is_some_and(|e| e.contains("unfinished download")) && a.unused_ask.is_empty());
@@ -4001,13 +4214,13 @@ mod tests {
         let row = panel_row(&a, "classic", "", Some("classic"), "wow_classic").0;
         assert_eq!((row.version_text.as_str(), row.version_warn, row.label.as_str(), row.enabled), ("Version 1.2", false, "Freeing", false));
         // The other versions wait for it too, one that is not in the launcher included.
-        a.states.get_mut("wow").unwrap().running = false;
+        a.states.get_mut("wow").unwrap().copies.clear();
         for (n, product) in [(Some("wow"), "wow"), (None, "wowt")] {
             let row = panel_row(&a, "classic", "", n, product).0;
             assert_eq!((row.label.as_str(), row.enabled, row.progress_visible), ("Freeing", false, true));
             assert_eq!(row.progress_text.as_str(), "Freeing  2.0 GB / 4.0 GB  50%");
         }
-        a.states.get_mut("wow").unwrap().running = running;
+        a.states.get_mut("wow").unwrap().copies = vec![Default::default()];
         assert_eq!(download_progress(&a, "classic", a.states.get("classic")), (0.5, "Freeing  2.0 GB / 4.0 GB  50%".to_string()));
         a.states.remove("classic");
         a.pause("classic");
@@ -4123,10 +4336,10 @@ mod tests {
         a.delete_game(true, true);
         assert_eq!(a.cfg.downloads["classic"].kind, DownloadKind::Delete { keep: true, prefix: false, last: false }, "the question named no prefix");
         // It says what it waits for: another version runs from the same folder.
-        a.states.entry("wow".into()).or_default().running = true;
+        a.states.entry("wow".into()).or_default().copies = vec![Default::default()];
         let line = |a: &App| panel_row(a, "classic", "", Some("classic"), "wow_classic").0.version_text.to_string();
         assert_eq!(line(&a), "Will be deleted once the game is closed");
-        a.states.get_mut("wow").unwrap().running = false;
+        a.states.get_mut("wow").unwrap().copies.clear();
         assert_eq!(line(&a), "Queued to be deleted");
         a.selected = Some("classic".into());
         tell(crate::controller::Msg::UpdateDone("classic".into(), Ok(())));
@@ -4399,10 +4612,12 @@ mod tests {
                 let row = w.get_library().iter().find(|r| bnet_core::catalog::family_id(&r.product) == "wow").unwrap();
                 (row.quick_close.to_string(), row.quick_name.to_string())
             };
+            let own = || crate::controller::GameCopy { started_as: Some(bnet_core::launch::NO_ACCOUNT.into()), ..Default::default() };
             let state = |name: &str, running, stopping| {
                 let mut a = app.borrow_mut();
                 let st = a.states.get_mut(name).unwrap();
-                (st.running, st.stopping) = (running, stopping);
+                st.switched = None;
+                st.copies = if running { vec![crate::controller::GameCopy { stopping, ..own() }] } else { vec![] };
             };
             let title = |n: &str| game_title(&app.borrow(), n, &app.borrow().cfg.games[n].product);
             assert_eq!(close().0, "");
@@ -4439,8 +4654,20 @@ mod tests {
             app.borrow_mut().states.get_mut("live").unwrap().updating = None;
             set("era", Check::NotInstalled);
             assert_eq!(quick("wow"), ("Play".into(), "live".into(), true), "the one played last is gone");
-            app.borrow_mut().states.get_mut("live").unwrap().running = true;
+            app.borrow_mut().states.get_mut("live").unwrap().copies = vec![own()];
             grey("wow", "Game running");
+            // Beside one that something else started it can be started once more.
+            let running = || {
+                w.invoke_set_lib_filter(3);
+                w.get_library().iter().find(|r| bnet_core::catalog::family_id(&r.product) == "wow").unwrap().quick_running.to_string()
+            };
+            assert_eq!(running(), "");
+            app.borrow_mut().states.get_mut("live").unwrap().copies = vec![Default::default()];
+            assert_eq!((quick("wow"), running(), close()), (("Play".into(), "live".into(), true), "Game running".into(), ("Close Game".into(), "live".into())));
+            app.borrow_mut().cfg.queue.push("live".into());
+            assert_eq!((quick("wow"), running(), close()), (("Game running".into(), "live".into(), false), "".into(), ("Close Game".into(), "live".into())));
+            app.borrow_mut().cfg.queue.clear();
+            app.borrow_mut().states.get_mut("live").unwrap().copies = vec![own()];
             assert_eq!(quick("w3"), ("Install".into(), "quick".into(), true));
             // Without one that is set up it is an install, unless Blizzard does not offer the game now.
             assert_eq!(quick("pro"), ("Install".into(), "".into(), true));
@@ -4491,13 +4718,14 @@ mod tests {
             for x in [60., 61.] {
                 w.window().dispatch_event(E::PointerMoved { position: slint::LogicalPosition::new(x, spot as f32) });
             }
-            app.borrow_mut().states.get_mut("quick").unwrap().running = true;
+            app.borrow_mut().states.get_mut("quick").unwrap().copies = vec![own()];
             w.invoke_set_lib_filter(3);
             click(spot);
             assert_eq!((w.get_add_open(), w.get_selected()), (false, -1));
             // Nor at the end of a longer label than the one that comes with the start.
             w.invoke_lib_search_changed("world of warcraft".into());
-            app.borrow_mut().states.get_mut("live").unwrap().running = false;
+            state("live", false, false);
+            state("era", false, false);
             set("era", done(true));
             assert_eq!(quick("wow").0, "Play Classic Era");
             let click = |x: i32| {
@@ -4512,10 +4740,10 @@ mod tests {
                     w.invoke_select_game("".into());
                     settle();
                 }
-                app.borrow().states["era"].running
+                !app.borrow().states["era"].copies.is_empty()
             });
             let end = end.expect("the button is on the card");
-            let stopping = || app.borrow().states["era"].stopping;
+            let stopping = || app.borrow().states["era"].copies.iter().any(|c| c.stopping);
             // Longer than between the clicks of a double click.
             let pause = || std::thread::sleep(std::time::Duration::from_millis(550));
             pause();
@@ -4563,9 +4791,9 @@ mod tests {
             state("era", false, false);
             assert_eq!(quick("wow").0, "Play Classic Era");
             click(60);
-            assert!(!app.borrow().states["era"].running);
+            assert!(app.borrow().states["era"].copies.is_empty());
             click(60);
-            assert!(app.borrow().states["era"].running);
+            assert!(!app.borrow().states["era"].copies.is_empty());
             // Another game is under the mouse by then, after a search: its button works at once.
             pause();
             grey("wow", "Game running");
@@ -4587,7 +4815,7 @@ mod tests {
             app.borrow_mut().tray_rx = rx;
             assert!(!app.borrow_mut().poll_tray());
             tray.send(crate::tray::TrayEvent::Play("era".into())).unwrap();
-            assert!(app.borrow_mut().poll_tray() && app.borrow().states["era"].running);
+            assert!(app.borrow_mut().poll_tray() && !app.borrow().states["era"].copies.is_empty());
             // Another version runs by the second click: that one is asked about first.
             pause();
             grey("wow", "Game running");
@@ -4597,29 +4825,53 @@ mod tests {
             state("live", true, false);
             grey("wow", "Game running");
             click(60);
-            assert!(!app.borrow().states["live"].stopping);
+            assert!(!app.borrow().states["live"].copies.iter().any(|c| c.stopping));
             click(60);
-            assert!(app.borrow().states["live"].stopping);
+            assert!(app.borrow().states["live"].copies.iter().any(|c| c.stopping));
             // It had not started yet, so there was nothing to close: it can still be closed once it has.
             for _ in 0..100 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 app.borrow_mut().drain();
-                if !app.borrow().states["live"].stopping {
+                if !app.borrow().states["live"].copies.iter().any(|c| c.stopping) {
                     break;
                 }
             }
-            assert_eq!((app.borrow().states["live"].running, app.borrow().states["live"].stopping), (true, false));
+            assert_eq!((!app.borrow().states["live"].copies.is_empty(), app.borrow().states["live"].copies.iter().any(|c| c.stopping)), (true, false));
             state("live", false, false);
             state("era", true, false);
             // Once the mouse was elsewhere, the button is as short as its label again.
             away();
             // The start failed meanwhile, as there is no such game.
-            app.borrow_mut().states.get_mut("era").unwrap().running = true;
+            state("era", true, false);
             grey("wow", "Game running");
             click(end);
             assert!(w.get_selected() >= 0, "beside the button");
             w.invoke_select_game("".into());
             settle();
+            // One that something else started has two buttons: the upper one closes it, the lower one starts it once more.
+            let found = || {
+                pause();
+                state("era", false, false);
+                app.borrow_mut().states.get_mut("era").unwrap().copies = vec![Default::default()];
+                assert_eq!((quick("wow"), running()), (("Play Classic Era".into(), "era".into(), true), "Game running".into()));
+            };
+            let upper = || {
+                let (position, button) = (slint::LogicalPosition::new(60., spot as f32 - 34.), PointerEventButton::Left);
+                for e in [E::PointerMoved { position }, E::PointerMoved { position }, E::PointerPressed { position, button }, E::PointerReleased { position, button }] {
+                    w.window().dispatch_event(e);
+                }
+            };
+            found();
+            upper();
+            assert!(!stopping());
+            upper();
+            assert!(stopping() && app.borrow().states["era"].copies.len() == 1);
+            found();
+            click(60);
+            assert!(!stopping() && app.borrow().copy("era").is_some() && app.borrow().outside("era").is_some());
+            assert_eq!(running(), "");
+            click(60);
+            assert_eq!(w.get_selected(), -1, "the second click of a double click");
             w.invoke_lib_search_changed("".into());
             let mut a = app.borrow_mut();
             a.states.retain(|n, _| !["live", "era", "quick"].contains(&n.as_str()));

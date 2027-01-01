@@ -918,12 +918,23 @@ fn is_here(pid: u32, arg: &str, dir: &Path) -> Option<bool> {
     named.or_else(|| place(Path::new(mapped_exe(&path.to_lowercase(), &read("maps"))?)))
 }
 
-/// Whether a program from `dir`, which is `root` or a folder in it, runs. Proton alone does not count: it stays until
-/// everything in the Wine prefix has ended. `unsure` is the answer for one that may be of another install in a folder
-/// of the same name.
-pub(crate) fn runs_here(root: &Path, dir: &Path, unsure: bool) -> bool {
-    let Some(folder) = folder_in(root, dir) else { return false };
-    processes().filter(|(_, cmd)| is_program_of(cmd, &folder)).any(|(pid, cmd)| is_here(pid, cmd.split('\0').next().unwrap_or_default(), dir).unwrap_or(unsure))
+/// The programs from `dir`, which is `root` or a folder in it, that run. Proton alone does not count: it stays until
+/// everything in the Wine prefix has ended. `unsure`: whether one counts that may be of another install in a folder of
+/// the same name.
+pub(crate) fn programs_here(root: &Path, dir: &Path, unsure: bool) -> Vec<u32> {
+    let Some(folder) = folder_in(root, dir) else { return vec![] };
+    let here = |(pid, cmd): &(u32, String)| is_here(*pid, cmd.split('\0').next().unwrap_or_default(), dir).unwrap_or(unsure);
+    processes().filter(|(_, cmd)| is_program_of(cmd, &folder)).filter(here).map(|(pid, _)| pid).collect()
+}
+
+/// Whether the process has a connection to `port` of another machine.
+pub(crate) fn connected_to(pid: u32, port: u16) -> bool {
+    let port = format!(":{port:04X}");
+    let tables = ["tcp", "tcp6"].map(|t| std::fs::read_to_string(format!("/proc/{pid}/net/{t}")).unwrap_or_default());
+    // Local address, remote address, state (01: connected), ..., inode.
+    let open = tables.iter().flat_map(|t| t.lines().map(|l| l.split_whitespace().collect::<Vec<_>>())).filter(|f| f.len() > 9 && f[2].ends_with(&port) && f[3] == "01");
+    let sockets: Vec<PathBuf> = open.map(|f| format!("socket:[{}]", f[9]).into()).collect();
+    !sockets.is_empty() && std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten().any(|f| std::fs::read_link(f.path()).is_ok_and(|l| sockets.contains(&l)))
 }
 
 pub fn game_running(root: &Path) -> bool {
