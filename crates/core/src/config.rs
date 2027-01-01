@@ -222,6 +222,9 @@ pub struct Settings {
     /// The order of the games in the library, once one was moved; a game that is not in here comes last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub library_order: Vec<String>,
+    /// The game started last of each game family, for the button on its card.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_played: BTreeMap<String, String>,
     /// Fades and slides between states.
     #[serde(default = "yes")]
     pub animations: bool,
@@ -312,6 +315,7 @@ impl Default for Settings {
             not_owned: BTreeSet::new(),
             unavailable: BTreeSet::new(),
             library_order: vec![],
+            last_played: BTreeMap::new(),
             animations: true,
             check_for_updates: true,
             show_whats_new: true,

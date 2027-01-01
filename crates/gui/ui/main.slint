@@ -160,6 +160,12 @@ export struct LibRow {
     favorite: bool,
     installed: bool,
     can-favorite: bool,
+    // what the button on the card says, whether it can be clicked, and the game it is for
+    quick: string,
+    quick-on: bool,
+    // what it says after a click while the game runs, for a second one that closes it; empty: it cannot be closed
+    quick-close: string,
+    quick-name: string,
 }
 
 /// An article of a game's news.
@@ -391,6 +397,8 @@ component LibCard inherits Rectangle {
     in property <bool> drag-active;
     callback open();
     callback star();
+    callback quick();
+    callback quick-stop();
     callback drag-by(length, length);
     callback drag-end();
     callback drag-cancel();
@@ -446,6 +454,39 @@ component LibCard inherits Rectangle {
         background: star-ta.has-hover ? #000000a0 : #00000070;
         Text { text: root.game.favorite ? "★" : "☆"; color: root.game.favorite ? P.warn : white; font-size: 16px * Fonts.scale; horizontal-alignment: center; vertical-alignment: center; }
         star-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.star(); } }
+    }
+    Rectangle {
+        x: body.x + 8px; y: body.y + 250px - self.height - 8px; border-radius: 3px;
+        // It does not shrink under the mouse after the click: the second one of a double click would open the page.
+        property <length> clicked-width;
+        // the running game the first click was for; the second one closes it
+        property <string> asked;
+        property <string> product: root.game.product;
+        changed product => { self.asked = ""; }
+        property <bool> closes: root.game.quick-close != "" && self.asked == root.game.quick-name;
+        width: min(parent.width - 16px, max(self.clicked-width, quick-full.preferred-width + 20px)); height: 28px * Fonts.scale;
+        visible: !root.drag-active && (quick-ta.has-hover || ta.has-hover);
+        background: self.closes ? (quick-ta.has-hover ? #d9626a : #c94b53) : !root.game.quick-on ? #1b202a : quick-ta.has-hover ? P.accent-hover : P.accent;
+        // The same text at full size, unseen: its width says how far the shown text has to shrink to fit.
+        quick-full := Text { text: parent.closes ? root.game.quick-close : root.game.quick; font-size: 13px * Fonts.scale; font-weight: 700; opacity: 0; x: 0; y: 0; width: self.preferred-width; }
+        Text {
+            x: 10px; width: parent.width - 20px; height: 100%; text: quick-full.text; color: parent.closes || root.game.quick-on ? white : P.weak; font-weight: 700; overflow: elide; vertical-alignment: center;
+            font-size: 13px * Fonts.scale * min(1, self.width / quick-full.preferred-width);
+        }
+        quick-ta := TouchArea {
+            mouse-cursor: root.game.quick-on || root.game.quick-close != "" ? MouseCursor.pointer : MouseCursor.default;
+            clicked => {
+                parent.clicked-width = parent.width;
+                if parent.closes { parent.asked = ""; root.quick-stop(); }
+                else if root.game.quick-close != "" { parent.asked = root.game.quick-name; }
+                // meant for the game, which has ended since: it does not start again
+                else if parent.asked != "" { parent.asked = ""; }
+                else if root.game.quick-on { root.quick(); }
+            }
+            // The second click of one that started the game asks for nothing.
+            double-clicked => { parent.asked = ""; }
+            changed has-hover => { if !self.has-hover { parent.clicked-width = 0; parent.asked = ""; } }
+        }
     }
 }
 
@@ -666,6 +707,8 @@ export component MainWindow inherits Window {
     callback pick-version(string);
     callback install-product(string);
     callback set-lib-filter(int);
+    callback quick-start(string);
+    callback quick-stop(string);
     callback lib-search-changed(string);
     callback toggle-favorite(string);
     // moves a favorite to a place (an index in the favorites strip)
@@ -1334,6 +1377,8 @@ export component MainWindow inherits Window {
                                         drag-cancel => { area.from = -1; }
                                         open => { if r.name != "" { root.select-game(r.name); } else { root.install-product(r.product); } }
                                         star => { root.toggle-favorite(r.name); }
+                                        quick-stop => { root.quick-stop(r.quick-name); }
+                                        quick => { if r.quick-name != "" { root.quick-start(r.quick-name); } else { root.install-product(r.product); } }
                                     }
                                 }
                                 if root.library.length == 0: Text { x: 16px; y: 24px; text: "No games match."; color: P.weak; font-size: 15px * Fonts.scale; }

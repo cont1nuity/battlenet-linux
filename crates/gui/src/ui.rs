@@ -351,6 +351,32 @@ fn give_popout_icon(app: &App, m: &Models) {
     }
 }
 
+/// What the main button of a set-up game says, and whether it can be clicked.
+fn main_button(app: &App, name: &str) -> (&'static str, bool) {
+    let st = app.states.get(name);
+    let (running, updating, stopping) = st.map(|s| (s.running, s.updating.is_some(), s.stopping)).unwrap_or_default();
+    let not_installed = matches!(st.map(|s| &s.check), Some(Check::NotInstalled));
+    if running {
+        (if stopping { "Closing..." } else { "Close Game" }, !stopping)
+    } else if updating {
+        (busy_label(app, name), !st.is_some_and(|s| s.cancelling) && !app.cleans(name))
+    } else if app.cfg.queue.iter().any(|q| q == name) {
+        ("Queued", true)
+    } else if app.unavailable(name) {
+        (if not_installed { "Install" } else { "Play" }, false)
+    } else if app.cleaning_in_folder(name).is_some() {
+        ("Freeing", false)
+    } else if app.folder_downloading(name) {
+        ("Downloading", false)
+    } else if app.outdated(name) || matches!(st.map(|s| &s.check), Some(Check::Done(s)) if !s.up_to_date && !app.cleans(name)) {
+        ("Update", true)
+    } else if not_installed {
+        (if app.install_record(name) { "Resume" } else { "Install" }, true)
+    } else {
+        ("Play", true)
+    }
+}
+
 fn sync(app: &App, w: &MainWindow, m: &Models) {
     sync_install(app, w, m);
     if app.gs_changed.take() {
@@ -452,9 +478,36 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
                 Some(n) if family_name(fam) == fam.as_str() => game_title(app, n, &app.cfg.games[n].product),
                 _ => family_name(fam).to_string(),
             };
-            let (status, color) = if installed.iter().any(|n| app.states.get(*n).is_some_and(|s| s.running)) {
+            let played: Vec<&String> = members.iter().copied().filter(|n| app.states.get(*n).is_some_and(|s| s.running)).collect();
+            let playing = !played.is_empty();
+            let loading = members.iter().find(|n| app.states.get(**n).is_some_and(|s| s.updating.is_some()));
+            // The card's own button is the main button of the version played last. While the game is busy it says with what.
+            let ready = |n: &&String| installed.contains(n) && !app.unavailable(n);
+            let last = members.iter().copied().find(|n| app.cfg.settings.last_played.get(fam) == Some(*n));
+            let closes = |n: &&String| played.contains(n) && !app.states[*n].stopping;
+            let close = last.filter(closes).or_else(|| played.iter().copied().find(closes));
+            let quick_name = close.or_else(|| last.filter(ready)).or_else(|| installed.iter().copied().find(ready)).or_else(|| members.iter().copied().find(|n| app.installs(n) && !app.unavailable(n))).or(lead);
+            let (label, quick_on) = if playing {
+                (if close.is_some() { "Game running" } else { "Closing..." }, false)
+            } else if let Some(n) = loading {
+                (busy_label(app, n), false)
+            } else if members.iter().any(|n| app.cfg.queue.contains(*n)) {
+                ("Queued", false)
+            } else {
+                quick_name.map_or(("Install", !app.cfg.settings.unavailable.contains(fam)), |n| main_button(app, n))
+            };
+            let named = |label: &str, n: &String| {
+                let title = game_title(app, n, &app.cfg.games[n].product);
+                format!("{label} {}", title.strip_prefix("WoW: ").unwrap_or(&title))
+            };
+            let quick = match quick_name {
+                Some(n) if quick_on && (installed.len() > 1 || (label == "Resume" && members.len() > 1)) => named(label, n),
+                _ => label.to_string(),
+            };
+            let quick_close = close.map(|n| if played.len() > 1 { named("Close", n) } else { "Close Game".into() });
+            let (status, color) = if playing {
                 ("Playing".to_string(), GOOD)
-            } else if let Some(n) = members.iter().find(|n| app.states.get(**n).is_some_and(|s| s.updating.is_some())) {
+            } else if let Some(n) = loading {
                 (busy_label(app, n).to_string(), ACCENT)
             } else if installed.iter().any(|n| !app.unavailable(n) && app.has_update(n)) {
                 ("Update available".to_string(), WARN)
@@ -496,6 +549,10 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
                     favorite,
                     installed: !installed.is_empty(),
                     can_favorite: lead.is_some(),
+                    quick: ss(quick),
+                    quick_on,
+                    quick_close: ss(quick_close.unwrap_or_default()),
+                    quick_name: ss(quick_name.map_or("", |n| n.as_str())),
                 });
             }
         }
@@ -519,7 +576,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
     if let Some(name) = app.selected.as_deref().filter(|n| app.cfg.games.contains_key(*n)) {
         let game = &app.cfg.games[name];
         let st = app.states.get(name);
-        let (running, updating, stopping) = st.map(|s| (s.running, s.updating.is_some(), s.stopping)).unwrap_or_default();
+        let (running, updating) = st.map(|s| (s.running, s.updating.is_some())).unwrap_or_default();
         let gone = app.unavailable(name);
         let (version, can_update, checking) = match st.map(|s| &s.check) {
             _ if gone => (NOT_AVAILABLE.into(), false, false),
@@ -608,25 +665,7 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         w.set_version_warn(can_update && app.newest(name).is_none() || failed.is_some());
         let not_installed = matches!(st.map(|s| &s.check), Some(Check::NotInstalled));
         let cleaning = app.cleaning_in_folder(name);
-        let (label, enabled) = if running {
-            (if stopping { "Closing..." } else { "Close Game" }, !stopping)
-        } else if updating {
-            (busy_label(app, name), !st.is_some_and(|s| s.cancelling) && !app.cleans(name))
-        } else if app.cfg.queue.iter().any(|q| q == name) {
-            ("Queued", true)
-        } else if gone {
-            (if not_installed { "Install" } else { "Play" }, false)
-        } else if cleaning.is_some() {
-            ("Freeing", false)
-        } else if app.folder_downloading(name) {
-            ("Downloading", false)
-        } else if can_update {
-            ("Update", true)
-        } else if not_installed {
-            (if app.install_record(name) { "Resume" } else { "Install" }, true)
-        } else {
-            ("Play", true)
-        };
+        let (label, enabled) = main_button(app, name);
         w.set_primary_label(ss(label));
         w.set_primary_hover(ss(if updating && !running { "Pause" } else { "" }));
         w.set_primary_enabled(enabled);
@@ -906,38 +945,24 @@ fn waiting_delete(app: &App, name: &str) -> Option<String> {
 /// One version shown beside the page's own: the same Play, Install, Update or Close as on the page.
 fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &str) -> (PanelRow, Vec<PanelLicense>) {
     let st = game.and_then(|n| app.states.get(n));
-    let (running, updating, stopping) = st.map(|s| (s.running, s.updating.is_some(), s.stopping)).unwrap_or_default();
+    let (running, updating) = st.map(|s| (s.running, s.updating.is_some())).unwrap_or_default();
     let gone = app.cfg.settings.unavailable.contains(product);
     let cleaning = app.cleaning_in_folder(game.unwrap_or(lead));
-    let (version, warn, installed, can_update) = match (game, st.map(|s| &s.check)) {
-        (_, check) if gone => (NOT_AVAILABLE.to_string(), false, game.is_some() && !matches!(check, Some(Check::NotInstalled)), false),
-        (Some(n), _) if app.outdated(n) => (unlisted_text(app, n), app.newest(n).is_none(), true, true),
-        (None, _) | (_, Some(Check::NotInstalled)) => ("Not installed".to_string(), false, false, false),
-        (Some(n), Some(Check::Done(s))) if s.up_to_date || app.cleans(n) => (format!("Version {}", s.local_version), false, true, false),
-        (_, Some(Check::Done(s))) => (update_text(s), true, true, true),
-        (_, Some(Check::Checking)) => ("Checking for updates...".to_string(), false, true, false),
-        _ => (String::new(), false, true, false),
+    let (version, warn) = match (game, st.map(|s| &s.check)) {
+        _ if gone => (NOT_AVAILABLE.to_string(), false),
+        (Some(n), _) if app.outdated(n) => (unlisted_text(app, n), app.newest(n).is_none()),
+        (None, _) | (_, Some(Check::NotInstalled)) => ("Not installed".to_string(), false),
+        (Some(n), Some(Check::Done(s))) if s.up_to_date || app.cleans(n) => (format!("Version {}", s.local_version), false),
+        (_, Some(Check::Done(s))) => (update_text(s), true),
+        (_, Some(Check::Checking)) => ("Checking for updates...".to_string(), false),
+        _ => (String::new(), false),
     };
     let failed = game.and_then(|n| download_error(app, n).or_else(|| waiting_delete(app, n)));
     let (version, warn) = (failed.clone().unwrap_or(version), warn || failed.is_some());
-    let (label, enabled) = if running {
-        (if stopping { "Closing..." } else { "Close Game" }, !stopping)
-    } else if let Some(n) = game.filter(|_| updating) {
-        (busy_label(app, n), !st.is_some_and(|s| s.cancelling) && !app.cleans(n))
-    } else if game.is_some_and(|n| app.cfg.queue.iter().any(|q| q == n)) {
-        ("Queued", true)
-    } else if gone {
-        (if installed { "Play" } else { "Install" }, false)
-    } else if cleaning.is_some() {
-        ("Freeing", false)
-    } else if game.is_some_and(|n| app.folder_downloading(n)) {
-        ("Downloading", false)
-    } else if !installed {
-        (if game.is_some_and(|n| app.install_record(n)) { "Resume" } else { "Install" }, true)
-    } else if can_update {
-        ("Update", true)
-    } else {
-        ("Play", true)
+    let (label, enabled) = match game {
+        Some(n) => main_button(app, n),
+        None if !gone && cleaning.is_some() => ("Freeing", false),
+        None => ("Install", !gone),
     };
     let cleaning_bar = || cleaning.map(|n| download_progress(app, n, app.states.get(n))).unwrap_or_default();
     let progress = match game {
@@ -1679,6 +1704,15 @@ fn open_install(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, name: &str
     true
 }
 
+/// A click on the main button of `name`, on its page or on its card.
+fn click_main(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, name: &str) {
+    if open_install(app, win, m, name) {
+        return;
+    }
+    app.borrow_mut().main_action(name);
+    sync(&app.borrow(), win, m);
+}
+
 /// Opens the add-game dialog on installing `product`, for the set-up game `again` if there is one.
 fn open_add(app: &Rc<RefCell<App>>, win: &MainWindow, m: &Models, product: &str, near: Option<std::path::PathBuf>, again: Option<(String, bnet_core::config::Game)>) {
     use bnet_core::catalog::CATALOG;
@@ -1853,6 +1887,8 @@ fn release_pointer<C: ComponentHandle + 'static>(win: &C, x: f32, y: f32) {
 /// Hides a window. On Wayland that empties Slint's text cache, and a text that changes later would keep its old width and be cut
 /// off. A new scale makes every text measure itself again.
 pub(crate) fn hide_window(w: &slint::Window) {
+    // Nothing else says that the mouse is gone: what it was on would still count as hovered when the window is back.
+    w.dispatch_event(slint::platform::WindowEvent::PointerExited);
     let _ = w.hide();
     let scale = w.scale_factor();
     for scale_factor in [scale * 2.0, scale] {
@@ -2123,13 +2159,22 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
         w.on_primary_clicked(move || {
             let Some(win) = weak.upgrade() else { return };
             let Some(n) = app.borrow().selected.clone() else { return };
-            if open_install(&app, &win, &m, &n) {
-                return;
-            }
-            app.borrow_mut().main_action(&n);
-            sync(&app.borrow(), &win, &m);
+            click_main(&app, &win, &m, &n);
         });
     }
+    {
+        let (app, weak, m) = (app.clone(), w.as_weak(), m.clone());
+        w.on_quick_start(move |n| {
+            let Some(win) = weak.upgrade() else { return };
+            click_main(&app, &win, &m, &n);
+        });
+    }
+    on!(on_quick_stop, |a, win, n| {
+        // It can have ended since the button said so.
+        if a.states.get(n.as_str()).is_some_and(|s| s.running && !s.stopping) {
+            a.stop_game(&n);
+        }
+    });
     on!(on_scan_repair, |a, win| {
         if let Some(n) = a.selected.clone() {
             a.start_now(&n, bnet_core::config::DownloadKind::Repair);
@@ -3013,7 +3058,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 };
                 a.web_wanted(want);
                 a.embed_tick(want.is_some() && !win.get_overlay_open());
-                a.poll_tray();
+                let changed = a.poll_tray() || changed;
                 a.remember_game();
                 // Not for the page a launcher in the tray reopened: it would start Wine at login.
                 if let Some(n) = a.selected.clone().filter(|_| a.live && win.window().is_visible()) {
@@ -4304,6 +4349,258 @@ mod tests {
             fav(hover, B::Left, x + 58., y);
             assert_eq!(menu_at(x + 58., y), "", "no menu for the one that moved in there");
             assert_eq!(order(), ["two", "one"]);
+        }
+        // The button on a game's card: the version played last, as its main button would, and grey while the game is busy.
+        {
+            use slint::platform::{PointerEventButton, WindowEvent as E};
+            // Closing looks for programs by the name of this folder: no real game's.
+            let root = |product: &str| dir.join(format!("no-such-{}", bnet_core::catalog::family_id(product)));
+            let game = |product: &str| bnet_core::config::Game { product: product.into(), root: root(product), ..crate::controller::account_game("eu".into()) };
+            let done = |up_to_date| Check::Done(bnet_core::update::Status { local_version: "1".into(), remote_version: "2".into(), up_to_date });
+            let set = |name: &str, check| app.borrow_mut().states.entry(name.into()).or_default().check = check;
+            let kept = std::mem::take(&mut app.borrow_mut().cfg.games);
+            app.borrow_mut().cfg.games.extend([("live".to_string(), game("wow")), ("era".to_string(), game("wow_classic_era")), ("quick".to_string(), game("w3"))]);
+            set("live", done(true));
+            set("era", done(true));
+            set("quick", Check::NotInstalled);
+            let quick = |family: &str| {
+                w.invoke_set_lib_filter(3);
+                let row = w.get_library().iter().find(|r| bnet_core::catalog::family_id(&r.product) == family).unwrap();
+                (row.quick.to_string(), row.quick_name.to_string(), row.quick_on)
+            };
+            let grey = |family: &str, label: &str| assert_eq!((quick(family).0.as_str(), quick(family).2), (label, false));
+            // What the second click would do, and to which version.
+            let close = || {
+                w.invoke_set_lib_filter(3);
+                let row = w.get_library().iter().find(|r| bnet_core::catalog::family_id(&r.product) == "wow").unwrap();
+                (row.quick_close.to_string(), row.quick_name.to_string())
+            };
+            let state = |name: &str, running, stopping| {
+                let mut a = app.borrow_mut();
+                let st = a.states.get_mut(name).unwrap();
+                (st.running, st.stopping) = (running, stopping);
+            };
+            let title = |n: &str| game_title(&app.borrow(), n, &app.borrow().cfg.games[n].product);
+            assert_eq!(close().0, "");
+            assert_eq!(quick("wow"), ("Play Retail".into(), "live".into(), true));
+            app.borrow_mut().play("era");
+            grey("wow", "Game running");
+            // A second start, for a click on a button that has not heard of the first, is none.
+            app.borrow_mut().cfg.settings.last_played.clear();
+            app.borrow_mut().play("era");
+            assert!(app.borrow().cfg.settings.last_played.is_empty());
+            let saved = bnet_core::config::Config::load(&bnet_core::config::config_path()).unwrap().settings.last_played;
+            assert_eq!(saved.get("wow").map(String::as_str), Some("era"));
+            app.borrow_mut().cfg.settings.last_played = saved;
+            assert_eq!(close(), ("Close Game".into(), "era".into()));
+            // Of two it says which one: the last one started, then the one that is left.
+            state("live", true, false);
+            assert_eq!(close(), ("Close Classic Era".into(), "era".into()));
+            state("era", true, true);
+            grey("wow", "Game running");
+            assert_eq!(close(), ("Close Retail".into(), "live".into()));
+            state("live", true, true);
+            grey("wow", "Closing...");
+            assert_eq!(close().0, "");
+            state("live", false, false);
+            state("era", false, false);
+            assert_eq!(quick("wow"), ("Play Classic Era".into(), "era".into(), true));
+            set("era", done(false));
+            assert_eq!(quick("wow").0, "Update Classic Era");
+            app.borrow_mut().cfg.queue.push("live".into());
+            grey("wow", "Queued");
+            app.borrow_mut().cfg.queue.clear();
+            app.borrow_mut().states.get_mut("live").unwrap().updating = Some(Default::default());
+            grey("wow", "Updating");
+            app.borrow_mut().states.get_mut("live").unwrap().updating = None;
+            set("era", Check::NotInstalled);
+            assert_eq!(quick("wow"), ("Play".into(), "live".into(), true), "the one played last is gone");
+            app.borrow_mut().states.get_mut("live").unwrap().running = true;
+            grey("wow", "Game running");
+            assert_eq!(quick("w3"), ("Install".into(), "quick".into(), true));
+            // Without one that is set up it is an install, unless Blizzard does not offer the game now.
+            assert_eq!(quick("pro"), ("Install".into(), "".into(), true));
+            app.borrow_mut().cfg.settings.unavailable.insert("pro".into());
+            grey("pro", "Install");
+            app.borrow_mut().cfg.settings.unavailable.insert("w3".into());
+            grey("w3", "Install");
+            ["pro", "w3"].iter().for_each(|p| assert!(app.borrow_mut().cfg.settings.unavailable.remove(*p)));
+
+            // With the mouse: it opens the install dialog, not the game's page.
+            w.set_nav_page(0);
+            w.invoke_select_game("".into());
+            w.invoke_lib_search_changed(title("quick").into());
+            assert_eq!(w.get_library().iter().count(), 1);
+            let settle = || {
+                for _ in 0..12 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    slint::platform::update_timers_and_animations();
+                }
+            };
+            settle();
+            let click = |y: i32| {
+                let (position, button) = (slint::LogicalPosition::new(60., y as f32), PointerEventButton::Left);
+                for e in [E::PointerMoved { position }, E::PointerPressed { position, button }, E::PointerReleased { position, button }] {
+                    w.window().dispatch_event(e);
+                }
+            };
+            // Down the card, whose picture opens the page, to the button at its lower end.
+            let mut pages = 0;
+            let spot = (340..700).step_by(20).find(|y| {
+                click(*y);
+                if w.get_selected() >= 0 {
+                    pages += 1;
+                    w.invoke_select_game("".into());
+                    settle();
+                }
+                w.get_add_open()
+            });
+            let spot = spot.expect("the button is on the card");
+            assert!(pages > 0);
+            // It started meanwhile, under the mouse: the second click of a double click does not open the page.
+            w.set_add_open(false);
+            while w.get_overlay_open() {
+                settle();
+            }
+            settle();
+            // The first move onto the card shows the button, the next one is on it.
+            for x in [60., 61.] {
+                w.window().dispatch_event(E::PointerMoved { position: slint::LogicalPosition::new(x, spot as f32) });
+            }
+            app.borrow_mut().states.get_mut("quick").unwrap().running = true;
+            w.invoke_set_lib_filter(3);
+            click(spot);
+            assert_eq!((w.get_add_open(), w.get_selected()), (false, -1));
+            // Nor at the end of a longer label than the one that comes with the start.
+            w.invoke_lib_search_changed("world of warcraft".into());
+            app.borrow_mut().states.get_mut("live").unwrap().running = false;
+            set("era", done(true));
+            assert_eq!(quick("wow").0, "Play Classic Era");
+            let click = |x: i32| {
+                let (position, button) = (slint::LogicalPosition::new(x as f32, spot as f32), PointerEventButton::Left);
+                for e in [E::PointerMoved { position }, E::PointerMoved { position }, E::PointerPressed { position, button }, E::PointerReleased { position, button }] {
+                    w.window().dispatch_event(e);
+                }
+            };
+            let end = (60..170).rev().step_by(4).find(|x| {
+                click(*x);
+                if w.get_selected() >= 0 {
+                    w.invoke_select_game("".into());
+                    settle();
+                }
+                app.borrow().states["era"].running
+            });
+            let end = end.expect("the button is on the card");
+            let stopping = || app.borrow().states["era"].stopping;
+            // Longer than between the clicks of a double click.
+            let pause = || std::thread::sleep(std::time::Duration::from_millis(550));
+            pause();
+            state("era", false, false);
+            assert_eq!(quick("wow").0, "Play Classic Era");
+            let first = std::time::Instant::now();
+            click(end);
+            click(end);
+            // On a slow machine they are two single clicks.
+            let double = first.elapsed() < std::time::Duration::from_millis(500);
+            grey("wow", "Game running");
+            assert_eq!(w.get_selected(), -1);
+            pause();
+            click(end);
+            assert!(!stopping() || !double, "the double click that started it did not ask");
+            // The second click has to be the next one: not after the mouse was elsewhere.
+            let away = || {
+                w.window().dispatch_event(E::PointerMoved { position: slint::LogicalPosition::new(60., spot as f32 - 100.) });
+                settle();
+            };
+            away();
+            state("era", true, false);
+            grey("wow", "Game running");
+            click(60);
+            assert!(!stopping());
+            click(60);
+            assert!(stopping());
+            grey("wow", "Closing...");
+            click(60);
+            assert_eq!(w.get_selected(), -1);
+            // Hidden to the tray in between: the mouse is gone.
+            pause();
+            state("era", true, false);
+            grey("wow", "Game running");
+            click(60);
+            hide_window(w.window());
+            settle();
+            pause();
+            state("era", true, false);
+            grey("wow", "Game running");
+            click(60);
+            assert!(!stopping());
+            // The game has ended by the second click, which does not start it again; the next one does.
+            pause();
+            state("era", false, false);
+            assert_eq!(quick("wow").0, "Play Classic Era");
+            click(60);
+            assert!(!app.borrow().states["era"].running);
+            click(60);
+            assert!(app.borrow().states["era"].running);
+            // Another game is under the mouse by then, after a search: its button works at once.
+            pause();
+            grey("wow", "Game running");
+            click(60);
+            state("quick", false, false);
+            w.invoke_lib_search_changed(title("quick").into());
+            settle();
+            click(60);
+            assert!(w.get_add_open());
+            w.set_add_open(false);
+            while w.get_overlay_open() {
+                settle();
+            }
+            w.invoke_lib_search_changed("world of warcraft".into());
+            settle();
+            // A start from the tray shows at once.
+            state("era", false, false);
+            let (tray, rx) = std::sync::mpsc::channel();
+            app.borrow_mut().tray_rx = rx;
+            assert!(!app.borrow_mut().poll_tray());
+            tray.send(crate::tray::TrayEvent::Play("era".into())).unwrap();
+            assert!(app.borrow_mut().poll_tray() && app.borrow().states["era"].running);
+            // Another version runs by the second click: that one is asked about first.
+            pause();
+            grey("wow", "Game running");
+            click(60);
+            pause();
+            state("era", false, false);
+            state("live", true, false);
+            grey("wow", "Game running");
+            click(60);
+            assert!(!app.borrow().states["live"].stopping);
+            click(60);
+            assert!(app.borrow().states["live"].stopping);
+            // It had not started yet, so there was nothing to close: it can still be closed once it has.
+            for _ in 0..100 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                app.borrow_mut().drain();
+                if !app.borrow().states["live"].stopping {
+                    break;
+                }
+            }
+            assert_eq!((app.borrow().states["live"].running, app.borrow().states["live"].stopping), (true, false));
+            state("live", false, false);
+            state("era", true, false);
+            // Once the mouse was elsewhere, the button is as short as its label again.
+            away();
+            // The start failed meanwhile, as there is no such game.
+            app.borrow_mut().states.get_mut("era").unwrap().running = true;
+            grey("wow", "Game running");
+            click(end);
+            assert!(w.get_selected() >= 0, "beside the button");
+            w.invoke_select_game("".into());
+            settle();
+            w.invoke_lib_search_changed("".into());
+            let mut a = app.borrow_mut();
+            a.states.retain(|n, _| !["live", "era", "quick"].contains(&n.as_str()));
+            a.cfg.settings.last_played.clear();
+            a.cfg.games = kept;
         }
         // A game the stored order does not know comes last.
         let family = app.borrow().library_families()[0].clone();
