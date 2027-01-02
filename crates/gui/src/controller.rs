@@ -9,7 +9,7 @@ use bnet_core::{launch, login};
 use crate::chat::Chats;
 use crate::downloads::{self as dl, World};
 use crate::problem::{self, explain};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CLEAN_BLOCKED: &str = "The disk space cannot be freed now: a version in this folder has an unfinished download. Finish or cancel it first.";
+
+/// How long no program of a game has to run before it counts as closed: one of them may only start the next.
+const GAME_GONE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 pub(crate) const PRODUCTS: &[&str] = &["wow", "wow_classic", "wow_classic_era", "wowt", "wowxptr", "wow_beta"];
 
@@ -37,6 +40,8 @@ pub(crate) enum Msg {
     Executable(String, bnet_core::fresh::ProductInfo),
     /// Another start of the launcher asked for this one's window.
     ShowWindow,
+    /// Games that run and that the launcher did not start.
+    Running(Vec<String>),
     Exited(String, Result<(), String>),
     /// The game was to be closed before any program of it ran.
     NotStopped(String),
@@ -463,6 +468,8 @@ pub(crate) struct App {
     /// Folders of the games found running, the ones this launcher did not start included, and when it last looked.
     playing_found: Vec<PathBuf>,
     playing_scanned: Option<Instant>,
+    running_looked: Option<Instant>,
+    running_look: Option<std::thread::JoinHandle<()>>,
     /// Some game ran when the queue last looked.
     was_playing: bool,
     /// Not a preview, which starts no downloads.
@@ -755,6 +762,8 @@ impl App {
             forced: Vec::new(),
             playing_found: Vec::new(),
             playing_scanned: None,
+            running_looked: None,
+            running_look: None,
             was_playing: false,
             live,
             reopened: None,
@@ -782,6 +791,35 @@ impl App {
         app.end_unavailable();
         app.pump();
         app
+    }
+
+    /// Looks for games that something else started, or that ran before the launcher did. All of /proc is read for it, so
+    /// not on this thread.
+    fn find_running(&mut self) {
+        self.running_looked = Some(Instant::now());
+        let idle = self.cfg.games.iter().filter(|(n, _)| !self.states.get(*n).is_some_and(|s| s.running));
+        let idle: BTreeMap<String, Game> = idle.map(|(n, g)| (n.clone(), g.clone())).collect();
+        let send = self.sender();
+        self.running_look = Some(std::thread::spawn(move || {
+            let found = launch::running(&idle);
+            if !found.is_empty() {
+                send(Msg::Running(found));
+            }
+        }));
+    }
+
+    /// Shows a game as running that the launcher did not start, until it has ended.
+    fn found_running(&mut self, name: String) {
+        let Some(game) = self.cfg.games.get(&name).cloned() else { return };
+        let st = self.states.entry(name.clone()).or_default();
+        if std::mem::replace(&mut st.running, true) {
+            return;
+        }
+        let send = self.sender();
+        std::thread::spawn(move || {
+            let r = launch::wait(&game, None, GAME_GONE).map_err(|e| e.to_string());
+            send(Msg::Exited(name, r));
+        });
     }
 
     pub(crate) fn sender(&self) -> impl Fn(Msg) + Send + Sync + 'static + use<> {
@@ -959,7 +997,7 @@ impl App {
             match launch::start(&game, &[], Some(&log_path)) {
                 Ok(mut c) => {
                     send(Msg::Started);
-                    let r = launch::wait(&game, &mut c, Duration::from_secs(10)).map_err(|e| e.to_string());
+                    let r = launch::wait(&game, Some(&mut c), GAME_GONE).map_err(|e| e.to_string());
                     send(Msg::Exited(name, r));
                     // Proton may outlive the game; it is still ours to collect when it ends.
                     let _ = c.wait();
@@ -1777,9 +1815,14 @@ impl App {
             any = true;
             self.pump();
         }
+        // A look can hang, on a network drive for one.
+        if self.running_looked.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) && self.running_look.as_ref().is_none_or(|t| t.is_finished()) {
+            self.find_running();
+        }
         while let Ok(m) = self.rx.try_recv() {
             any = true;
             match m {
+                Msg::Running(names) => names.into_iter().for_each(|n| self.found_running(n)),
                 Msg::ShowWindow => self.show_window(),
                 Msg::Status(n, r, tags) => {
                     // Asked before the game was deleted.
@@ -3027,9 +3070,14 @@ impl App {
         dl::finished(&mut self.cfg.queue, &mut self.cfg.downloads, name);
         self.cfg.settings.favorites.retain(|f| f != name);
         self.unused_ask.retain(|(n, _)| n != name);
-        // A download still stopping keeps its state, so its folder stays shut until it has.
-        if self.states.get(name).is_some_and(|s| s.updating.is_none()) {
-            self.states.remove(name);
+        // A download still stopping keeps its state, so its folder stays shut until it has. A running game stays known as
+        // running: added again it would be watched twice.
+        if let Some(s) = self.states.remove(name) {
+            if s.updating.is_some() {
+                self.states.insert(name.into(), s);
+            } else if s.running {
+                self.states.insert(name.into(), GameState { running: true, stopping: s.stopping, ..Default::default() });
+            }
         }
         if self.selected.as_deref() == Some(name) {
             self.selected = None;

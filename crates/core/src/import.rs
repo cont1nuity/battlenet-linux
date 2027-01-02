@@ -235,8 +235,13 @@ fn agent_products(data: &[u8]) -> anyhow::Result<Vec<(String, BuildInfoRow)>> {
         .collect())
 }
 
-/// A Windows path of the prefix as a path here, through the prefix's drive letters (`dosdevices/w:`); only when it is there.
+/// A Windows path of the prefix as a path here, only when it is there.
 fn unix_path(prefix: &Path, win: &str) -> Option<PathBuf> {
+    drive_path(prefix, win)?.canonicalize().ok()
+}
+
+/// The same through the prefix's drive letters (`dosdevices/w:`), with the links on the way.
+pub(crate) fn drive_path(prefix: &Path, win: &str) -> Option<PathBuf> {
     let (drive, rest) = win.split_once(':')?;
     let drive = drive.to_ascii_lowercase();
     if drive.len() != 1 {
@@ -247,7 +252,7 @@ fn unix_path(prefix: &Path, win: &str) -> Option<PathBuf> {
         p = prefix.join("drive_c");
     }
     p.extend(rest.split(['/', '\\']).filter(|c| !c.is_empty()));
-    p.canonicalize().ok()
+    Some(p)
 }
 
 /// The installs the official client in `prefix` keeps track of, wherever they are (often another drive), each with

@@ -3294,6 +3294,35 @@ mod tests {
         w.invoke_primary_clicked();
         assert_eq!(button(), ("Update".into(), "".into(), true));
         assert!(app.borrow().cfg.queue.is_empty() && !app.borrow().states["ow"].running);
+        // A game that something else starts shows "Close Game" until it has ended.
+        {
+            let root = dir.join(format!("Found Root_{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(".build.info"), "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0\neu|1|aa|bb||0|tpr/wow|h|s|tags||t|1.0||wow\n").unwrap();
+            std::fs::write(root.join("Game.exe"), "").unwrap();
+            let program = format!("exec -a 'Z:{}\\Game.exe' sleep 60", root.to_string_lossy().replace('/', "\\"));
+            let mut other = std::process::Command::new("bash").args(["-c", &program]).spawn().unwrap();
+            let game = bnet_core::config::Game { product: "pro".into(), root, exe: Some("Game.exe".into()), ..crate::controller::account_game("eu".into()) };
+            app.borrow_mut().cfg.games.insert("found".into(), game.clone());
+            let label = |running: bool| {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                while app.borrow().states.get("found").is_some_and(|s| s.running) != running && std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    app.borrow_mut().drain();
+                }
+                panel_row(&app.borrow(), "found", "", Some("found"), "pro").0.label.to_string()
+            };
+            assert_eq!(label(true), "Close Game");
+            // Taken out and added again it is still the same running game, with the one that watches it.
+            app.borrow_mut().states.get_mut("found").unwrap().lookup_tried = true;
+            app.borrow_mut().remove_game("found");
+            app.borrow_mut().cfg.games.insert("found".into(), game);
+            assert!(app.borrow().states["found"].running && !app.borrow().states["found"].lookup_tried, "its account may be another one now");
+            other.kill().unwrap();
+            other.wait().unwrap();
+            assert_eq!(label(false), "Play");
+            app.borrow_mut().remove_game("found");
+        }
         // Stopping a deletion ends it for good, so there the button is grey and does nothing.
         for (kind, label) in [(DownloadKind::Clean, "Freeing"), (DownloadKind::Delete { keep: true, prefix: false, last: true }, "Deleting")] {
             {

@@ -180,6 +180,13 @@ pub fn game_running_for(game: &Game) -> bool {
     crate::update::game_running(&game.root)
 }
 
+/// The names of those of `games` that run, whoever started them. A version without its program has no folder to tell it by.
+pub fn running(games: &BTreeMap<String, Game>) -> Vec<String> {
+    let roots = crate::update::running_in(games.values().map(|g| g.root.as_path()));
+    let runs = |g: &Game| roots.contains(&g.root.as_path()) && installed(g) && crate::update::runs_here(&g.root, &own_dir(g), false);
+    games.iter().filter(|(_, g)| runs(g)).map(|(n, _)| n.clone()).collect()
+}
+
 /// The folder of the game's own programs: other versions can run from the same install root. Also known while
 /// `.build.info` cannot be read.
 fn own_dir(game: &Game) -> PathBuf {
@@ -197,11 +204,11 @@ pub fn stop_game(game: &Game, grace: std::time::Duration) -> Result<bool> {
     if pids.is_empty() {
         return Ok(false);
     }
-    let ran = crate::update::program_running(&game.root, &dir);
+    let ran = crate::update::runs_here(&game.root, &dir, true);
     signal("-TERM", &pids);
     let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
-        if !crate::update::program_running(&game.root, &dir) {
+        if !crate::update::runs_here(&game.root, &dir, true) {
             return Ok(ran);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -228,14 +235,14 @@ pub fn start(game: &Game, extra_args: &[String], log: Option<&Path>) -> Result<s
     cmd.spawn().context("starting the game")
 }
 
-/// Waits until the game that `child` started has ended: its own programs are gone for `quiet`, as one of them may only
+/// Waits until the game that `child` started, or that ran already without one, has ended: its own programs are gone for `quiet`, as one of them may only
 /// start the next. Proton can stay longer, until every other program in the Wine prefix has ended, the Battle.net app
 /// included. It is left alone: another version of the game may be starting beside it.
-pub fn wait(game: &Game, child: &mut std::process::Child, quiet: std::time::Duration) -> std::io::Result<()> {
+pub fn wait(game: &Game, mut child: Option<&mut std::process::Child>, quiet: std::time::Duration) -> std::io::Result<()> {
     let dir = own_dir(game);
-    let mut last_seen = None;
-    while child.try_wait()?.is_none() {
-        if crate::update::program_running(&game.root, &dir) {
+    let mut last_seen = child.is_none().then(std::time::Instant::now);
+    while child.as_mut().map_or(Ok(None), |c| c.try_wait())?.is_none() {
+        if crate::update::runs_here(&game.root, &dir, true) {
             last_seen = Some(std::time::Instant::now());
         } else if last_seen.is_some_and(|t| t.elapsed() >= quiet) {
             break;
@@ -356,6 +363,8 @@ mod tests {
             crate::update::game_running(&game.root)
         });
         assert!(seen, "fake game not detected");
+        // Nothing tells whether it is of this install: it is not shown as running, but closing it still works.
+        assert!(!crate::update::runs_here(&game.root, &game.root, false) && crate::update::runs_here(&game.root, &game.root, true));
         assert_eq!(crate::update::running_in([d.path(), &game.root].into_iter()), [&game.root]);
         let t = std::time::Instant::now();
         assert!(stop_game(&game, std::time::Duration::from_secs(5)).unwrap());
@@ -384,20 +393,69 @@ mod tests {
         // Proton has the game's path as an argument. The launcher in it starts the game by its bare name and closes;
         // two seconds later the game ends, and Proton stays.
         let mut child = bash(r"(exec -a Game.exe ./Game.exe 2) & (exec -a 'Z:\Fake Root_9c1e\_retail_\Launcher.exe' sleep 0.3); wait; sleep 60; true");
-        let mut other = bash(r"exec -a 'Z:\Fake Root_9c1e\_classic_\WowClassic.exe' sleep 60");
+        std::fs::copy("/usr/bin/sleep", root.join("_classic_/WowClassic.exe")).unwrap();
+        let mut other = bash(r"exec -a 'Z:\a link\Fake Root_9c1e\_classic_\WowClassic.exe' ../_classic_/WowClassic.exe 60");
         let t = std::time::Instant::now();
-        wait(&game, &mut child, std::time::Duration::from_secs(1)).unwrap();
+        wait(&game, Some(&mut child), std::time::Duration::from_secs(1)).unwrap();
         let took = t.elapsed().as_secs_f32();
         assert!((2.4..10.0).contains(&took), "{took}");
         assert!(child.try_wait().unwrap().is_none() && other.try_wait().unwrap().is_none(), "nothing is stopped");
+
+        // A launcher started now finds the other version, not this one, nor one that is not there.
+        let of = |product: &str| Game { product: product.into(), exe: None, ..game.clone() };
+        // Nor another install in a folder of the same name: closing that one would end this game.
+        let twin = d.path().join("other/Fake Root_9c1e");
+        std::fs::create_dir_all(twin.join("_classic_")).unwrap();
+        for file in [".build.info", "_classic_/.flavor.info", "_classic_/WowClassic.exe"] {
+            std::fs::copy(root.join(file), twin.join(file)).unwrap();
+        }
+        let retail = Game { exe: Some("Game.exe".into()), ..game.clone() };
+        let twin = Game { root: twin, ..of("wow_classic") };
+        assert!(installed(&twin));
+        let games = [("retail", retail), ("classic", of("wow_classic")), ("beta", of("wow_beta")), ("twin", twin.clone())].map(|(n, g)| (n.to_string(), g)).into();
+        assert_eq!(running(&games), ["classic"]);
+        // When both run, closing one ends its program and its Proton, not those of the other.
+        // Both are `C:\...` to Wine, each in its own prefix.
+        for (prefix, g) in [("one", &game), ("two", &twin)] {
+            let drives = d.path().join(prefix).join("pfx/dosdevices");
+            std::fs::create_dir_all(&drives).unwrap();
+            symlink(g.root.parent().unwrap(), drives.join("c:")).unwrap();
+        }
+        let name = r"C:\Fake Root_9c1e\_classic_\WowClassic.exe";
+        let start = |script: &str, prefix: &str| {
+            let (var, other) = if prefix == "one" { ("WINEPREFIX", "STEAM_COMPAT_DATA_PATH") } else { ("STEAM_COMPAT_DATA_PATH", "WINEPREFIX") };
+            let mut bash = std::process::Command::new("bash");
+            bash.args(["-c", script, "proton", name]).env(var, d.path().join(prefix)).env_remove(other).spawn().unwrap()
+        };
+        let mut ended = [start(r#"exec -a "$1" sleep 60"#, "two"), start("sleep 60; true", "two")];
+        let mut stays = start("sleep 60; true", "one");
+        let both = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            running(&games) == ["classic", "twin"]
+        });
+        assert!(both, "{:?}", running(&games));
+        stop_game(&twin, std::time::Duration::from_secs(5)).unwrap();
+        ended.iter_mut().for_each(|c| assert!(c.wait().is_ok()));
+        wait(&twin, None, std::time::Duration::from_millis(100)).unwrap();
+        assert_eq!(running(&games), ["classic"]);
+        assert!(stays.try_wait().unwrap().is_none());
+        stays.kill().unwrap();
+        stays.wait().unwrap();
+        let classic = of("wow_classic");
+        let gone = std::thread::spawn(move || wait(&classic, None, std::time::Duration::from_millis(600)).unwrap());
 
         // Closing it ends its Proton, not the other version, whatever state the shared files are in.
         std::fs::remove_file(root.join(".build.info")).unwrap();
         assert!(!stop_game(&game, std::time::Duration::from_secs(5)).unwrap(), "no program of it ran");
         assert!(child.wait().is_ok());
         assert!(other.try_wait().unwrap().is_none() && crate::update::game_running(&root), "the other version goes on");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(!gone.is_finished());
         other.kill().unwrap();
         other.wait().unwrap();
+        gone.join().unwrap();
+        // One that ended before the first look is not waited for forever.
+        wait(&of("wow_classic"), None, std::time::Duration::from_millis(100)).unwrap();
         assert!(!crate::update::game_running(&root));
     }
 

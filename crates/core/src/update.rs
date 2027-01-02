@@ -819,10 +819,10 @@ fn is_exe_in(arg: &str, folder: &str) -> bool {
     full && arg.split_once(&format!("/{folder}/")).is_some_and(|(_, rest)| rest.contains(".exe"))
 }
 
-/// A command line that names an `.exe` below a folder called `folder` (lower case). Only an argument that is a path
-/// counts: a script or an editor that merely mentions both is no game.
-fn runs_from(cmdline: &str, folder: &str) -> bool {
-    cmdline.split('\0').any(|arg| is_exe_in(arg, folder))
+/// The arguments of a command line that name an `.exe` below a folder called `folder` (lower case). Only one that is a
+/// path counts: a script or an editor that merely mentions both is no game.
+fn args_in<'a>(cmdline: &'a str, folder: &'a str) -> impl Iterator<Item = &'a str> {
+    cmdline.split('\0').filter(move |arg| is_exe_in(arg, folder))
 }
 
 /// The same for a program of the game itself, not Proton starting one.
@@ -830,7 +830,7 @@ fn is_program_of(cmdline: &str, folder: &str) -> bool {
     cmdline.split('\0').next().is_some_and(|arg| is_exe_in(arg, folder))
 }
 
-/// The name of an install root, as `runs_from` wants it.
+/// The name of an install root, as `is_exe_in` wants it.
 fn folder_name(root: &Path) -> Option<String> {
     root.file_name().map(|n| n.to_string_lossy().to_lowercase())
 }
@@ -862,15 +862,16 @@ fn processes() -> impl Iterator<Item = (u32, String)> {
     })
 }
 
-/// `dir`, which is `root` or a folder in it, as `runs_from` wants it.
+/// `dir`, which is `root` or a folder in it, as `is_exe_in` wants it.
 fn folder_in(root: &Path, dir: &Path) -> Option<String> {
     root.parent().and_then(|p| dir.strip_prefix(p).ok()).map(|f| f.to_string_lossy().to_lowercase())
 }
 
-/// Pids of everything that runs a program from `dir`, which is `root` or a folder in it, Proton included.
+/// Pids of everything that runs a program from `dir`, which is `root` or a folder in it, Proton included. Not those of
+/// another install in a folder of the same name.
 pub(crate) fn game_pids(root: &Path, dir: &Path) -> Vec<u32> {
     let Some(folder) = folder_in(root, dir) else { return vec![] };
-    processes().filter(|(_, cmd)| runs_from(cmd, &folder)).map(|(pid, _)| pid).collect()
+    processes().filter(|(pid, cmd)| args_in(cmd, &folder).any(|arg| is_here(*pid, arg, dir) != Some(false))).map(|(pid, _)| pid).collect()
 }
 
 /// Those of `roots` a game runs in, with one look at the processes.
@@ -879,15 +880,45 @@ pub fn running_in<'a>(roots: impl Iterator<Item = &'a Path>) -> Vec<&'a Path> {
     roots.filter(|r| folder_name(r).is_some_and(|name| running.iter().any(|cmd| is_program_of(cmd, &name)))).collect()
 }
 
+/// Whether `arg` of the process `pid`, a path to an `.exe`, is a file in `dir`, or one in another folder of that name.
+/// None when nothing tells.
+fn is_here(pid: u32, arg: &str, dir: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    // Not the text of the path: links and mounts give one folder many.
+    let id = |p: &Path| p.metadata().ok().map(|m| (m.dev(), m.ino()));
+    let dir = id(dir)?;
+    let place = |file: &Path| {
+        let within = file.ancestors().any(|a| id(a) == Some(dir));
+        (within || file.exists()).then_some(within)
+    };
+    let read = |what: &str| String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/{what}")).unwrap_or_default()).into_owned();
+    let arg = arg.trim_start_matches('"').replace('\\', "/");
+    let path = arg.to_ascii_lowercase().find(".exe").map_or(&arg[..], |i| &arg[..i + 4]);
+    let path = path.strip_prefix("Z:").or_else(|| path.strip_prefix("z:")).unwrap_or(path);
+    let named = if path.starts_with('/') {
+        place(Path::new(path))
+    } else {
+        // Two prefixes can both have the game as `C:\...`.
+        let env = read("environ");
+        let var = |name: &str| env.split('\0').find_map(|v| v.strip_prefix(name)).map(PathBuf::from);
+        let prefixes = [var("STEAM_COMPAT_DATA_PATH="), var("WINEPREFIX=")].into_iter().flatten().flat_map(|p| [p.join("pfx"), p]);
+        prefixes.filter_map(|p| crate::import::drive_path(&p, path)).find_map(|file| place(&file))
+    };
+    named.or_else(|| place(Path::new(mapped_exe(&path.to_lowercase(), &read("maps"))?)))
+}
+
 /// Whether a program from `dir`, which is `root` or a folder in it, runs. Proton alone does not count: it stays until
-/// everything in the Wine prefix has ended.
-pub(crate) fn program_running(root: &Path, dir: &Path) -> bool {
-    folder_in(root, dir).is_some_and(|folder| processes().any(|(_, cmd)| is_program_of(&cmd, &folder)))
+/// everything in the Wine prefix has ended. `unsure` is the answer for one that may be of another install in a folder
+/// of the same name.
+pub(crate) fn runs_here(root: &Path, dir: &Path, unsure: bool) -> bool {
+    let Some(folder) = folder_in(root, dir) else { return false };
+    processes().filter(|(_, cmd)| is_program_of(cmd, &folder)).any(|(pid, cmd)| is_here(pid, cmd.split('\0').next().unwrap_or_default(), dir).unwrap_or(unsure))
 }
 
 pub fn game_running(root: &Path) -> bool {
     // A game started elsewhere may name the folder a link leads to.
-    program_running(root, root) || root.canonicalize().is_ok_and(|real| real != root && program_running(&real, &real))
+    let real = root.canonicalize().ok();
+    !running_in([Some(root), real.as_deref()].into_iter().flatten()).is_empty()
 }
 
 /// Whether `cmdline` is the program the official client updates games with. One without its folder may be it.
@@ -1136,7 +1167,7 @@ mod tests {
             "python3\0/opt/proton\0waitforexitandrun\0/mnt/Games/Overwatch/_retail_/Overwatch.exe",
             "c:\\windows\\system32\\steam.exe\0Z:\\mnt\\Games\\Overwatch\\Overwatch Launcher.exe",
         ] {
-            assert!(runs_from(game, "overwatch"), "{game}");
+            assert!(args_in(game, "overwatch").next().is_some(), "{game}");
         }
         assert!(is_program_of("W:\\Games\\Overwatch\\_retail_\\Overwatch.exe\0-uid\0pro", "overwatch"));
         assert!(!is_program_of("c:\\windows\\system32\\steam.exe\0Z:\\mnt\\Games\\Overwatch\\Overwatch.exe", "overwatch"), "Proton");
@@ -1147,7 +1178,7 @@ mod tests {
             "/mnt/Games/Overwatch Dev/tool.exe",
             "/usr/bin/edit\0/mnt/Games/Overwatch/notes.txt",
         ] {
-            assert!(!runs_from(other, "overwatch"), "{other}");
+            assert!(args_in(other, "overwatch").next().is_none(), "{other}");
         }
     }
 
@@ -1192,6 +1223,21 @@ mod tests {
         report_new(d.path(), paths.iter(), &rep);
         report_new(d.path(), paths[..1].iter(), &rep);
         assert_eq!(*seen.lock().unwrap(), ["Game.exe", "locales"]);
+    }
+
+    #[test]
+    fn a_program_is_told_from_one_in_another_folder_of_that_name() {
+        let d = tempfile::tempdir().unwrap();
+        let (game, other) = (d.path().join("a/Game"), d.path().join("b/Game"));
+        // Part of the game is on another disk.
+        std::fs::create_dir_all(d.path().join("disk/bin")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(other.join("bin")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("disk/bin"), game.join("bin")).unwrap();
+        std::fs::write(game.join("bin/Game.exe"), "").unwrap();
+        std::fs::write(other.join("bin/Game.exe"), "").unwrap();
+        let here = |root: &Path, file: &str| is_here(std::process::id(), &format!("\"Z:{}\\bin\\{file}\" -x", root.display()).replace('/', "\\"), &game);
+        assert_eq!((here(&game, "Game.exe"), here(&other, "Game.exe"), here(&other, "Gone.exe")), (Some(true), Some(false), None));
     }
 
     #[test]
