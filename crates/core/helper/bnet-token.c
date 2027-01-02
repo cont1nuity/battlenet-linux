@@ -264,6 +264,22 @@ static int cmd_set(const char *code, int n, char **pairs) {
     return ok ? 0 : 5;
 }
 
+/* ask <code> <REGION>: sets the region and takes the game account out, so that the game asks for one. Prints the one that
+   was there, or "none". */
+static int cmd_ask(const char *code, const char *region) {
+    char path[256], account[64] = "none";
+    DWORD n = sizeof account;
+    key_path(path, sizeof path, code);
+    HKEY k;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) != ERROR_SUCCESS) { puts("failed"); return 4; }
+    if (RegGetValueA(k, NULL, "GAME_ACCOUNT", RRF_RT_REG_SZ, NULL, account, &n) != ERROR_SUCCESS || n <= 1) strcpy(account, "none");
+    LONG gone = RegDeleteValueA(k, "GAME_ACCOUNT");
+    int ok = (gone == ERROR_SUCCESS || gone == ERROR_FILE_NOT_FOUND) && set_str(k, "REGION", region) && write_servers();
+    RegCloseKey(k);
+    puts(ok ? account : "failed");
+    return ok ? 0 : 5;
+}
+
 /* get <code> <name>: prints a plain string value or "none". */
 static int cmd_get(const char *code, const char *name) {
     char path[256], buf[256];
@@ -307,7 +323,8 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "export")) return cmd_export(argv[2]);
     if (argc >= 5 && argc % 2 == 1 && !strcmp(argv[1], "set")) return cmd_set(argv[2], argc - 3, argv + 3);
     if (argc == 4 && !strcmp(argv[1], "get")) return cmd_get(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "ask")) return cmd_ask(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "device")) return cmd_device();
-    fputs("usage: bnet-token write <code> <REGION> <TEXT> <SPEECH> <KEEP_TEXT> <KEEP_SPEECH> | clear <code> | check <code> | set <code> <name> <value>... | get <code> <name> | device\n", stderr);
+    fputs("usage: bnet-token write <code> <REGION> <TEXT> <SPEECH> <KEEP_TEXT> <KEEP_SPEECH> | clear <code> | check <code> | set <code> <name> <value>... | get <code> <name> | ask <code> <REGION> | device\n", stderr);
     return 1;
 }

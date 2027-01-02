@@ -523,15 +523,18 @@ fn launch_region(game: &Game) -> String {
 /// asks for its game account in the game. `region_set`: a login stored just now set the region already.
 pub fn keep_versions_apart(game: &Game, name: &str, region_set: bool) -> Result<()> {
     let product = game.product.as_str();
-    let mut s = account_login(game, name).filter(|_| !crate::catalog::is_test_realm(product));
+    let mut s = account_login(game, name);
+    if crate::catalog::is_test_realm(product) {
+        return ask_in_game(game, s.as_ref());
+    }
     let wanted = s.as_ref().and_then(|s| {
         s.choice(product).or_else(|| {
-            if !s.applied {
+            if !s.applied && s.before_test().is_none() {
                 return None;
             }
             // One that was set for another version must not carry over to this one.
             let current = game_account(game).ok().flatten();
-            s.licenses.iter().map(|l| l.name.clone()).find(|n| current.as_deref() == Some(n.as_str())).or_else(|| s.licenses.first().map(|l| l.name.clone()))
+            s.license_for(product, current.as_deref()).or_else(|| s.licenses.first().filter(|_| s.applied).map(|l| l.name.clone()))
         })
     });
     let wanted = wanted.filter(|w| valid_game_account(w));
@@ -548,9 +551,30 @@ pub fn keep_versions_apart(game: &Game, name: &str, region_set: bool) -> Result<
     Ok(())
 }
 
-/// Sets the region the game signs in at, as `keep_versions_apart` does, and leaves its game account alone.
-pub fn set_region(game: &Game) -> Result<()> {
-    set_values(game, &[("REGION", &launch_region(game))])
+/// Sets a development build's region and takes out the game account: with one there the game would not ask. A live one is
+/// remembered for the live versions nobody picked a license for.
+fn ask_in_game(game: &Game, login: Option<&Saved>) -> Result<()> {
+    let account = run_helper(game, &["ask", &launch_key(game)?, &launch_region(game)], None)?;
+    if account == "failed" {
+        bail!("token helper could not take out the game account");
+    }
+    if let Some(s) = login.filter(|s| account != "none" && (s.licenses.is_empty() || s.licenses.iter().any(|l| l.name == account))) {
+        write_choice(&s.account_id, BEFORE_TEST, &account)?;
+    }
+    Ok(())
+}
+
+/// Sets the region the game signs in at, as `keep_versions_apart` does, and leaves a live version's game account alone.
+pub fn set_region(game: &Game, name: &str) -> Result<()> {
+    let s = account_login(game, name);
+    if crate::catalog::is_test_realm(&game.product) {
+        return ask_in_game(game, s.as_ref());
+    }
+    let region = launch_region(game);
+    // A development build started since took it out.
+    let back = s.and_then(|s| s.before_test()).filter(|a| valid_game_account(a) && matches!(game_account(game), Ok(None)));
+    let values: Vec<(&str, &str)> = [("REGION", region.as_str())].into_iter().chain(back.as_deref().map(|a| ("GAME_ACCOUNT", a))).collect();
+    set_values(game, &values)
 }
 
 /// Run before starting a game that logs in with the saved login: the service wants a fresh token, so make one. True
@@ -747,6 +771,9 @@ fn choices_path() -> PathBuf {
     state_dir().join("license-choices.json")
 }
 
+/// Stands in the choices for a product: the license the live versions were set to when a development build took it out.
+const BEFORE_TEST: &str = "before-test";
+
 /// Which license each version of the game plays with, by account then product.
 fn all_choices() -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
     std::fs::read(choices_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -769,19 +796,30 @@ impl Saved {
         (list.is_empty() || list.iter().any(|l| l.name == pick)).then_some(pick)
     }
 
-    /// The license a version plays with: the one picked, else the one the game is set to (`registry`) when it is one of
-    /// the account's.
+    fn before_test(&self) -> Option<String> {
+        all_choices().get(&self.account_id)?.get(BEFORE_TEST).cloned()
+    }
+
+    /// The license a version plays with: the one picked, else the one the game is set to (`registry`) or was before a
+    /// development build, when it is one of the account's.
     pub fn license_for(&self, product: &str, registry: Option<&str>) -> Option<String> {
+        self.choice(product).or_else(|| self.first_known(product, [registry, self.before_test().as_deref()]))
+    }
+
+    fn first_known(&self, product: &str, names: [Option<&str>; 2]) -> Option<String> {
         let list = self.licenses_for(product);
-        self.choice(product).or_else(|| registry.filter(|r| list.iter().any(|l| l.name == *r)).map(str::to_string))
+        names.into_iter().flatten().find(|n| list.iter().any(|l| l.name == *n)).map(str::to_string)
     }
 }
 
 /// Remembers which license a version of the game plays with.
 pub fn set_choice(game: &Game, name: &str, product: &str, license: &str) -> Result<()> {
-    let s = account_login(game, name).context("not logged in")?;
+    write_choice(&account_login(game, name).context("not logged in")?.account_id, product, license)
+}
+
+fn write_choice(account_id: &str, product: &str, license: &str) -> Result<()> {
     let mut all = all_choices();
-    all.entry(s.account_id).or_default().insert(product.to_string(), license.to_string());
+    all.entry(account_id.to_string()).or_default().insert(product.to_string(), license.to_string());
     private_state_dir()?;
     std::fs::write(choices_path(), serde_json::to_vec(&all)?)?;
     Ok(())
@@ -1104,6 +1142,10 @@ mod tests {
         assert_eq!(s.license_for("wowt", Some("WoW1")), None, "a development build asks for its game account in the game");
         assert_eq!(s.license_for("wow", Some("WoW2")).as_deref(), Some("WoW2"));
         assert_eq!(s.license_for("wow", Some("WoW9")), None, "a setting that is not one of the live licenses is ignored");
+        // A development build takes the setting out; a live version gets back what it was.
+        assert_eq!(s.first_known("wow", [None, Some("WoW2")]).as_deref(), Some("WoW2"));
+        assert_eq!(s.first_known("wow", [Some("WoW1"), Some("WoW2")]).as_deref(), Some("WoW1"), "one set since counts more");
+        assert_eq!(s.first_known("wowt", [Some("WoW1"), Some("WoW2")]), None);
         let region = |product: &str, region: &str| launch_region(&Game { product: product.into(), region: region.into(), ..Game::default() });
         assert_eq!([region("wow", "eu"), region("wowxptr", "eu"), region("wow_classic_ptr", "us"), region("wow_beta", "cn")], ["EU", "XX", "XX", "CXX"]);
     }

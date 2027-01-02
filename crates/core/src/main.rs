@@ -316,6 +316,9 @@ async fn main() -> Result<()> {
                 if launch::game_running_for(g) {
                     bail!("close the game first");
                 }
+                if bnet_core::catalog::is_test_realm(&g.product) {
+                    bail!("a test version (PTR, beta) asks for its game account in the game");
+                }
                 login::set_game_account(g, &acct)?;
                 println!("{n}: now using {acct}");
             }
@@ -369,12 +372,11 @@ async fn main() -> Result<()> {
                 println!("{:?}", launch::command(g, &args)?);
                 return Ok(());
             }
-            let stored = tokio::task::block_in_place(|| login::prepare_launch(g, n)).unwrap_or_else(|e| {
+            if let Err(e) = tokio::task::block_in_place(|| login::prepare_launch(g, n)) {
                 eprintln!("could not make a fresh game login ({e:#}); starting with the saved one");
-                false
-            });
-            // A stored login set it already. Else the game could sign in where another version of it did.
-            if !stored && let Err(e) = tokio::task::block_in_place(|| login::set_region(g)) {
+            }
+            // Else the game could sign in where another version of it did, or with that one's game account.
+            if let Err(e) = tokio::task::block_in_place(|| login::set_region(g, n)) {
                 eprintln!("could not set the region the game signs in at ({e:#})");
             }
             let status = launch::start(g, &args, None)?.wait()?;
