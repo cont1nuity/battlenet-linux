@@ -43,8 +43,6 @@ pub struct Lookup {
     pub account_id: String,
     pub battletag: Option<String>,
     pub licenses: Vec<License>,
-    /// The licenses on the test servers (PTR and betas), listed with the others.
-    pub dev_licenses: Vec<License>,
 }
 
 pub struct Params<'a> {
@@ -71,10 +69,6 @@ pub fn endpoint(region: &str) -> Result<(String, u64)> {
     };
     Ok((format!("{}.actual.battle.net", region.to_lowercase()), id))
 }
-
-/// The region number of the test servers, where the licenses for the PTR and the betas live.
-pub const TEST_REGION: u64 = 98;
-
 
 // ---------- session ----------
 
@@ -256,16 +250,15 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, p: &Para
         if id == 0 || !seen.insert((id, program, region)) {
             bail!("malformed account list");
         }
-        if program == p.program && (region == p.region_id || region == TEST_REGION) {
-            handles.push((id, region, raw));
+        if program == p.program && region == p.region_id {
+            handles.push((id, raw));
         }
     }
     if handles.len() > MAX_LICENSES {
         bail!("too many accounts");
     }
     let mut licenses = Vec::new();
-    let mut dev_licenses = Vec::new();
-    for (id, region, raw) in handles {
+    for (id, raw) in handles {
         let mut req = Writer::default();
         req.bytes(1, &raw);
         let reply = ses.call(SVC_ACCOUNT, 201, &req.0).await?;
@@ -278,12 +271,10 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, p: &Para
         if !valid_license_name(&name) {
             bail!("unusable account name from the service");
         }
-        if region == TEST_REGION { dev_licenses.push(License { id, name }) } else { licenses.push(License { id, name }) }
+        licenses.push(License { id, name });
     }
-    for list in [&mut licenses, &mut dev_licenses] {
-        list.sort_by(|a, b| natural_key(&a.name).cmp(&natural_key(&b.name)).then(a.id.cmp(&b.id)));
-    }
-    Ok(Lookup { account_id: owner.to_string(), battletag: ses.battletag, licenses, dev_licenses })
+    licenses.sort_by(|a, b| natural_key(&a.name).cmp(&natural_key(&b.name)).then(a.id.cmp(&b.id)));
+    Ok(Lookup { account_id: owner.to_string(), battletag: ses.battletag, licenses })
 }
 
 /// Opens the TLS connection to a region's game-service endpoint.
@@ -388,7 +379,8 @@ mod tests {
         assert_eq!((h.method, h.hash), (108, Some(SVC_ACCOUNT)));
         let mut list = Writer::default();
         list.message(1, |l| {
-            for (id, prog, reg) in [(30, WOW, 2), (10, WOW, 2), (99, WOW, 1), (77, 1_213_670_227, 2), (20, WOW, 2), (40, WOW, TEST_REGION)] {
+            // 98 is the test servers' region.
+            for (id, prog, reg) in [(30, WOW, 2), (10, WOW, 2), (99, WOW, 1), (77, 1_213_670_227, 2), (20, WOW, 2), (40, WOW, 98)] {
                 l.bytes(1, &link(id, prog, reg));
             }
         });
@@ -411,13 +403,13 @@ mod tests {
         let (mut client, srv) = duplex(1 << 16);
         let t = tokio::spawn(server(srv, OWNER, 0, OWNER));
         let r = session(&mut client, &params()).await.unwrap();
+        // The server waits for a fourth account it would answer: the test servers' one, which is not asked for.
+        drop(client);
         t.await.unwrap();
         assert_eq!(r.battletag.as_deref(), Some("Tester#1234"));
         assert_eq!(r.account_id, "424242");
-        // Sorted by name, only the EU WoW links.
+        // Sorted by name, only the EU WoW links: a development build asks for its test server account in the game.
         assert_eq!(r.licenses.iter().map(|l| (l.id, l.name.as_str())).collect::<Vec<_>>(), vec![(10, "WoW1"), (20, "WoW2"), (30, "WoW3")]);
-        // The test servers' licenses come in the same list.
-        assert_eq!(r.dev_licenses.iter().map(|l| (l.id, l.name.as_str())).collect::<Vec<_>>(), vec![(40, "WoW4")]);
     }
 
     #[tokio::test]

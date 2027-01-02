@@ -369,8 +369,13 @@ async fn main() -> Result<()> {
                 println!("{:?}", launch::command(g, &args)?);
                 return Ok(());
             }
-            if let Err(e) = tokio::task::block_in_place(|| login::prepare_launch(g, n)) {
+            let stored = tokio::task::block_in_place(|| login::prepare_launch(g, n)).unwrap_or_else(|e| {
                 eprintln!("could not make a fresh game login ({e:#}); starting with the saved one");
+                false
+            });
+            // A stored login set it already. Else the game could sign in where another version of it did.
+            if !stored && let Err(e) = tokio::task::block_in_place(|| login::set_region(g)) {
+                eprintln!("could not set the region the game signs in at ({e:#})");
             }
             let status = launch::start(g, &args, None)?.wait()?;
             if !status.success() {

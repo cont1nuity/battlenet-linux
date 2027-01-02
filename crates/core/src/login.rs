@@ -27,9 +27,6 @@ pub struct Saved {
     /// Every WoW license of the account in this region, banned or not, as the game service lists them.
     #[serde(default)]
     pub licenses: Vec<crate::bgs::License>,
-    /// The same for the test servers (PTR and betas), which have licenses of their own.
-    #[serde(default)]
-    pub dev_licenses: Vec<crate::bgs::License>,
     /// A license was written for a game, so a game without a pick of its own must not start with it.
     #[serde(default)]
     pub applied: bool,
@@ -106,7 +103,6 @@ pub fn account_login(game: &Game, name: &str) -> Option<Saved> {
         region: game.region.to_uppercase(),
         battletag: same.iter().find_map(|s| s.battletag.clone()),
         licenses: same.iter().find(|s| !key.is_empty() && s.key == key).map(|s| s.licenses.clone()).unwrap_or_default(),
-        dev_licenses: same.iter().find(|s| !key.is_empty() && s.key == key).map(|s| s.dev_licenses.clone()).unwrap_or_default(),
         applied: false,
         key,
     })
@@ -313,7 +309,7 @@ fn store_game_token(game: &Game, name: &str, token: &str) -> Result<Saved> {
     let region = game.region.to_uppercase();
     let tags = installed_tags(game);
     let ((text, speech), (keep_text, keep_speech)) = (locales_with(game, &tags), locales_to_keep(game, &tags));
-    let r = run_helper(game, &["write", &key, &region, &text, &speech, &keep_text, &keep_speech], Some(token))?;
+    let r = run_helper(game, &["write", &key, &launch_region(game), &text, &speech, &keep_text, &keep_speech], Some(token))?;
     if r != "ok" {
         bail!("token helper could not store the login");
     }
@@ -326,7 +322,6 @@ fn store_game_token(game: &Game, name: &str, token: &str) -> Result<Saved> {
         region,
         battletag: same.as_ref().and_then(|o| o.battletag.clone()),
         licenses: same.as_ref().map(|o| o.licenses.clone()).unwrap_or_default(),
-        dev_licenses: same.as_ref().map(|o| o.dev_licenses.clone()).unwrap_or_default(),
         applied: same.as_ref().is_some_and(|o| o.applied),
         key,
     };
@@ -512,36 +507,59 @@ pub fn store_minted_game_login(game: &Game, name: &str, token: &str) -> Result<(
     store_game_token(game, name, &parse_token(token)?).map(|_| ())
 }
 
-/// The game reads one account setting, but every version has its own pick (a PTR plays with a test license, Classic
-/// with another one than Retail): it is set before each start.
-pub fn keep_license_apart(game: &Game, name: &str) {
-    let Some(mut s) = account_login(game, name) else { return };
-    let product = game.product.as_str();
-    let wanted = s.choice(product).or_else(|| {
-        if crate::catalog::is_test_realm(product) {
-            s.dev_licenses.first().map(|l| l.name.clone())
-        } else if s.applied {
-            // One that was set for another version must not carry over to this one.
-            let current = game_account(game).ok().flatten();
-            s.licenses.iter().map(|l| l.name.clone()).find(|n| current.as_deref() == Some(n.as_str())).or_else(|| s.licenses.first().map(|l| l.name.clone()))
-        } else {
-            None
-        }
-    });
-    let Some(wanted) = wanted else { return };
-    if set_game_account(game, &wanted).is_ok() && !s.applied {
-        s.applied = true;
-        let _ = write_saved(name, &s);
+/// The region the game signs in at, as it reads it: a development build's is that of the test servers.
+fn launch_region(game: &Game) -> String {
+    if !crate::catalog::is_test_realm(&game.product) {
+        game.region.to_uppercase()
+    } else if game.region.eq_ignore_ascii_case("cn") {
+        "CXX".into()
+    } else {
+        "XX".into()
     }
 }
 
-/// Run before starting a game that logs in with the saved login: the service wants a fresh token, so make one.
-/// Returns what went wrong when it cannot; the game can still be started with the token on file.
-pub fn prepare_launch(game: &Game, name: &str) -> Result<()> {
-    if !game.uses_launcher_login() || !chat_login_saved(&game.region) {
+/// All versions of the game read one region and one game account, but each needs its own (a PTR signs in on the test
+/// servers, Classic may play with another license than Retail): they are set before each start. A development build
+/// asks for its game account in the game. `region_set`: a login stored just now set the region already.
+pub fn keep_versions_apart(game: &Game, name: &str, region_set: bool) -> Result<()> {
+    let product = game.product.as_str();
+    let mut s = account_login(game, name).filter(|_| !crate::catalog::is_test_realm(product));
+    let wanted = s.as_ref().and_then(|s| {
+        s.choice(product).or_else(|| {
+            if !s.applied {
+                return None;
+            }
+            // One that was set for another version must not carry over to this one.
+            let current = game_account(game).ok().flatten();
+            s.licenses.iter().map(|l| l.name.clone()).find(|n| current.as_deref() == Some(n.as_str())).or_else(|| s.licenses.first().map(|l| l.name.clone()))
+        })
+    });
+    let wanted = wanted.filter(|w| valid_game_account(w));
+    let region = launch_region(game);
+    let values: Vec<(&str, &str)> = [("REGION", region.as_str())].into_iter().filter(|_| !region_set).chain(wanted.as_deref().map(|w| ("GAME_ACCOUNT", w))).collect();
+    if values.is_empty() {
         return Ok(());
     }
-    refresh_game_login(game, name)
+    set_values(game, &values)?;
+    if let (Some(_), Some(s)) = (&wanted, s.as_mut().filter(|s| !s.applied)) {
+        s.applied = true;
+        let _ = write_saved(name, s);
+    }
+    Ok(())
+}
+
+/// Sets the region the game signs in at, as `keep_versions_apart` does, and leaves its game account alone.
+pub fn set_region(game: &Game) -> Result<()> {
+    set_values(game, &[("REGION", &launch_region(game))])
+}
+
+/// Run before starting a game that logs in with the saved login: the service wants a fresh token, so make one. True
+/// when one was stored. Returns what went wrong when it cannot; the game can still be started with the token on file.
+pub fn prepare_launch(game: &Game, name: &str) -> Result<bool> {
+    if !game.uses_launcher_login() || !chat_login_saved(&game.region) {
+        return Ok(false);
+    }
+    refresh_game_login(game, name).map(|_| true)
 }
 
 /// A login token for the game, made by the service from the app login, as the official client does before it starts one.
@@ -622,6 +640,10 @@ fn version_folders<'a>(cfg: &'a crate::config::Config, game: &'a Game) -> Vec<&'
 ///
 /// This is a game session of its own, so it is refused while the game or another version of it runs.
 pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
+    // It would sign in on the live servers, whose licenses a development build does not play with.
+    if crate::catalog::is_test_realm(&game.product) {
+        bail!("a test version (PTR, beta) asks for its game account in the game");
+    }
     let refuse_while_running = || if version_running(game) { Err(anyhow::anyhow!("close the game first: looking up accounts is a game session of its own")) } else { Ok(()) };
     refuse_while_running()?;
     let mut saved = account_login(game, name).context("not logged in")?;
@@ -660,7 +682,6 @@ pub fn lookup_account(game: &Game, name: &str) -> Result<Saved> {
     }
     saved.battletag = found.battletag;
     saved.licenses = found.licenses;
-    saved.dev_licenses = found.dev_licenses;
     saved.key = key.clone();
     write_saved(name, &saved)?;
     Ok(saved)
@@ -688,24 +709,34 @@ pub fn game_account(game: &Game) -> Result<Option<String>> {
     Ok(if r == "none" || r.is_empty() { None } else { Some(r) })
 }
 
+fn valid_game_account(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 16 && name.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 pub fn set_game_account(game: &Game, name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > 16 || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if !valid_game_account(name) {
         bail!("invalid game account name '{name}'");
     }
-    let r = run_helper(game, &["set", &launch_key(game)?, "GAME_ACCOUNT", name], None)?;
-    if r != "ok" {
-        bail!("token helper could not store the game account");
+    set_values(game, &[("GAME_ACCOUNT", name)])
+}
+
+/// Plain values of the game's `Launch Options` key, all in one run of the helper.
+fn set_values(game: &Game, values: &[(&str, &str)]) -> Result<()> {
+    let key = launch_key(game)?;
+    let args: Vec<&str> = ["set", key.as_str()].into_iter().chain(values.iter().flat_map(|(n, v)| [*n, *v])).collect();
+    if run_helper(game, &args, None)? != "ok" {
+        bail!("token helper could not store {}", values.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" and "));
     }
     Ok(())
 }
 
 /// License names to offer: the full list from the game service when it was looked up, else what this machine has seen.
-/// The development builds (PTR, betas) have the licenses of the test servers, and only those.
+/// None for a development build (PTR, beta), which asks for its game account in the game.
 pub fn license_names(game: &Game, name: &str, product: &str) -> Vec<String> {
-    let s = account_login(game, name);
     if crate::catalog::is_test_realm(product) {
-        return s.map(|s| s.dev_licenses.into_iter().map(|l| l.name).collect()).unwrap_or_default();
+        return vec![];
     }
+    let s = account_login(game, name);
     match s.as_ref().filter(|s| !s.licenses.is_empty()) {
         Some(s) => s.licenses.iter().map(|l| l.name.clone()).collect(),
         None => account_choices(game, s.as_ref().map(|s| s.account_id.as_str())),
@@ -722,25 +753,27 @@ fn all_choices() -> std::collections::BTreeMap<String, std::collections::BTreeMa
 }
 
 impl Saved {
-    /// The licenses that go with a build: the test servers' for a development build, else the live ones.
+    /// The licenses a version can be set to play with: none for a development build, which asks for its game account in
+    /// the game.
     pub fn licenses_for(&self, product: &str) -> &[crate::bgs::License] {
-        if crate::catalog::is_test_realm(product) { &self.dev_licenses } else { &self.licenses }
+        if crate::catalog::is_test_realm(product) { &[] } else { &self.licenses }
     }
 
     /// The license picked for a version, if it still exists. Before the first lookup nothing is known to be gone.
     pub fn choice(&self, product: &str) -> Option<String> {
+        if crate::catalog::is_test_realm(product) {
+            return None;
+        }
         let pick = all_choices().get(&self.account_id)?.get(product)?.clone();
         let list = self.licenses_for(product);
         (list.is_empty() || list.iter().any(|l| l.name == pick)).then_some(pick)
     }
 
-    /// The license a version plays with: the one picked; else for a development build the first test license; else the
-    /// one the game is set to (`registry`) when it is one of the account's.
+    /// The license a version plays with: the one picked, else the one the game is set to (`registry`) when it is one of
+    /// the account's.
     pub fn license_for(&self, product: &str, registry: Option<&str>) -> Option<String> {
         let list = self.licenses_for(product);
-        self.choice(product).or_else(|| {
-            if crate::catalog::is_test_realm(product) { list.first().map(|l| l.name.clone()) } else { registry.filter(|r| list.iter().any(|l| l.name == *r)).map(str::to_string) }
-        })
+        self.choice(product).or_else(|| registry.filter(|r| list.iter().any(|l| l.name == *r)).map(str::to_string))
     }
 }
 
@@ -1062,16 +1095,17 @@ mod tests {
     }
 
     #[test]
-    fn development_builds_use_the_test_licenses() {
+    fn development_builds_sign_in_on_the_test_servers_and_pick_no_license() {
         let l = |id, n: &str| crate::bgs::License { id, name: n.into() };
-        let s = Saved { saved_at: 0, account_id: "no-such-account".into(), region: "EU".into(), battletag: None, licenses: vec![l(1, "WoW1"), l(2, "WoW2")], dev_licenses: vec![l(7, "WoW5"), l(8, "WoW9")], applied: false, key: "WoW".into() };
+        let s = Saved { saved_at: 0, account_id: "no-such-account".into(), region: "EU".into(), battletag: None, licenses: vec![l(1, "WoW1"), l(2, "WoW2")], applied: false, key: "WoW".into() };
         let names = |p: &str| s.licenses_for(p).iter().map(|l| l.name.clone()).collect::<Vec<_>>();
         assert_eq!(names("wow"), ["WoW1", "WoW2"]);
-        assert_eq!(names("wowt"), ["WoW5", "WoW9"]);
-        assert_eq!(names("wow_beta"), ["WoW5", "WoW9"]);
-        assert_eq!(s.license_for("wowt", Some("WoW1")).as_deref(), Some("WoW5"), "a development build starts on the first test license");
+        assert!(names("wowt").is_empty() && names("wow_beta").is_empty(), "the live licenses are not the test servers'");
+        assert_eq!(s.license_for("wowt", Some("WoW1")), None, "a development build asks for its game account in the game");
         assert_eq!(s.license_for("wow", Some("WoW2")).as_deref(), Some("WoW2"));
         assert_eq!(s.license_for("wow", Some("WoW9")), None, "a setting that is not one of the live licenses is ignored");
+        let region = |product: &str, region: &str| launch_region(&Game { product: product.into(), region: region.into(), ..Game::default() });
+        assert_eq!([region("wow", "eu"), region("wowxptr", "eu"), region("wow_classic_ptr", "us"), region("wow_beta", "cn")], ["EU", "XX", "XX", "CXX"]);
     }
 
     #[test]

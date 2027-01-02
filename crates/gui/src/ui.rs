@@ -703,10 +703,11 @@ fn sync(app: &App, w: &MainWindow, m: &Models) {
         if saved.is_some() {
             let names = login::license_names(game, name, &product);
             let (account_busy, lookup_busy, current) = st.map(|s| (s.account_busy, s.lookup_busy, s.account.clone().flatten())).unwrap_or_default();
-            // The license picked for this version; else the test license a development build starts with, else what the game is set to.
+            // The license picked for this version, else what the game is set to. A development build has none to offer: it
+            // asks for its game account in the game.
             let current = saved.as_ref().and_then(|s| s.license_for(&product, current.as_deref()));
             // With no pick yet the box asks for one; it is shown whenever there is something to choose from.
-            let region = if bnet_core::catalog::is_test_realm(&product) { "PTR".to_string() } else { game.region.to_uppercase() };
+            let region = game.region.to_uppercase();
             let label = |n: &str| format!("{n} ({region})");
             let known = current.as_ref().filter(|c| names.contains(c)).map(|c| label(c));
             let shown = known.clone().unwrap_or_else(|| if account_busy || lookup_busy { "...".into() } else { "Select account".into() });
@@ -974,7 +975,7 @@ fn panel_row(app: &App, lead: &str, title: &str, game: Option<&str>, product: &s
     // The licenses this version can play with, and the one it does.
     let saved = app.account(lead);
     let registry = app.states.get(lead).and_then(|s| s.account.clone().flatten());
-    let region = if bnet_core::catalog::is_test_realm(product) { "PTR".to_string() } else { app.cfg.games.get(lead).map(|g| g.region.to_uppercase()).unwrap_or_default() };
+    let region = app.cfg.games.get(lead).map(|g| g.region.to_uppercase()).unwrap_or_default();
     let names: Vec<String> = saved.as_ref().map(|s| s.licenses_for(product).iter().map(|l| l.name.clone()).collect()).unwrap_or_default();
     let current = saved.as_ref().and_then(|s| s.license_for(product, registry.as_deref())).filter(|c| names.contains(c));
     let licenses: Vec<PanelLicense> = names.iter().map(|n| PanelLicense { product: ss(product), label: ss(format!("{n} ({region})")), current: current.as_deref() == Some(n.as_str()) }).collect();
@@ -3063,13 +3064,7 @@ pub(crate) fn wire(w: &MainWindow, app: &Rc<RefCell<App>>) -> slint::Timer {
                 // Not for the page a launcher in the tray reopened: it would start Wine at login.
                 if let Some(n) = a.selected.clone().filter(|_| a.live && win.window().is_visible()) {
                     if a.lookup_due() {
-                        let dev = a.page_product().is_some_and(|p| bnet_core::catalog::is_test_realm(&p));
-                        if dev {
-                            a.states.entry(n.clone()).or_default().dev_lookup_tried = true;
-                        }
                         a.start_lookup(&n);
-                        let st = a.states.entry(n.clone()).or_default();
-                        st.dev_lookup_tried |= dev && st.lookup_busy;
                     }
                     a.refresh_account(&n);
                 }

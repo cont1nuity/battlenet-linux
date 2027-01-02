@@ -29,6 +29,28 @@ static int set_str(HKEY k, const char *name, const char *val) {
     return RegSetValueExA(k, name, 0, REG_SZ, (const BYTE *)val, (DWORD)strlen(val) + 1) == ERROR_SUCCESS;
 }
 
+/* The sign-in server of each region, as the official client keeps them: a game looks up the one of its REGION here. */
+static const char *const SERVERS[][2] = {
+    {"CONNECTION_STRING_CN", "cn.actual.battlenet.com.cn"}, {"CONNECTION_STRING_CXX", "cn-ptr.actual.battle.net"},
+    {"CONNECTION_STRING_EU", "eu.actual.battle.net"},       {"CONNECTION_STRING_KR", "kr.actual.battle.net"},
+    {"CONNECTION_STRING_US", "us.actual.battle.net"},       {"CONNECTION_STRING_XX", "test.actual.battle.net"},
+};
+
+/* Adds those that are missing: without them a test server region (XX) has no server to sign in at. */
+static int write_servers(void) {
+    char path[256];
+    key_path(path, sizeof path, "BNA");
+    HKEY k;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) != ERROR_SUCCESS) return 0;
+    int ok = 1;
+    for (size_t i = 0; i < sizeof SERVERS / sizeof *SERVERS; i++) {
+        DWORD n = 0;
+        if (RegGetValueA(k, NULL, SERVERS[i][0], RRF_RT_REG_SZ, NULL, NULL, &n) != ERROR_SUCCESS || n <= 1) ok = ok && set_str(k, SERVERS[i][0], SERVERS[i][1]);
+    }
+    RegCloseKey(k);
+    return ok;
+}
+
 /* Sets a language, unless the one there may stay: `keep` lists it, or is "any". */
 static int set_locale(HKEY k, const char *name, const char *val, const char *keep) {
     char cur[64];
@@ -187,7 +209,7 @@ static int cmd_write(const char *code, const char *region, char **locales) {
     HKEY k;
     if (RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) != ERROR_SUCCESS) { fputs("registry open failed\n", stderr); return 4; }
     int ok = RegSetValueExA(k, "WEB_TOKEN", 0, REG_BINARY, out.pbData, out.cbData) == ERROR_SUCCESS;
-    ok = ok && set_str(k, "REGION", region);
+    ok = ok && set_str(k, "REGION", region) && write_servers();
     ok = ok && set_locale(k, "LOCALE", locales[0], locales[2]);
     ok = ok && set_locale(k, "LOCALE_AUDIO", locales[1], locales[3]);
     RegCloseKey(k);
@@ -225,14 +247,19 @@ static int cmd_export(const char *code) {
     return 0;
 }
 
-/* set <code> <name> <value>: plain string value, e.g. GAME_ACCOUNT=WoW2. */
-static int cmd_set(const char *code, const char *name, const char *value) {
+/* set <code> <name> <value> [<name> <value>...]: plain string values, e.g. REGION=XX GAME_ACCOUNT=WoW2. */
+static int cmd_set(const char *code, int n, char **pairs) {
     char path[256];
     key_path(path, sizeof path, code);
     HKEY k;
     if (RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) != ERROR_SUCCESS) { puts("failed"); return 4; }
-    int ok = set_str(k, name, value);
+    int ok = 1, region = 0;
+    for (int i = 0; i + 1 < n; i += 2) {
+        ok = ok && set_str(k, pairs[i], pairs[i + 1]);
+        region |= !strcmp(pairs[i], "REGION");
+    }
     RegCloseKey(k);
+    if (region) ok = ok && write_servers();
     puts(ok ? "ok" : "failed");
     return ok ? 0 : 5;
 }
@@ -278,9 +305,9 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "clear")) return cmd_clear(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "check")) return cmd_check(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "export")) return cmd_export(argv[2]);
-    if (argc == 5 && !strcmp(argv[1], "set")) return cmd_set(argv[2], argv[3], argv[4]);
+    if (argc >= 5 && argc % 2 == 1 && !strcmp(argv[1], "set")) return cmd_set(argv[2], argc - 3, argv + 3);
     if (argc == 4 && !strcmp(argv[1], "get")) return cmd_get(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "device")) return cmd_device();
-    fputs("usage: bnet-token write <code> <REGION> <TEXT> <SPEECH> <KEEP_TEXT> <KEEP_SPEECH> | clear <code> | check <code> | set <code> <name> <value> | get <code> <name> | device\n", stderr);
+    fputs("usage: bnet-token write <code> <REGION> <TEXT> <SPEECH> <KEEP_TEXT> <KEEP_SPEECH> | clear <code> | check <code> | set <code> <name> <value>... | get <code> <name> | device\n", stderr);
     return 1;
 }

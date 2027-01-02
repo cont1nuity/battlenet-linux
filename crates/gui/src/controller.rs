@@ -146,8 +146,6 @@ pub(crate) struct GameState {
     /// Asking the game service for the BattleTag and the license list.
     pub(crate) lookup_busy: bool,
     pub(crate) lookup_tried: bool,
-    /// The test servers' licenses were asked for (a development build was opened without any).
-    pub(crate) dev_lookup_tried: bool,
     pub(crate) stopping: bool,
     /// When its download started, so the scheduler knows which is the newest.
     pub(crate) started: Option<Instant>,
@@ -987,13 +985,17 @@ impl App {
         let name = name.to_string();
         std::thread::spawn(move || {
             let fresh = match &minted {
-                Some(t) => login::store_minted_game_login(&game, &name, t.expose()),
+                Some(t) => login::store_minted_game_login(&game, &name, t.expose()).map(|_| true),
                 None => login::prepare_launch(&game, &name),
             };
-            if let Err(e) = fresh {
+            let stored = fresh.unwrap_or_else(|e| {
                 login::note_chat(&format!("no fresh game login, using the saved one: {e:#}"));
+                false
+            });
+            // Else the game could sign in where another version of it did, or with that one's game account.
+            if let Err(e) = login::keep_versions_apart(&game, &name, stored) {
+                login::note_launcher(&format!("{name}: the region or game account was not set: {e:#}"));
             }
-            login::keep_license_apart(&game, &name);
             match launch::start(&game, &[], Some(&log_path)) {
                 Ok(mut c) => {
                     send(Msg::Started);
@@ -1698,8 +1700,11 @@ impl App {
     /// not for a page the launcher opened by itself.
     pub(crate) fn lookup_due(&self) -> bool {
         let (Some(n), Some(product)) = (&self.selected, self.page_product()) else { return false };
-        let dev = bnet_core::catalog::is_test_realm(&product);
-        let (tried, running) = self.states.get(n).map(|s| (if dev { s.dev_lookup_tried } else { s.lookup_tried }, s.running)).unwrap_or_default();
+        // A development build asks for its game account in the game, and the lookup would sign in on the live servers.
+        if bnet_core::catalog::is_test_realm(&product) {
+            return false;
+        }
+        let (tried, running) = self.states.get(n).map(|s| (s.lookup_tried, s.running)).unwrap_or_default();
         !tried && !running && self.reopened.is_none() && !self.lookup_waits() && self.account(n).is_some_and(|s| s.licenses_for(&product).is_empty())
     }
 
@@ -2091,7 +2096,6 @@ impl App {
                         st.account = None;
                         st.account_failed = false;
                         st.lookup_tried = false;
-                        st.dev_lookup_tried = false;
                         self.start_lookup(&n);
                         self.refresh_account(&n);
                         if self.account(&n).is_some() {
@@ -2249,7 +2253,7 @@ impl App {
                 Msg::LookupAgain(n) => {
                     // The open page asks again if it still needs to.
                     if let Some(st) = self.states.get_mut(&n) {
-                        (st.lookup_busy, st.lookup_tried, st.dev_lookup_tried) = (false, false, false);
+                        (st.lookup_busy, st.lookup_tried) = (false, false);
                     }
                 }
                 Msg::Lookup(n, r) => {
@@ -3909,11 +3913,10 @@ impl App {
         let Some(saved) = self.account(&name) else { return };
         let Ok((_, region)) = bnet_core::bgs::endpoint(&saved.region) else { return };
         let program = bnet_core::bgs::program_code(if saved.key.is_empty() { "WoW" } else { &saved.key });
-        // The page's version and the ones beside it; the development builds' licenses are on the test servers, a region of their own.
+        // The page's version and the ones beside it. A development build has no license here: it asks in the game.
         let products: Vec<String> = self.page_product().into_iter().chain(self.cfg.settings.side_by_side.iter().cloned()).collect();
         for product in products {
-            let (licenses, region) = if bnet_core::catalog::is_test_realm(&product) { (&saved.dev_licenses, bnet_core::bgs::TEST_REGION) } else { (&saved.licenses, region) };
-            for l in licenses {
+            for l in saved.licenses_for(&product) {
                 if self.account_asked.get(&l.id).is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
                     continue;
                 }
