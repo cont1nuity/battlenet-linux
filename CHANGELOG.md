@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.6
+
+- Choose what the launcher shows when it starts
+- Show the installed and the new version of a game with an update
+- Play, update or install a game right from its card
+- Keep finished versions of World of Warcraft playable when the official client leaves them out
+- Make a folder only once when the file list spells it in two ways
+- Show and close games that something else started
+- Fixed sign in to PTR and beta versions on the test servers
+- Let PTR and beta versions ask for the game account
+
 ## 0.2.5
 
 - Make the Close Game button red like the Cancel button
